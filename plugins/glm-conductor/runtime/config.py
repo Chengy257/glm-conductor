@@ -39,11 +39,17 @@ DEFAULTS = {
     "auto_resume": True,
     "max_resumes": 3,
     "wake_grace_minutes": 5,
-    "auto_approve_workflow": True,
+    "auto_approve_workflow": "all",
     "assure": "standard",
     "final_review": True,
     "max_fix_rounds": 2,
 }
+
+# auto_approve_workflow 的合法取值（v3 P1-C：仓库级免确认模式三值
+# 字符串，恰为 off / path / all；其它任何值——含布尔——非法）
+AUTO_APPROVE_MODES = ("off", "path", "all")
+# 可编辑键清单（config get/set 只认 DEFAULTS 的全部键；只读派生）
+EDITABLE_KEYS = tuple(sorted(DEFAULTS))
 
 # assure 的合法取值
 ASSURE_LEVELS = ("standard", "strict")
@@ -64,6 +70,10 @@ _ERR_UNREADABLE = "cannot read config file %s: %s"
 _ERR_TOP_LEVEL = "config file %s must contain a JSON object"
 _ERR_UNKNOWN_KEYS = "unknown config key(s) in %s: %s; valid keys: %s"
 _ERR_BOOL = "%s must be a boolean"
+_ERR_MODE = (
+    "auto_approve_workflow must be one of %s (booleans are not modes)"
+    % ", ".join(AUTO_APPROVE_MODES)
+)
 _ERR_RANGE = "%s must be an int in range [%d, %d]"
 _ERR_CROSS_STRICT = "assure 'strict' requires final_review to be true"
 _ERR_CROSS_AUTO_RESUME = (
@@ -151,9 +161,10 @@ def _is_plain_int(value):
 def validate_config(config) -> "list[str]":
     """校验合并后配置 → 英文错误列表（空列表 = 合法；绝不抛异常）。
 
-    规则：worker_model 可被 split_worker_model 解析；三个开关为
-    bool；max_resumes ∈ [0, 20]、wake_grace_minutes ∈ [0, 120]、
-    max_fix_rounds ∈ [0, 5]（int 且 bool 不算）；assure ∈
+    规则：worker_model 可被 split_worker_model 解析；auto_resume 与
+    final_review 为 bool；auto_approve_workflow ∈ AUTO_APPROVE_MODES
+    （布尔值报错）；max_resumes ∈ [0, 20]、wake_grace_minutes ∈
+    [0, 120]、max_fix_rounds ∈ [0, 5]（int 且 bool 不算）；assure ∈
     ASSURE_LEVELS；交叉约束 1：assure == "strict" 时 final_review
     必须为 True；交叉约束 2：auto_resume 为 True 时 max_resumes
     必须 >= 1。config 非 dict → ["config must be a JSON object"]。
@@ -165,9 +176,11 @@ def validate_config(config) -> "list[str]":
         split_worker_model(config.get("worker_model"))
     except ConfigError as exc:
         errors.append("worker_model: %s" % (exc,))
-    for key in ("auto_resume", "auto_approve_workflow", "final_review"):
+    for key in ("auto_resume", "final_review"):
         if not isinstance(config.get(key), bool):
             errors.append(_ERR_BOOL % (key,))
+    if config.get("auto_approve_workflow") not in AUTO_APPROVE_MODES:
+        errors.append(_ERR_MODE)
     max_resumes = config.get("max_resumes")
     if not _is_plain_int(max_resumes) or not 0 <= max_resumes <= 20:
         errors.append(_ERR_RANGE % ("max_resumes", 0, 20))

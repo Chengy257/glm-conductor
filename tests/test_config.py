@@ -103,6 +103,24 @@ class ValidateConfigTests(unittest.TestCase):
 
     def test_defaults_pass(self):
         self.assertEqual(config.validate_config(config.DEFAULTS), [])
+        # v3 P1-C：免确认模式缺省 "all"，合法取值恰三值字符串
+        self.assertEqual(config.DEFAULTS["auto_approve_workflow"], "all")
+        self.assertEqual(config.AUTO_APPROVE_MODES, ("off", "path", "all"))
+        self.assertEqual(config.EDITABLE_KEYS, tuple(sorted(config.DEFAULTS)))
+
+    def test_auto_approve_modes_accepted(self):
+        for mode in ("off", "path", "all"):
+            self.assertEqual(config.validate_config(
+                dict(config.DEFAULTS, auto_approve_workflow=mode)), [])
+
+    def test_auto_approve_boolean_rejected(self):
+        """布尔值（含 DEFAULTS 旧布尔缺省形态）一律报错。"""
+        for bad in (True, False, 1, "yes", None):
+            errors = config.validate_config(
+                dict(config.DEFAULTS, auto_approve_workflow=bad))
+            self.assertTrue(
+                any("auto_approve_workflow" in item for item in errors),
+                repr(bad))
 
     def test_worker_model_without_slash(self):
         errors = config.validate_config(

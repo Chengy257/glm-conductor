@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""glm-conductor v3.0 主会话续跑纯函数面（v3 P1-A）。
+"""glm-conductor v3.0 主会话续跑纯函数面（v3 P1-A / P1-C2）。
 
 职责：
-    主会话被额度耗尽暂停后的「续跑规划 / 唤醒提示词 / 再武装决策」
-    纯函数面：截断目标文本、解析 ISO 时刻、按 reset 时刻 + 宽限分钟
-    规划唤醒、生成唤醒 title / prompt、按状态与续跑档位决策。供
-    P1-B 状态机与 P1-C CLI 的 wake 链路调用。本模块是纯函数模块：
-    不读写磁盘，不 import 运行时其它模块，仅 Python 3.7 标准库
-    （datetime / math），零 I/O。
+    主会话被额度耗尽暂停后的「续跑规划 / 后台睡眠唤醒命令 / 再武装
+    决策」纯函数面：解析 ISO 时刻、按 reset 时刻 + 宽限分钟规划唤醒、
+    生成后台睡眠命令与唤醒消息、按状态与续跑档位决策。供 P1-B 状态
+    机与 P1-C CLI 的 wake 链路调用。本模块是纯函数模块：不读写磁盘，
+    不 import 运行时其它模块，仅 Python 3.7 标准库（datetime / math），
+    零 I/O。唤醒载体为宿主 Bash 的后台模式（sleep N; echo '<message>'）
+    ——宿主一个会话至多允许一条定时任务链，链式再武装不可行（v3
+    P1-C2 规格裁定）。
 """
 
 import math
@@ -18,41 +20,20 @@ from datetime import datetime, timedelta, timezone
 
 # 终态任务状态（命中即不再续跑）
 TERMINAL_STATUSES = ("completed", "cancelled", "failed")
-# 决策词汇（decide / arm_instruction 的 action 取值）
+# 决策词汇（decide 的 action 取值）
 ACTION_NOOP = "noop"
 ACTION_RESUME_CANDIDATE = "resume_candidate"
 ACTION_WAITING_USER = "waiting_user"
 
-# 唤醒 prompt 模板（v3 P1-A 规格逐字模板；占位符经 str.format 填入，
-# goal 一律先经 truncate_goal 截断）。四行以 \n 连接。
-WAKE_PROMPT_TEMPLATE = (
-    '[glm-conductor wake] task {task_id} "{goal}" auto-resume'
-    " {count}/{max_resumes}, repo {repo_root}.\n"
-    "Step 1: run `python3 {cli_path} wake {task_id}"
-    " --repo {repo_root}`.\n"
-    "- action=resume_candidate: the previous turn was interrupted by a"
-    " quota stop. Re-run that command with --resume, then continue the"
-    " task from repository facts (never redo finished blocks). If the"
-    ' output contains a "rearm" object whose action is "create",'
-    " create that one-shot automation and record it with"
-    " `python3 {cli_path} wake {task_id} --armed <automation_id>"
-    " --repo {repo_root}`.\n"
-    "- action=noop or action=waiting_user: reply with one short line"
-    " only; call no other tools; create no automation."
+# 单次后台睡眠的上限：超过它（例如只剩 weekly 窗口的 reset）不武装
+MAX_WAKE_DELAY_SECONDS = 21600  # 6 小时
+
+# 唤醒消息模板（规格逐字模板）：宿主后台睡眠结束时宿主把该行输出带
+# 回主会话，主会话据此执行 wake 链路
+WAKE_MESSAGE_TEMPLATE = (
+    "[glm-conductor wake] task {task_id}: run python3 {cli_path}"
+    " wake {task_id} --repo {repo_root}"
 )
-
-
-def truncate_goal(goal, limit=60):
-    """None / 空串 / 纯空白 → "(no goal)"；去首尾空白；超过 limit
-    个字符时截到 limit 并追加 "..."。"""
-    if goal is None:
-        return "(no goal)"
-    text = str(goal).strip()
-    if text == "":
-        return "(no goal)"
-    if len(text) > limit:
-        text = text[:limit] + "..."
-    return text
 
 
 def parse_iso_utc(value):
@@ -96,7 +77,7 @@ def plan_wake(now, reset_at, grace_minutes) -> "dict | None":
     参数：now 为 aware datetime；reset_at 为 ISO 字符串或 None；
     grace_minutes 为 int >= 0。wake_at = parse_iso_utc(reset_at) +
     grace_minutes 分钟；reset_at 无法解析或 wake_at <= now → None；
-    否则返回 {"delay_minutes": >=1 的整数（ceil(秒数 / 60)），
+    否则返回 {"delay_seconds": >= 1 的整数（整秒上取整），
     "wake_at": wake_at 的 ISO 字符串（UTC、毫秒精度、Z 结尾）}。
     """
     if not isinstance(now, datetime):
@@ -115,36 +96,26 @@ def plan_wake(now, reset_at, grace_minutes) -> "dict | None":
     if wake_at <= now:
         return None
     seconds = (wake_at - now).total_seconds()
-    delay_minutes = max(int(math.ceil(seconds / 60.0)), 1)
+    delay_seconds = max(int(math.ceil(seconds)), 1)
     return {
-        "delay_minutes": delay_minutes,
+        "delay_seconds": delay_seconds,
         "wake_at": _format_iso_ms_z(wake_at),
     }
 
 
-def wake_title(goal, wake_at_iso, count, max_resumes) -> str:
-    """唤醒 title：`22:33 resume "<goal>" after quota reset (1/3)`。
-
-    HH:MM 取 wake_at 的本地时间（astimezone 到本地时区后取
-    时:分）；goal 经 truncate_goal；wake_at_iso 不可解析 →
-    ValueError（英文，模板输入契约由调用方保证）。
-    """
-    moment = parse_iso_utc(wake_at_iso)
-    if moment is None:
-        raise ValueError(
-            "wake_title: cannot parse wake_at_iso %r" % (wake_at_iso,))
-    local = moment.astimezone()
-    return '%s resume "%s" after quota reset (%d/%d)' % (
-        local.strftime("%H:%M"), truncate_goal(goal), count, max_resumes)
+def shell_single_quote(text) -> str:
+    """把 text 包成 bash 单引号字面量：内部的 ' 替换为 '"'"'，前后加
+    单引号。"""
+    text = str(text)
+    return "'" + text.replace("'", "'\"'\"'") + "'"
 
 
-def wake_prompt(task_id, goal, repo_root, count, max_resumes, cli_path):
-    """唤醒 prompt：规格逐字模板（goal 经 truncate_goal）。"""
-    return WAKE_PROMPT_TEMPLATE.format(
+def wake_message(task_id, repo_root, cli_path) -> str:
+    """唤醒消息：WAKE_MESSAGE_TEMPLATE.format(...)，三个占位符原样
+    填入。message 是 command 中 echo 的参数，也是宿主把后台睡眠输出
+    带回主会话的那一行。"""
+    return WAKE_MESSAGE_TEMPLATE.format(
         task_id=task_id,
-        goal=truncate_goal(goal),
-        count=count,
-        max_resumes=max_resumes,
         repo_root=repo_root,
         cli_path=cli_path,
     )
@@ -173,8 +144,9 @@ def decide(status, resume_block) -> str:
         return ACTION_RESUME_CANDIDATE
     return ACTION_WAITING_USER
 
-def arm_instruction(task_id, goal, status, resume_block, repo_root, cli_path, *,
-                    now, reset_at, grace_minutes):
+
+def arm_instruction(task_id, goal, status, resume_block, repo_root,
+                    cli_path, *, now, reset_at, grace_minutes):
     """按序判定续跑再武装决策（命中即短路的决策链）。
 
     依次判定，命中即返回 {"action": "none", "reason": <原因>}：
@@ -184,11 +156,17 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root, cli_path, *,
       3. max <= 0 → "budget_zero"；
       4. count >= max → "budget_exhausted"；
       5. plan_wake(now, reset_at, grace_minutes) 为 None →
-         "no_reset_at"。
-    否则 k = count + 1，返回 {"action": "create", "delay_minutes",
-    "wake_at", "title"（wake_title(goal, wake_at, k, max)）,
-    "prompt"（wake_prompt(task_id, goal, repo_root, k, max,
-    cli_path)）}。
+         "no_reset_at"；
+      6. delay_seconds > MAX_WAKE_DELAY_SECONDS → "reset_too_far"
+         （超过单次后台睡眠上限，例如只剩 weekly 窗口的 reset）。
+    否则返回后台睡眠载体对象（action="background"）：
+      - "delay_seconds"：>= 1 的整数；
+      - "wake_at"：ISO 字符串（UTC、毫秒精度、Z 结尾）；
+      - "command"：恰为 "sleep %d; echo %s" % (delay_seconds,
+        shell_single_quote(message))；
+      - "message"：wake_message(task_id, repo_root, cli_path)。
+    goal 参数不再参与决策（后台睡眠载体没有提示词面），保留在签名中
+    以维持调用方兼容。
     """
     mode = "manual"
     count = 0
@@ -208,13 +186,16 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root, cli_path, *,
     planned = plan_wake(now, reset_at, grace_minutes)
     if planned is None:
         return {"action": "none", "reason": "no_reset_at"}
+    delay_seconds = planned["delay_seconds"]
+    if delay_seconds > MAX_WAKE_DELAY_SECONDS:
+        return {"action": "none", "reason": "reset_too_far"}
     wake_at = planned["wake_at"]
-    k = count + 1
+    message = wake_message(task_id, repo_root, cli_path)
     return {
-        "action": "create",
-        "delay_minutes": planned["delay_minutes"],
+        "action": "background",
+        "delay_seconds": delay_seconds,
         "wake_at": wake_at,
-        "title": wake_title(goal, wake_at, k, max_resumes),
-        "prompt": wake_prompt(task_id, goal, repo_root, k, max_resumes,
-                              cli_path),
+        "command": "sleep %d; echo %s" % (delay_seconds,
+                                          shell_single_quote(message)),
+        "message": message,
     }

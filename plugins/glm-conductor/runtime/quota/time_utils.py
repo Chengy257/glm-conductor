@@ -11,31 +11,25 @@
         datetime / ISO 串 → 时刻；非法 → ValueError）；
       - _utc_now_iso：当前 UTC 时刻 → 毫秒精度 Z 形式串。
 
-    v2.2.1 WU-221-C2 行为保持抽取：前三个函数体自
-    runtime.quota.scheduler 逐字移入，_utc_now_iso 自
-    runtime.quota.accounting 逐字移入（仅取时刻行按本模块的
-    from-import 风格改写，语义逐字等价）。v2.4 Phase 3 P3-A 起
-    scheduler / accounting 控制面模块已删除；v2.6.0 起 window_math
-    死代码同样删除——本模块成为这些时间原语对存活消费方
-    （parser.evaluate / parser.plan_resume / resolver / report）
-    的唯一规范来源。
+    v2.2.1 WU-221-C2 行为保持抽取：前三个函数体自已删除的
+    runtime.quota.scheduler / runtime.quota.accounting 行为保持移入
+    （仅取时刻行按本模块的 from-import 风格改写，语义逐字等价）。
+    本模块是这些时间原语对存活消费方（parser.evaluate /
+    parser.plan_resume / resolver）的唯一规范来源。
 
     同名近亲（本单元逐实现比对后判定为「非重复、不合并」，各自
     留驻原模块——微差即非重复，错误合并才是失败模式）：
-      - runtime.quota.resolver._normalize_now 与
-        runtime.quota.report._normalize_now：逻辑同构但 ValueError
-        文案锚定各自 API 名（本模块与 resolver 的锚已随 v2.6.1 W5b
-        英文化——"plan_resume: " / "resolve_quota_status: "；
-        report 的 "format_duration_delta：" 仍为中文面），三者非逐字
-        相同，不合并；
+      - runtime.quota.resolver._normalize_now：逻辑同构但
+        ValueError 文案锚定各自 API 名（本模块与 resolver 的锚为
+        "plan_resume: " / "resolve_quota_status: "），非逐字相同，
+        不合并；
       - runtime.quota.resolver._format_iso_ms_z：毫秒精度 Z 形式，
         与秒精度 _format_iso_z 语义不同，不合并。
 
 依赖：
     仅 Python 3.7 标准库（datetime），零第三方依赖，零 I/O；
     不 import 任何 runtime 模块——时间原语是 quota 依赖图的最底层
-    （parser / resolver / report 均可向下依赖本模块，
-    本模块绝不反向）。
+    （parser / resolver 均可向下依赖本模块，本模块绝不反向）。
 """
 
 from datetime import datetime, timezone

@@ -17,8 +17,8 @@
 接口：
     start_task(repo_root, task_id, goal, blocks, options)
         校验后持久化 v3 state（options 恒含 assure / final_review /
-        worker_model（必需）/ auto_approve_workflow / resume 五键；
-        worker_model 缺失 → TypeError）；任务已存在即拒绝（绝不覆盖
+        worker_model（必需）/ resume 四键；worker_model 缺失 →
+        TypeError）；任务已存在即拒绝（绝不覆盖
         既有账本，含损坏文件——load_state 抛 ValueError）；成功后落
         task_started 事件。
     load_task(repo_root, task_id)
@@ -48,14 +48,14 @@
         响：fix-first 加一（超过 max_fix_rounds 拒绝——回到分析阶段）、
         rethink 归零、ship 不变；记录块 round 取本次裁决前已有的
         fix_rounds。
-    arm_wake(repo_root, task_id, automation_id, wake_at)
-        auto 模式唤醒武装：写入 resume 的 automation_id / wake_at /
-        armed_at（当前时间戳），automation_state 置 "armed"；manual
-        模式拒绝；落 wake_armed 事件。
+    arm_wake(repo_root, task_id, carrier_id, wake_at)
+        auto 模式唤醒武装：写入 resume 的 carrier_id / wake_at /
+        armed_at（当前时间戳），wake_state 置 "armed"；manual 模式
+        拒绝；落 wake_armed 事件。
     record_wake_resumed(repo_root, task_id)
-        定时唤醒恢复记账：resume.count 加一并置 automation_state 为
-        "fired"；waiting_user 任务转回 active；预算耗尽拒绝；落
-        wake_resumed 事件。
+        定时唤醒恢复记账：resume.count 加一并置 wake_state 为
+        "fired"（carrier_id 保留供追溯）；waiting_user 任务转回
+        active；预算耗尽拒绝；落 wake_resumed 事件。
     set_status(repo_root, task_id, new_status)
         状态推进：只接受 active 与 waiting_user（终态只能经
         complete / fail / cancel）；迁移按 state.TASK_TRANSITIONS
@@ -257,9 +257,10 @@ def start_task(repo_root, task_id, goal, blocks, options) -> dict:
     """校验并持久化一个新任务，返回构造出的完整状态 dict。
 
     - options 为 dict：assure（缺省 "standard"）/ final_review（缺省
-      True）/ worker_model（必需，缺失 → TypeError）/
-      auto_approve_workflow（缺省 True）/ resume（dict 或 None，缺省
-      None）；options 非 dict → TypeError；
+      True）/ worker_model（必需，缺失 → TypeError）/ resume（dict
+      或 None，缺省 None）；options 非 dict → TypeError；
+      v3 的免确认是仓库级配置（config.auto_approve_workflow），与
+      任务无关——本函数不再从 options 读取任何同名项；
     - 持久化前显式 validate_state（聚合英文错误，任一错误即拒绝且零
       落盘，消息用 "; " 连接）；state.update_task_state 状态事务
       （首存放行）的再校验二次把关；锁内复核任务仍不存在——预检与提
@@ -284,7 +285,6 @@ def start_task(repo_root, task_id, goal, blocks, options) -> dict:
         assure=options.get("assure", "standard"),
         final_review=options.get("final_review", True),
         worker_model=options["worker_model"],
-        auto_approve_workflow=options.get("auto_approve_workflow", True),
         resume=options.get("resume"))
     errors = state.validate_state(st)
     if errors:
@@ -569,20 +569,20 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
 
 # —— 唤醒武装 / 唤醒恢复记账 ——
 
-def arm_wake(repo_root, task_id, automation_id, wake_at) -> dict:
-    """武装 auto 模式的定时唤醒，返回更新后的状态 dict。
+def arm_wake(repo_root, task_id, carrier_id, wake_at) -> dict:
+    """武装 auto 模式的唤醒载体，返回更新后的状态 dict。
 
-    - automation_id / wake_at 均为非空 str（结构性拒绝 ValueError）；
+    - carrier_id / wake_at 均为非空 str（结构性拒绝 ValueError）；
     - 任务必须存在且非终态；resume.mode 必须为 "auto"（manual 模式
       拒绝——自动唤醒只在显式授权的 auto 模式可用）；
-    - 锁内设置 resume.automation_id / wake_at / armed_at（当前时间
-      戳）并置 automation_state = "armed"（state.update_task_state
-      状态事务内对新鲜 state 施加，终态冻结与 auto 模式闸锁内复核）；
-    - 成功后落 wake_armed 事件（payload：automation_id / wake_at /
+    - 锁内设置 resume.carrier_id / wake_at / armed_at（当前时间戳）
+      并置 wake_state = "armed"（state.update_task_state 状态事务内
+      对新鲜 state 施加，终态冻结与 auto 模式闸锁内复核）；
+    - 成功后落 wake_armed 事件（payload：carrier_id / wake_at /
       count）。
     """
-    if not isinstance(automation_id, str) or automation_id == "":
-        raise ValueError(messages.TASK_ARM_ID_EMPTY % (automation_id,))
+    if not isinstance(carrier_id, str) or carrier_id == "":
+        raise ValueError(messages.TASK_ARM_ID_EMPTY % (carrier_id,))
     if not isinstance(wake_at, str) or wake_at == "":
         raise ValueError(messages.TASK_ARM_WAKE_AT_EMPTY % (wake_at,))
     st = _load_task_state(repo_root, task_id)
@@ -602,17 +602,17 @@ def arm_wake(repo_root, task_id, automation_id, wake_at) -> dict:
         if block.get("mode") != "auto":
             raise ValueError(
                 messages.TASK_ARM_MODE_INVALID % (task_id, block.get("mode")))
-        block["automation_id"] = automation_id
+        block["carrier_id"] = carrier_id
         block["wake_at"] = wake_at
         block["armed_at"] = armed_at
-        block["automation_state"] = "armed"
+        block["wake_state"] = "armed"
         count_holder["count"] = block["count"]
         return current
 
     state.update_task_state(repo_root, task_id, _mutate)
     journal.append_event(
         repo_root, task_id,
-        {"event": "wake_armed", "automation_id": automation_id,
+        {"event": "wake_armed", "carrier_id": carrier_id,
          "wake_at": wake_at, "count": count_holder["count"]})
     return state.load_state(repo_root, task_id)
 
@@ -622,9 +622,9 @@ def record_wake_resumed(repo_root, task_id) -> dict:
 
     - 任务必须存在且非终态；resume.mode 必须为 "auto"；resume.count
       必须小于 resume.max（预算耗尽拒绝）；
-    - 锁内：count 加一、automation_state 置 "fired"；status 为
-      waiting_user 时置回 active（迁移经 update_task_state 的转换门
-      二次把关）；
+    - 锁内：count 加一、wake_state 置 "fired"（carrier_id 保留供追
+      溯）；status 为 waiting_user 时置回 active（迁移经
+      update_task_state 的转换门二次把关）；
     - 成功后落 wake_resumed 事件（payload：count / max，取提交后落
       盘值）。
     """
@@ -651,7 +651,7 @@ def record_wake_resumed(repo_root, task_id) -> dict:
                 messages.TASK_WAKE_BUDGET_EXHAUSTED
                 % (task_id, count, mx))
         block["count"] = count + 1
-        block["automation_state"] = "fired"
+        block["wake_state"] = "fired"
         if current.get("status") == "waiting_user":
             current["status"] = "active"
         committed["count"] = block["count"]

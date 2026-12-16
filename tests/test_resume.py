@@ -1,66 +1,34 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.resume 单元测试（v3 P1-A）。
+"""runtime.resume 单元测试（v3 P1-A / P1-C2）。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_resume -v
 
 全部离线（纯函数面，零 I/O 零网络）：只对纯函数断言固定 UTC 时刻，
-不触真实时钟（wake_title 的本地 HH:MM 期望值用同款 astimezone 换算
-现算，不硬编码墙钟、与运行环境时区解耦）。
+不触真实时钟。
 """
 
-import re
 import sys
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
-from runtime.resume import (
+from runtime.resume import (  # noqa: E402
     ACTION_NOOP,
     ACTION_RESUME_CANDIDATE,
     ACTION_WAITING_USER,
+    WAKE_MESSAGE_TEMPLATE,
     arm_instruction,
     decide,
     parse_iso_utc,
     plan_wake,
-    truncate_goal,
-    wake_prompt,
-    wake_title,
+    shell_single_quote,
+    wake_message,
 )
 
 NOW = datetime(2026, 9, 1, 10, 0, 0, tzinfo=timezone.utc)
-
-
-def wake_title_local_hhmm(wake_at_iso):
-    """期望的本地 HH:MM（与 wake_title 同款 astimezone 换算现算，
-    与运行环境时区解耦）。"""
-    moment = parse_iso_utc(wake_at_iso)
-    return moment.astimezone().strftime("%H:%M")
-
-
-class TruncateGoalTests(unittest.TestCase):
-    """truncate_goal 空值与截断。"""
-
-    def test_none_and_empty_give_placeholder(self):
-        self.assertEqual(truncate_goal(None), "(no goal)")
-        self.assertEqual(truncate_goal(""), "(no goal)")
-        self.assertEqual(truncate_goal("   "), "(no goal)")
-
-    def test_strips_surrounding_whitespace(self):
-        self.assertEqual(truncate_goal("  hello world  "), "hello world")
-
-    def test_truncates_over_limit_with_ellipsis(self):
-        goal = "a" * 70
-        self.assertEqual(truncate_goal(goal), "a" * 60 + "...")
-        self.assertEqual(len(truncate_goal(goal)), 63)
-
-    def test_explicit_limit(self):
-        self.assertEqual(truncate_goal("abcdefghij", limit=5), "abcde...")
-
-    def test_exact_limit_not_truncated(self):
-        self.assertEqual(truncate_goal("a" * 60), "a" * 60)
 
 
 class ParseIsoUtcTests(unittest.TestCase):
@@ -89,15 +57,14 @@ class ParseIsoUtcTests(unittest.TestCase):
 
 
 class PlanWakeTests(unittest.TestCase):
-    """plan_wake 正常 / None / 不可解析 / 过期 / 宽限 0。"""
+    """plan_wake 整秒上取整 / None / 不可解析 / 过期 / 宽限 0。"""
 
-    def test_normal_ceil_and_wake_at_format(self):
-        # reset 10:05:30 + 5 min grace = 10:10:30；now 10:00:00 →
-        # 630 s → ceil(630 / 60) = 11（向上取整，floor 会得 10）
+    def test_normal_seconds_and_wake_at_format(self):
+        # reset 10:05:30 + 5 min grace = 10:10:30；now 10:00:00 → 630 s
         result = plan_wake(NOW, "2026-09-01T10:05:30Z", 5)
-        self.assertEqual(result["delay_minutes"], 11)
+        self.assertEqual(result["delay_seconds"], 630)
         self.assertEqual(result["wake_at"], "2026-09-01T10:10:30.000Z")
-        self.assertEqual(sorted(result), ["delay_minutes", "wake_at"])
+        self.assertEqual(sorted(result), ["delay_seconds", "wake_at"])
 
     def test_reset_at_none_returns_none(self):
         self.assertIsNone(plan_wake(NOW, None, 5))
@@ -114,13 +81,13 @@ class PlanWakeTests(unittest.TestCase):
 
     def test_grace_zero_keeps_reset_as_wake_at(self):
         result = plan_wake(NOW, "2026-09-01T10:30:00Z", 0)
-        self.assertEqual(result["delay_minutes"], 30)
+        self.assertEqual(result["delay_seconds"], 1800)
         self.assertEqual(result["wake_at"], "2026-09-01T10:30:00.000Z")
 
-    def test_sub_minute_delay_ceil_to_one(self):
-        # 30 秒余量 → ceil(0.5) = 1（delay 恒 >= 1）
-        result = plan_wake(NOW, "2026-09-01T10:00:30Z", 0)
-        self.assertEqual(result["delay_minutes"], 1)
+    def test_fractional_second_ceil_to_one(self):
+        # 0.5 秒余量 → ceil(0.5) = 1（delay_seconds 恒 >= 1）
+        result = plan_wake(NOW, "2026-09-01T10:00:00.500Z", 0)
+        self.assertEqual(result["delay_seconds"], 1)
 
 
 class DecideTests(unittest.TestCase):
@@ -174,7 +141,7 @@ def _arm(kwargs):
 
 
 class ArmInstructionTests(unittest.TestCase):
-    """arm_instruction 五种 action: none 原因 + 正常路径形状。"""
+    """arm_instruction 的 none 原因 + background 分支形状。"""
 
     def test_terminal(self):
         result = arm_instruction(**_arm({"status": "completed"}))
@@ -214,70 +181,68 @@ class ArmInstructionTests(unittest.TestCase):
              "resume_block": {"mode": "auto", "count": 0, "max": 3}}))
         self.assertEqual(result, {"action": "none", "reason": "no_reset_at"})
 
-    def test_create_path_shape(self):
+    def test_background_path_shape(self):
         wake_at = "2026-09-01T10:10:30.000Z"
         result = arm_instruction(**_arm({}))
-        self.assertEqual(result["action"], "create")
-        self.assertEqual(result["delay_minutes"], 11)
+        message = "[glm-conductor wake] task t-1: run python3 cli.py" \
+                  " wake t-1 --repo /repo"
+        self.assertEqual(result["action"], "background")
+        self.assertEqual(result["delay_seconds"], 630)
         self.assertEqual(result["wake_at"], wake_at)
-        # k = count + 1 = 2 → k/N = 2/3 出现在 title 与 prompt
+        self.assertEqual(result["message"], message)
         self.assertEqual(
-            result["title"],
-            '%s resume "Ship v3" after quota reset (2/3)'
-            % wake_title_local_hhmm(wake_at))
-        self.assertIn("t-1", result["prompt"])
-        self.assertIn("2/3", result["prompt"])
-        self.assertIn("/repo", result["prompt"])
-        self.assertIn("cli.py", result["prompt"])
-        self.assertIn("--armed", result["prompt"])
-        self.assertEqual(sorted(result),
-                         ["action", "delay_minutes", "prompt", "title",
-                          "wake_at"])
+            result["command"],
+            "sleep 630; echo %s" % shell_single_quote(message))
+        # command 以 "sleep <n>; echo " 开头、以单引号包裹的 message 结尾
+        self.assertTrue(result["command"].startswith("sleep 630; echo "))
+        self.assertTrue(result["command"].endswith("'" + message + "'"))
+        self.assertEqual(
+            sorted(result),
+            ["action", "command", "delay_seconds", "message", "wake_at"])
 
-    def test_prompt_truncates_long_goal(self):
-        goal = "g" * 100
+    def test_reset_too_far(self):
+        # wake_at = 16:11:00 → delay = 22260 > 21600 → 不武装
         result = arm_instruction(**_arm(
-            {"goal": goal,
-             "resume_block": {"mode": "auto", "count": 2, "max": 3}}))
-        self.assertEqual(result["action"], "create")
-        self.assertIn("g" * 60 + "...", result["prompt"])
-        self.assertNotIn(goal, result["prompt"])
+            {"reset_at": "2026-09-01T16:06:00Z"}))
+        self.assertEqual(result, {"action": "none", "reason": "reset_too_far"})
+
+    def test_reset_too_far_boundary_is_exactly_six_hours(self):
+        # 恰 21600 秒（6 小时）不算 too far → 照常武装
+        result = arm_instruction(**_arm(
+            {"reset_at": "2026-09-01T15:55:00Z"}))
+        self.assertEqual(result["action"], "background")
+        self.assertEqual(result["delay_seconds"], 21600)
 
 
-class WakeTitleTests(unittest.TestCase):
-    """wake_title 格式与本地时间口径。"""
+class ShellSingleQuoteTests(unittest.TestCase):
+    """shell_single_quote 三种路径。"""
 
-    def test_title_format_and_local_hhmm(self):
-        title = wake_title("Polish docs", "2026-09-01T10:10:30.000Z", 1, 3)
-        self.assertTrue(
-            re.match(r'^\d{2}:\d{2} resume "Polish docs" after quota reset'
-                     r' \(1/3\)$', title), title)
-        self.assertTrue(
-            title.startswith(wake_title_local_hhmm(
-                "2026-09-01T10:10:30.000Z")))
+    def test_plain_text(self):
+        self.assertEqual(shell_single_quote("hello"), "'hello'")
 
-    def test_title_truncates_goal(self):
-        title = wake_title("g" * 100, "2026-09-01T10:10:30.000Z", 2, 3)
-        self.assertIn("g" * 60 + "...", title)
+    def test_embedded_single_quote(self):
+        self.assertEqual(shell_single_quote("it's"),
+                         "'it'\"'\"'s'")
+
+    def test_double_quotes_and_dollar_pass_through(self):
+        self.assertEqual(shell_single_quote('say "$x" ok'),
+                         '\'say "$x" ok\'')
 
 
-class WakePromptTests(unittest.TestCase):
-    """wake_prompt 规格逐字模板头部与占位符填充。"""
+class WakeMessageTests(unittest.TestCase):
+    """wake_message 规格逐字模板与占位符填充。"""
 
-    def test_template_head_and_placeholders(self):
-        prompt = wake_prompt("t-9", "Polish docs", "/r", 1, 3, "cli.py")
-        self.assertTrue(prompt.startswith(
-            '[glm-conductor wake] task t-9 "Polish docs" auto-resume'
-            " 1/3, repo /r."), prompt)
-        self.assertIn("Step 1: run `python3 cli.py wake t-9 --repo /r`.",
-                      prompt)
-        self.assertIn("--armed <automation_id>", prompt)
-        self.assertIn(
-            "action=noop or action=waiting_user", prompt)
+    def test_template_is_spec_verbatim(self):
+        self.assertEqual(
+            WAKE_MESSAGE_TEMPLATE,
+            "[glm-conductor wake] task {task_id}: run python3"
+            " {cli_path} wake {task_id} --repo {repo_root}")
 
-    def test_template_truncates_goal(self):
-        prompt = wake_prompt("t-9", "h" * 100, "/r", 1, 3, "cli.py")
-        self.assertIn("h" * 60 + "...", prompt)
+    def test_placeholders_filled_verbatim(self):
+        self.assertEqual(
+            wake_message("t-9", "/r", "cli.py"),
+            "[glm-conductor wake] task t-9: run python3 cli.py"
+            " wake t-9 --repo /r")
 
 
 if __name__ == "__main__":

@@ -3,8 +3,8 @@
 """插件装载冒烟检查（v2.2.1 CI 加固 D2）。
 
 用途：
-    静态校验与单元测试之外的第三道轻量闸：回答一个问题——"插件包能否
-    被装载"。覆盖四件事：
+    单元测试之外的轻量闸：回答一个问题——"插件包能否被装载"。
+    覆盖四件事：
       1. marketplace.json / .zcode-plugin/plugin.json 可解析且必需字段齐备；
       2. 目录结构完整：skills/*/SKILL.md 存在；agents/ 存在时须全为 .md
          且非空；hooks/hooks.json 可解析且每个 process 钩子指向的脚本
@@ -12,10 +12,6 @@
       3. runtime 包在跑批 Python 下可真实 import（runtime.task）；
       4. 该模块至少一个纯函数行为符合冻结语义（ownership_scopes）。
     零网络、零模型调用、零状态写副作用；stdlib-only，Python 3.7 兼容。
-
-边界：
-    与 scripts/validate_plugin.py 互补——校验器做全量静态一致性（16 项
-    检查），本脚本只做装载面冒烟，不重复其逐项断言。
 
 退出码：
     0 = 全部通过；1 = 任一检查失败（逐条打印 PASS/FAIL）。
@@ -104,7 +100,10 @@ def smoke_structure():
             for hook in group.get("hooks", []) if isinstance(group, dict) else []:
                 if hook.get("type") != "process":
                     continue
-                script = "/".join(hook.get("args", []))
+                # args[0] 恒为脚本路径（SessionStart 自 v2.7.0 W1 起可
+                # 携带 ${CLAUDE_SESSION_ID} 会话见证模板参——只认首参）
+                args = hook.get("args", [])
+                script = args[0] if args else ""
                 script_path = PLUGIN_ROOT / script.replace(
                     "${ZCODE_PLUGIN_ROOT}/", "")
                 check(script_path.is_file(), "钩子脚本存在: %s" % script)

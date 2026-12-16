@@ -36,16 +36,13 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
-from runtime import recovery, state
+from runtime import recovery, task
 
 # 被测钩子脚本：仓库根 plugins/glm-conductor/hooks/session_start.py
 SESSION_START = (Path(__file__).resolve().parents[1]
                  / "plugins/glm-conductor/hooks/session_start.py")
 
 TID = "advisory-demo-1a2b3c"
-# 矩阵合法的 solo 路由基座（与 test_recovery 同款）
-ROUTE = {"mode": "solo", "delegability": "low", "assurance": "standard",
-         "executor": "main", "continuity": "foreground"}
 
 # 陈旧 / 新鲜的 tick 时刻（删除前的 state schema 词汇，仅用于构造
 # 遗留盘面 fixture；钩子已不读取）
@@ -54,13 +51,14 @@ FRESH_TICK_MS = 2 ** 62  # 遥远未来时刻：删除前口径下必判新鲜
 
 
 def save_task(repo, task_id=TID, status="active"):
-    """在临时仓库构造一个活动任务状态文件（v2.4 状态层正门构造，
-    test_recovery_v24 v24_task 同款：new_task_state + save_state）。"""
-    active = state.new_task_state(
-        task_id, "advisory 冒烟测试目标", dict(ROUTE),
-        repository_root=repo, status=status)
-    state.save_state(repo, active)
-    return active
+    """在临时仓库构造一个任务状态文件（v3 正门构造：task.start_task；
+    非 active 状态经 task.set_status 迁移）。"""
+    started = task.start_task(
+        repo, task_id, "advisory 冒烟测试目标", [],
+        {"worker_model": "account:team-a/GLM-5.3-Flash"})
+    if status != "active":
+        task.set_status(repo, task_id, status)
+    return started
 
 
 def parse_single_line_json(text):

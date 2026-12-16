@@ -1,27 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""CLI workflow-model-select --repo-root 单元测试（v2.5.2 W3）。
+"""CLI --repo 账本根解耦测试（v3 P1-E 改写：workflow-model-select 已随
+v2 CLI 退役，账本根显式解析的事实改在 v3 十动词命令上断言）。
 
---repo-root <path>：任务账本按显式根解析——调用 cwd 不再必须钉在
-目标仓库根（与其它带 <repo_root> 位置参数的命令对齐）；缺省当前
-工作目录保持既有兼容。
+--repo <path>：任务账本按显式根解析——调用 cwd 不再必须钉在目标仓库根
+（十个动词命令都接受 --repo，缺省当前工作目录）。
 
 覆盖：
-  1. cwd 在别处 + --repo-root 指向账本根 → 任务 pin 正常消费
-     （多候选歧义被 pin 打破，exit 0）；
-  2. 不带 --repo-root 时账本仍按 cwd 解析（兼容不变）：外乡
-     cwd 下任务缺失 → exit 1；
-  3. models 绝对路径 + --repo-root 绝对路径：完全 cwd 无关形态；
-  4. 用法闸：--repo-root 缺取值 / 重复 / 位置参数超长 → exit 2。
+  1. cwd 在别处 + --repo 绝对路径 → start 在显式根下创建任务（
+     --models 清单对账通过，exit 0）；
+  2. 不带 --repo 时账本仍按 cwd 解析（兼容不变）：外乡 cwd 下任务
+     缺失 → exit 2（v3 口径：任务不存在是请求拒绝类）；
+  3. --models / --blocks / --repo 全绝对路径：完全 cwd 无关形态；
+  4. 清单对账拒绝（v3 事实：worker_model 不在 --models 清单内 →
+     exit 2）与 --repo 用法闸（缺取值 / 重复 / 位置参数超长 →
+     exit 2）。
 
-零网络：models 清单与任务账本都在 tempfile 临时目录；真实子进程
+零网络：models 清单、blocks 文件与账本都在 tempfile 临时目录；
+start 一律 --no-resume（唤醒规划归 test_cli 的 mock 面）；真实子进程
 调用（cwd 可钉任意目录），仅 Python 3 标准库。
 
 运行：
-    cd <repo_root> && python3 -m unittest tests.test_workflow_model_repo_root -v
+    cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_workflow_model_repo_root -v
 """
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -31,100 +35,140 @@ from pathlib import Path
 CLI_PATH = (Path(__file__).resolve().parents[1] / "plugins" /
             "glm-conductor" / "runtime" / "cli.py")
 
-# runtime import（tests/test_cli_v24.py 同款 sys.path 引导）
+# runtime import（tests/test_cli.py 同款 sys.path 引导）
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
-from runtime import messages, task  # noqa: E402
+from runtime import messages  # noqa: E402
 
-# 测试用模型 id（假账户段，绝不指向任何真实账户；形态约定同
-# tests/test_worker_model_pin.py 的 FLASH_A / FLASH_B）
+# 测试用模型 id（假账户段，绝不指向任何真实账户；v3 --model 直值 +
+# --models 清单对账取代 v2 的任务 pin）
 FLASH_A = "account:team-a/GLM-5.3-Flash"
 FLASH_B = "account:team-b/GLM-5.3-Flash"
 
 TID = "reporoot-ut-9f3b1d"
 
+NODES = [
+    {"id": "impl-a", "objective": "Implement A", "depends_on": [],
+     "ownership": ["src/a/**"]},
+]
 
-class WorkflowModelSelectRepoRootCliTest(unittest.TestCase):
-    """--repo-root：账本根显式解析，cwd 解耦。"""
+
+class RepoRootDecoupleCliTest(unittest.TestCase):
+    """--repo：账本根显式解析，cwd 解耦。"""
 
     def setUp(self):
-        # 账本根（任务 + pin）与调用 cwd 分居两个临时目录
+        # 账本根（任务）与调用 cwd 分居两个临时目录；GLM_CONDUCTOR_HOME
+        # 注入临时目录，绝不读真实用户配置
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.repo = self._tmp.name
         self._cwd_tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._cwd_tmp.cleanup)
         self.foreign_cwd = self._cwd_tmp.name
+        self._home_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._home_tmp.cleanup)
+        self.isolated_home = self._home_tmp.name
 
     def run_cli_cwd(self, cwd, *args):
-        """cwd 可钉任意目录的真实子进程调用，返回 (退出码, stdout)。"""
+        """cwd 可钉任意目录的真实子进程调用，返回 (退出码, stdout)。
+
+        env 注入 GLM_CONDUCTOR_HOME 临时目录（用户配置隔离）。
+        """
+        env = dict(os.environ)
+        env["GLM_CONDUCTOR_HOME"] = self.isolated_home
+        env["PYTHONUTF8"] = "1"
         proc = subprocess.run(
             [sys.executable, str(CLI_PATH)] + list(args),
             cwd=cwd, text=True, capture_output=True,
-            encoding="utf-8", errors="replace")
+            encoding="utf-8", errors="replace", env=env)
         return proc.returncode, proc.stdout
 
-    def write_models(self, models, directory, name="models.json"):
-        """把模型 id 数组写到指定临时目录，返回文件绝对路径。"""
+    def write_json(self, directory, payload, name):
+        """把 JSON 值写到指定临时目录，返回文件绝对路径。"""
         path = Path(directory) / name
-        path.write_text(json.dumps(models, ensure_ascii=False),
+        path.write_text(json.dumps(payload, ensure_ascii=False),
                         encoding="utf-8")
         return str(path)
 
-    def make_task(self):
-        return task.create_task(self.repo, TID, "--repo-root 解析测试",
-                                {"mode": "solo"})
+    def make_blocks(self):
+        return self.write_json(self.repo, NODES, "blocks.json")
 
-    def test_repo_root_resolves_pin_from_foreign_cwd(self):
-        """cwd 在别处 + --repo-root 指向账本根 → 任务 pin 正常消费。"""
-        self.make_task()
-        task.pin_worker_model(self.repo, TID, FLASH_B)
-        models_path = self.write_models([FLASH_A, FLASH_B],
-                                        self.foreign_cwd)
+    def test_repo_root_resolves_start_from_foreign_cwd(self):
+        """cwd 在别处 + --repo 绝对路径 → start 在显式根下创建任务。"""
+        blocks_path = self.make_blocks()
+        models_path = self.write_json(self.foreign_cwd,
+                                      [FLASH_A, FLASH_B], "models.json")
         code, stdout = self.run_cli_cwd(
-            self.foreign_cwd, "workflow-model-select", models_path,
-            "--task-ref", TID, "--repo-root", self.repo)
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(stdout)["subagent_model"], FLASH_B)
+            self.foreign_cwd, "start", TID, "repo-root 解析测试",
+            "--blocks", blocks_path, "--no-resume",
+            "--model", FLASH_B, "--models", models_path,
+            "--repo", self.repo)
+        self.assertEqual(code, 0, stdout)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["worker_model"], FLASH_B)
+        self.assertEqual(payload["task_id"], TID)
+        # 任务账本落在显式根下（cwd 无关）
+        self.assertTrue(
+            (Path(self.repo) / ".glm-conductor" / "tasks" / TID
+             / "state.json").exists())
 
-    def test_without_repo_root_foreign_cwd_missing_task_exit_1(self):
-        """不带 --repo-root 时账本仍按 cwd 解析（兼容不变）：外乡
-        cwd 下任务缺失 → 退出码 1。"""
-        self.make_task()
-        task.pin_worker_model(self.repo, TID, FLASH_A)
-        models_path = self.write_models([FLASH_A], self.foreign_cwd)
+    def test_without_repo_root_foreign_cwd_missing_task_exit_2(self):
+        """不带 --repo 时账本仍按 cwd 解析（兼容不变）：外乡 cwd 下任务
+        缺失 → 退出码 2。"""
+        blocks_path = self.make_blocks()
+        # 先在显式根下创建任务，证明外乡 cwd 不带 --repo 找不到它
         code, stdout = self.run_cli_cwd(
-            self.foreign_cwd, "workflow-model-select", models_path,
-            "--task-ref", TID)
-        self.assertEqual(code, 1)
-        self.assertIn(messages.CLI_WORKFLOW_MODEL_SELECT_TASK_MISSING
-                      % (TID, self.foreign_cwd),
-                      json.loads(stdout)["error"])
+            self.foreign_cwd, "start", TID, "repo-root 解析测试",
+            "--blocks", blocks_path, "--no-resume",
+            "--repo", self.repo)
+        self.assertEqual(code, 0, stdout)
+        code, stdout = self.run_cli_cwd(
+            self.foreign_cwd, "status", TID)
+        self.assertEqual(code, 2)
+        error = json.loads(stdout)["error"]
+        self.assertIn(TID, error)
+        self.assertIn(self.foreign_cwd, error)
 
     def test_absolute_paths_fully_cwd_independent(self):
-        """models 绝对路径 + --repo-root 绝对路径：完全 cwd 无关形态。"""
-        self.make_task()
-        task.pin_worker_model(self.repo, TID, FLASH_A)
-        models_path = self.write_models([FLASH_A], self.repo)
+        """blocks / models / --repo 全绝对路径：完全 cwd 无关形态。"""
+        blocks_path = self.make_blocks()
+        models_path = self.write_json(self.repo, [FLASH_A], "models.json")
         code, stdout = self.run_cli_cwd(
-            self.foreign_cwd, "workflow-model-select", models_path,
-            "--task-ref", TID, "--repo-root", self.repo)
-        self.assertEqual(code, 0)
-        self.assertEqual(json.loads(stdout)["subagent_model"], FLASH_A)
+            self.foreign_cwd, "start", TID, "repo-root 解析测试",
+            "--blocks", blocks_path, "--no-resume",
+            "--model", FLASH_A, "--models", models_path,
+            "--repo", self.repo)
+        self.assertEqual(code, 0, stdout)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["worker_model"], FLASH_A)
+
+    def test_manifest_reconciliation_rejects_unknown_model_exit_2(self):
+        """--model 不在 --models 清单内 → 清单对账拒绝（exit 2）。"""
+        blocks_path = self.make_blocks()
+        models_path = self.write_json(self.repo, [FLASH_A], "models.json")
+        code, stdout = self.run_cli_cwd(
+            self.foreign_cwd, "start", TID, "repo-root 解析测试",
+            "--blocks", blocks_path, "--no-resume",
+            "--model", FLASH_B, "--models", models_path,
+            "--repo", self.repo)
+        self.assertEqual(code, 2)
+        error = json.loads(stdout)["error"]
+        self.assertIn(
+            messages.CLI_START_WORKER_MODEL_NOT_IN_MANIFEST
+            % (FLASH_B, FLASH_B, FLASH_A), error)
 
     def test_repo_root_flag_usage_gates_exit_2(self):
-        """--repo-root 缺取值 / 重复 / 位置参数超长 → 用法口径 2。"""
-        models_path = self.write_models([FLASH_A], self.repo)
+        """--repo 缺取值 / 重复 / 位置参数超长 → 用法口径 2。"""
+        blocks_path = self.make_blocks()
         code, _stdout = self.run_cli_cwd(
-            self.repo, "workflow-model-select", models_path, "--repo-root")
+            self.repo, "start", TID, "goal", "--blocks", blocks_path,
+            "--repo")
         self.assertEqual(code, 2)
         code, _stdout = self.run_cli_cwd(
-            self.repo, "workflow-model-select", models_path,
-            "--repo-root", self.repo, "--repo-root", self.repo)
+            self.repo, "start", TID, "goal", "--blocks", blocks_path,
+            "--repo", self.repo, "--repo", self.repo)
         self.assertEqual(code, 2)
         code, _stdout = self.run_cli_cwd(
-            self.repo, "workflow-model-select", models_path,
-            "--model", FLASH_A, "--task-ref", TID,
-            "--repo-root", self.repo, "extra")
+            self.repo, "status", TID, "extra", "--repo", self.repo)
         self.assertEqual(code, 2)
 
 

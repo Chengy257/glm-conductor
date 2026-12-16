@@ -219,8 +219,8 @@ class TestConcurrentIndependentWriters(TransactionCase):
         self.assertEqual(len(final["workflow_runs"]), 1)
         self.assertEqual(final["workflow_runs"][0]["run_id"], "run-1")
         block = final["resume"]
-        self.assertEqual(block["automation_id"], "auto-txn-001")
-        self.assertEqual(block["automation_state"], "armed")
+        self.assertEqual(block["carrier_id"], "auto-txn-001")
+        self.assertEqual(block["wake_state"], "armed")
         self.assertEqual(final["validation"]["status"], "passed")
         self.assertEqual(final["fix_rounds"], 1)
         self.assertEqual(final.get("status"), "active")
@@ -419,7 +419,7 @@ class TestConcurrentWakeResume(TransactionCase):
         block = final["resume"]
         self.assertEqual(block["count"], 1)  # 不丢也不重
         self.assertEqual(block["max"], 1)
-        self.assertEqual(block["automation_state"], "fired")
+        self.assertEqual(block["wake_state"], "fired")
         self.assertEqual(final["status"], "active")
         names = self.journal_names(tid)
         self.assertEqual(names.count("wake_resumed"), 1)

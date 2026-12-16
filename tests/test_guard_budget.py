@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""hooks.stop_gate 守卫总预算定向测试（v2.6.0 Phase C，WP-R3 / P1-2）。
+"""hooks.stop_gate 守卫总预算定向测试（v3 schema 适配版）。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_guard_budget -v
@@ -117,11 +117,12 @@ class GuardBudgetCase(unittest.TestCase):
             ownership=("src/%s.py" % node_id,))
 
     def make_task(self, task_id=None):
-        """创建缺省 delegate/standard 活动任务，返回状态 dict。"""
-        return task.create_task(
+        """创建缺省 final_review=False 的活动任务（task.start_task 正门）。"""
+        return task.start_task(
             self.repo, task_id or self.tid, "守卫预算定向测试",
-            {"mode": "delegate", "assurance": "standard"},
-            [self.node()])
+            [self.node()],
+            {"worker_model": "account:team-a/GLM-5.3-Flash",
+             "final_review": False})
 
     def tighten_budget(self, value=TIGHT_BUDGET_MS, git_timeout="30"):
         """注入守卫预算环境（预算收紧档 + env 单次超时调大到 30s）。"""
@@ -432,7 +433,7 @@ class TestStatusSharing(GuardBudgetCase):
         self.assertEqual(
             [item.get("event") for item in journal.read_events(
                 self.repo, self.tid)][-1],
-            "task_completed")
+            "task_finished")
 
     def test_sharing_state_not_leaked_after_turn(self):
         """守卫回合结束（finally 注销）后共享状态不残留：回合外再连需
@@ -484,7 +485,7 @@ class TestNormalBlockPathUnaffected(GuardBudgetCase):
         decision = json.loads(lines[0])
         self.assertEqual(decision["decision"], "block")
         self.assertIn(stop_gate.VALIDATION_MISSING_REASON_TEMPLATE
-                      % (self.tid, None), decision["reason"])
+                      % (self.tid, None, self.tid), decision["reason"])
         # reason 内换行已被 json 转义——物理单行不因中文多行理由破坏
         self.assertNotIn("\n", json.dumps(decision, ensure_ascii=False))
         # 正常拦截不是降级：stderr 无 ENFORCEMENT DEGRADED

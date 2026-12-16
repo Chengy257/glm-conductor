@@ -35,11 +35,12 @@
         解析生效根（绑定优先，缺省回退账本根）。
 
 v3 顶层 schema（validate_state 的权威规则）：
-    必填顶层键恰为十四键：task_id / goal / repository / blocks /
+    必填顶层键恰为十三键：task_id / goal / repository / blocks /
     status / assure / final_review / fix_rounds / workflow_runs /
-    validation / review / resume / worker_model /
-    auto_approve_workflow；未知顶层键忽略（向前兼容）。交叉约束：
-    assure="strict" 时 final_review 必须 True。
+    validation / review / resume / worker_model；未知顶层键忽略
+    （向前兼容）。交叉约束：assure="strict" 时 final_review 必须
+    True。v3 的免确认是仓库级配置（config.auto_approve_workflow），
+    与任务无关——同名任务字段已随本版退役。
 
 durable status 恰为五态：
     active / waiting_user / completed / cancelled / failed；
@@ -98,8 +99,8 @@ REVIEW_VERDICTS = ("ship", "fix-first", "rethink")
 RUN_KINDS = ("implement", "fix")
 # resume.mode 词汇（manual 缺省 / auto 显式授权自动唤醒恢复）
 RESUME_MODES = ("manual", "auto")
-# resume.automation_state 词汇（none 未武装 / armed 已武装 / fired 已触发）
-AUTOMATION_STATES = ("none", "armed", "fired")
+# resume.wake_state 词汇（none 未武装 / armed 已武装 / fired 已触发）
+WAKE_STATES = ("none", "armed", "fired")
 
 # 顶层状态转换表：键 = 旧 status，值 = 允许的直接后继（终态无表项 =
 # 不接受任何转换——终态不得静默重开）。save_state 与 update_task_
@@ -115,11 +116,12 @@ TASK_ID_KEYS = ("task_id",)
 # task_id 合法格式：字母数字开头，仅含字母数字与连字符
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
 
-# 必填顶层键（缺一即非法；未知顶层键忽略，向前兼容）
+# 必填顶层键（缺一即非法；未知顶层键忽略，向前兼容）——v3 恰十三键
+# （auto_approve_workflow 已退役为仓库级配置，与任务无关）
 _REQUIRED_TOP_KEYS = (
     "task_id", "goal", "repository", "blocks", "status", "assure",
     "final_review", "fix_rounds", "workflow_runs", "validation",
-    "review", "resume", "worker_model", "auto_approve_workflow")
+    "review", "resume", "worker_model")
 
 # workflow_runs 条目的恰四键
 _WORKFLOW_RUN_KEYS = ("run_id", "kind", "resumed_from", "recorded_at")
@@ -128,8 +130,8 @@ _WORKFLOW_RUN_KEYS = ("run_id", "kind", "resumed_from", "recorded_at")
 _VALIDATION_KEYS = ("status", "change_id", "summary", "commands",
                     "recorded_at")
 _REVIEW_KEYS = ("reviewer", "verdict", "change_id", "findings", "round")
-_RESUME_KEYS = ("mode", "max", "count", "automation_id", "wake_at",
-                "armed_at", "automation_state")
+_RESUME_KEYS = ("mode", "max", "count", "carrier_id", "wake_at",
+                "armed_at", "wake_state")
 
 
 # —— 路径定位 ——
@@ -347,11 +349,11 @@ def _validate_review(review) -> "list[str]":
 
 
 def _validate_resume(block) -> "list[str]":
-    """校验 resume 块（v3 恰七键闭合形状：模式 + 预算 + 自动唤醒）。
+    """校验 resume 块（v3 恰七键闭合形状：模式 + 预算 + 唤醒载体）。
 
     恰含七键：mode ∈ RESUME_MODES / max 与 count（int，bool 不算，
-    >= 0，且 count <= max）/ automation_id / wake_at / armed_at
-    （None 或非空 str）/ automation_state ∈ AUTOMATION_STATES。
+    >= 0，且 count <= max）/ carrier_id / wake_at / armed_at
+    （None 或非空 str）/ wake_state ∈ WAKE_STATES。
     """
     if not isinstance(block, dict):
         return [messages.STATE_RESUME_NOT_OBJECT]
@@ -374,17 +376,16 @@ def _validate_resume(block) -> "list[str]":
     if _valid_count(count) and _valid_count(mx) and count > mx:
         errors.append(
             messages.STATE_RESUME_BUDGET_INVARIANT % (count, mx))
-    for key in ("automation_id", "wake_at", "armed_at"):
+    for key in ("carrier_id", "wake_at", "armed_at"):
         value = block.get(key)
         if value is not None and (
                 not isinstance(value, str) or value == ""):
             errors.append(
-                messages.STATE_RESUME_AUTOMATION_FIELD_INVALID % key)
-    automation_state = block.get("automation_state")
-    if automation_state not in AUTOMATION_STATES:
+                messages.STATE_RESUME_CARRIER_FIELD_INVALID % key)
+    wake_state = block.get("wake_state")
+    if wake_state not in WAKE_STATES:
         errors.append(_enum_error(
-            "resume.automation_state", automation_state,
-            AUTOMATION_STATES))
+            "resume.wake_state", wake_state, WAKE_STATES))
     return errors
 
 
@@ -400,18 +401,11 @@ def _validate_worker_model(model_id) -> "list[str]":
     return []
 
 
-def _validate_auto_approve(value) -> "list[str]":
-    """校验顶层 auto_approve_workflow 键：必须为 bool。"""
-    if not isinstance(value, bool):
-        return [messages.STATE_AUTO_APPROVE_INVALID]
-    return []
-
-
 def validate_state(state) -> "list[str]":
     """校验 v3 状态 dict，返回错误消息列表（英文，含字段路径）。
 
     空列表 = 合法；不抛异常；state 非 dict → ["state must be a JSON
-    object"]。必填顶层键（_REQUIRED_TOP_KEYS）恰为十四键；未知顶层
+    object"]。必填顶层键（_REQUIRED_TOP_KEYS）恰为十三键；未知顶层
     键忽略（向前兼容）。交叉约束：assure="strict" 时 final_review
     必须 True。
     """
@@ -486,11 +480,6 @@ def validate_state(state) -> "list[str]":
     if "worker_model" in state:
         errors.extend(_validate_worker_model(state["worker_model"]))
 
-    # auto_approve_workflow（必须 bool）
-    if "auto_approve_workflow" in state:
-        errors.extend(
-            _validate_auto_approve(state["auto_approve_workflow"]))
-
     # 交叉约束：strict 保障级别强制终审
     if state.get("assure") == "strict" and state.get("final_review") is not True:
         errors.append(messages.STATE_ASSURE_STRICT_FINAL_REVIEW_REQUIRED)
@@ -502,7 +491,7 @@ def validate_state(state) -> "list[str]":
 
 def new_task_state(task_id, goal, *, repository_root, blocks=(),
                    assure="standard", final_review=True, worker_model,
-                   auto_approve_workflow=True, resume=None) -> dict:
+                   resume=None) -> dict:
     """构造带默认值的 v3 完整状态 dict（只构造不校验）。
 
     参数：
@@ -516,11 +505,11 @@ def new_task_state(task_id, goal, *, repository_root, blocks=(),
       - final_review：终审开关（缺省 True；strict 级别要求 True——
         交叉约束由 validate_state 收口）；
       - worker_model（关键字专用，必填）：provider 全限定模型 id；
-      - auto_approve_workflow：任务级工作流提交免确认授权（缺省
-        True）；构造恒写键（v3 中它是必填顶层键）；
       - resume：None → 手动模式零预算初始块；dict → 取其 mode
-        （缺省 "manual"）与 max（缺省 0），count 初始 0、三个
-        automation 字段 None、automation_state 初始 "none"。
+        （缺省 "manual"）与 max（缺省 0），count 初始 0、carrier_id /
+        wake_at / armed_at 初始 None、wake_state 初始 "none"。
+        v3 的免确认是仓库级配置（config.auto_approve_workflow），与
+        任务无关——本构造不再写任何同名任务键。
 
     构造结果恒含 validation / review（五键全 null 未记录态）、
     workflow_runs（[]）与 fix_rounds（0）。
@@ -567,13 +556,12 @@ def new_task_state(task_id, goal, *, repository_root, blocks=(),
             "mode": resume_block["mode"],
             "max": resume_block["max"],
             "count": 0,
-            "automation_id": None,
+            "carrier_id": None,
             "wake_at": None,
             "armed_at": None,
-            "automation_state": "none",
+            "wake_state": "none",
         },
         "worker_model": worker_model,
-        "auto_approve_workflow": auto_approve_workflow,
     }
     bind_repository_root(st, repository_root)
     return st

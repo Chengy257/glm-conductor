@@ -8,13 +8,13 @@
     源值域 startup/resume/clear/compact，应用重开会话恢复（resume）
     也触发恢复注入；改动为纯放宽（加法），stdin 源值本不消费）挂在
     SessionStart 事件上：新会话启动 / resume / compact / clear 时，
-    查 runtime.recovery 的恢复发现（纯本地：
-    state.json 只读；v2.4 P2-E 起为任务级最小恢复摘要——每任务仅
-    task id / goal / repository / status / route / workflow run id /
-    quota 等待态 / 下一安全动作，v2.3 遗留任务一行式，无任何单元级
-    对账），把存在未完成任务时的 resume context 文本（头部逐字
-    "GLM CONDUCTOR RESUME CONTEXT"）以 additionalContext 注入新会话，
-    使主会话无需依赖模型记忆即可续作——连续性缺口 R2 的机械修复。
+    查 runtime.recovery 的恢复发现（纯本地：state.json 只读；v3 起
+    为任务级恢复摘要——每任务 task id / goal / status / assure /
+    final_review / runs / last_run_id / 下一步动作与对应操作提示，
+    corrupt 任务目录显式提示），把存在未完成任务时的 resume context
+    文本（头部逐字 "GLM CONDUCTOR RESUME CONTEXT"）以
+    additionalContext 注入新会话，使主会话无需依赖模型记忆即可续作
+    ——连续性缺口 R2 的机械修复。
 
     无 active 任务 → stdout 恒空（完全安静，零噪音）；有 → stdout
     单行 JSON hookSpecificOutput（hookEventName="SessionStart"，
@@ -25,8 +25,8 @@
     本钩子不调模型、不联网、不执行 implementation、不消耗 quota、
     无 git subprocess——只调 recovery.build_recovery_summary /
     render_resume_context 两个本地读取面函数（timeoutMs 5000 内完成；
-    v2.4 P2-E：两函数签名与 v2.3 一致，恢复渲染细节归 runtime.recovery
-    的 v2.4 重写，本钩子只换注入文本内容、不动调用形状）。
+    两函数签名沿袭不变，恢复渲染细节归 runtime.recovery，本钩子只
+    注入其渲染文本、不动调用形状）。
     git 操作不做：恢复建议里提示由模型后续执行。
 
 stdin 纪律：
@@ -59,12 +59,10 @@ repo_root 口径：
     目录——与 stop_gate 同口径。
 
 来源：
-    v2.1 设计（已蒸馏入 docs/architecture.md）；v2.4 Phase 2 P2-E
-    （W5 恢复简化：恢复渲染路径随 runtime.recovery 重写换面）；
-    v2.4 Phase 3 P3-D（Q4 收口：v2.3.1 起挂载的只读额度时钟 advisory
-    渲染块随其后端整体删除——本钩子回归纯本地恢复上下文注入单一
-    职责，主流程即 build_recovery_summary → render_resume_context →
-    注入）。
+    v2.1 设计（已蒸馏入 docs/architecture.md）；v2.4 P2-E 恢复简化
+    与 P3-D advisory 删除的历史沿革不再展开——v3 的恢复渲染路径由
+    runtime.recovery 的 v3 重写承载，主流程即 build_recovery_summary
+    → render_resume_context → 注入。
 """
 
 import json

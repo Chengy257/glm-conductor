@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Phase E（WP-C）发布面卫生定向测试（v2.6.0，规格 §6 P3 卫生项）。
+"""发布面卫生定向测试（v3 P1-E 改写：退役机制删除后的引用完整性）。
 
 覆盖三条卫生项的静态 / 完整性面（行为面归各域测试文件）：
-  1. quota/window_math.py 死代码删除后的引用完整性：
+  1. v3 P1-E §1 删除的退役机制文件引用完整性（carrier /
+     workflow.submission / quota.report / runtime.commands 空包）：
      - 模块文件已删、import 级不可达（ModuleNotFoundError）；
      - 生产源零 import 残留（grep 级：import / from-import 两形态；
-       time_utils.py docstring 中的历史名词提及——非 import——不在
-       契约内）；
+       目标模块名覆盖 carrier / submission / report /
+       archive_legacy_tasks / validate_plugin——脚本侧退役文件无包
+       路径，只能 grep 级把守；docstring 中的历史名词提及——非
+       import——不在契约内）；
      - runtime 包全部子模块可独立 import（删除未留下悬空引用）。
   2. hooks.json 自述版本无关：description 不再携带本插件版本号
      （「GLM Conductor hooks」，非历史形态「GLM Conductor v2.4
      hooks」——自述随发布版本漂移会让每次发版产生无意义 diff），
-     且 SessionStart + Stop 结构 / matcher / 脚本指向 / 超时预算
-     完好（版本无关不等于结构松绑）。
+     且 SessionStart + Stop + PermissionRequest 结构 / matcher /
+     脚本指向 / 超时预算完好（版本无关不等于结构松绑）。
   3. quota/_http.py 异常分类源面：传输层 catch 元组含
      http.client.HTTPException（IncompleteRead / BadStatusLine 等
      响应层异常归 network），模块零裸 except:（「无裸异常泄漏」的
@@ -24,7 +27,7 @@
 仅 Python 3 标准库。
 
 运行：
-    cd <repo_root> && python3 -m unittest tests.test_release_hygiene -v
+    cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_release_hygiene -v
 """
 
 import ast
@@ -54,47 +57,73 @@ def production_sources():
     return [p for p in paths if "__pycache__" not in p.parts]
 
 
-# —— ④ window_math.py 删除后的引用完整性 ——
+# —— ① 退役机制删除后的引用完整性 ——
 
-class WindowMathReferenceIntegrityTest(unittest.TestCase):
-    """window_math.py（v2.1 沉淀的死代码：docstring 声称的存活消费方
-    不存在、_earliest_reset_plus min 口径与现行 plan_resume max 口径
-    语义相反）删除后：零文件、零可达、零 import 残留、包完整性不破。"""
+# v3 P1-E §1 删除的运行时模块（包相对名 + 脚本侧退役文件名）
+RETIRED_RUNTIME_MODULES = (
+    "runtime.carrier",
+    "runtime.workflow.submission",
+    "runtime.quota.report",
+    "runtime.commands",
+)
+# 生产源零 import 残留的退役模块名（脚本侧退役文件无包路径，同名
+# grep 级把守）
+RETIRED_MODULE_NAMES = ("carrier", "submission", "report",
+                        "archive_legacy_tasks", "validate_plugin")
 
-    def test_module_file_deleted(self):
+
+class RetiredModulesReferenceIntegrityTest(unittest.TestCase):
+    """v3 P1-E §1 删除的退役机制（wake-carrier OS 载体 /
+    workflow 提交模型选型 / quota 只读诊断 / runtime.commands 空包 /
+    两个退役脚本）删除后：零文件、零可达、零 import 残留、包完整性
+    不破。"""
+
+    def test_module_files_deleted(self):
+        for module in RETIRED_RUNTIME_MODULES:
+            rel = module.replace(".", "/") + ".py"
+            with self.subTest(module=module):
+                self.assertFalse(
+                    (PLUGIN_ROOT / rel).exists(),
+                    "%s.py 应已删除（v3 P1-E 退役）" % rel)
+        # runtime.commands 空包整个消失（__init__.py 一并删除）
         self.assertFalse(
-            (PLUGIN_ROOT / "runtime" / "quota" / "window_math.py").exists(),
-            "runtime/quota/window_math.py 应已删除（死代码）")
+            (PLUGIN_ROOT / "runtime" / "commands").exists(),
+            "runtime/commands 空包应已删除")
 
     def test_import_level_unreachable(self):
-        try:
-            importlib.import_module("runtime.quota.window_math")
-        except ModuleNotFoundError:
-            pass  # 预期：模块已删，import 级不可达
-        else:
-            self.fail("runtime.quota.window_math 仍可 import——删除不完整")
+        for module in RETIRED_RUNTIME_MODULES:
+            with self.subTest(module=module):
+                try:
+                    importlib.import_module(module)
+                except ModuleNotFoundError:
+                    pass  # 预期：模块已删，import 级不可达
+                else:
+                    self.fail(
+                        "%s 仍可 import——删除不完整" % module)
 
     def test_no_import_residue_in_production_source(self):
-        # grep 级断言：生产源零 window_math import 残留（三种形态：
-        # import x.window_math / from…window_math…import / from…import
-        # …window_math）。docstring / 注释里的历史名词提及不是 import，
+        # grep 级断言：生产源零退役模块 import 残留（三种形态：
+        # import x.<name> / from…<name>…import / from…import
+        # …<name>）。docstring / 注释里的历史名词提及不是 import，
         # 不在本断言契约内。
-        import_pattern = re.compile(
-            r"^\s*(?:import\s+\S*window_math"
-            r"|from\s+[\w.]*window_math[\w.]*\s+import"
-            r"|from\s+[\w.]+\s+import\s+[^#\n]*\bwindow_math\b)",
-            re.MULTILINE)
         offenders = []
         for path in production_sources():
             text = path.read_text(encoding="utf-8")
-            if import_pattern.search(text):
-                offenders.append(str(path))
+            for name in RETIRED_MODULE_NAMES:
+                import_pattern = re.compile(
+                    r"^\s*(?:import\s+\S*%s"
+                    r"|from\s+[\w.]*%s[\w.]*\s+import"
+                    r"|from\s+[\w.]+\s+import\s+[^#\n]*\b%s\b)"
+                    % (name, name, name),
+                    re.MULTILINE)
+                if import_pattern.search(text):
+                    offenders.append("%s (%s)" % (path, name))
         self.assertEqual(offenders, [],
-                         "生产源存在 window_math import 残留：%r" % offenders)
+                         "生产源存在退役模块 import 残留：%r" % offenders)
 
     def test_runtime_package_fully_importable(self):
         # 完整性面：runtime 包全部子模块（含 quota 适配器 / workflow
-        # 编译器 / commands）可独立 import——删除未留下悬空引用
+        # 编译器）可独立 import——删除未留下悬空引用
         package_root = PLUGIN_ROOT / "runtime"
         checked = 0
         for path in sorted(package_root.rglob("*.py")):

@@ -103,8 +103,7 @@ class TestValidateState(TempRepoTest):
         """缺任一必填键恰报一条缺键错误。"""
         for key in ("task_id", "goal", "repository", "blocks", "status",
                     "assure", "final_review", "fix_rounds", "workflow_runs",
-                    "validation", "review", "resume", "worker_model",
-                    "auto_approve_workflow"):
+                    "validation", "review", "resume", "worker_model"):
             st = make_state()
             del st[key]
             errors = state.validate_state(st)
@@ -162,12 +161,6 @@ class TestValidateState(TempRepoTest):
         for ok in ("account:t/m", "prov/model", "a/b/c"):
             self.assertEqual(
                 state.validate_state(make_state(worker_model=ok)), [])
-
-    def test_auto_approve_bool_required(self):
-        for bad in (None, 1, "yes"):
-            errors = state.validate_state(make_state(auto_approve_workflow=bad))
-            self.assertEqual(
-                errors, [messages.STATE_AUTO_APPROVE_INVALID], repr(bad))
 
     def test_blocks_node_error_prefix_and_graph(self):
         """节点级错误带 blocks[i]. 前缀；整图错误 nodes[i] 改写 blocks[i]。"""
@@ -303,9 +296,8 @@ class TestValidateState(TempRepoTest):
             [])
 
     def test_resume_block(self):
-        good = {"mode": "auto", "max": 2, "count": 1, "automation_id": "a",
-                "wake_at": "w", "armed_at": "t",
-                "automation_state": "armed"}
+        good = {"mode": "auto", "max": 2, "count": 1, "carrier_id": "c",
+                "wake_at": "w", "armed_at": "t", "wake_state": "armed"}
         self.assertEqual(
             state.validate_state(make_state(resume=good)), [])
         # 键集不匹配
@@ -328,21 +320,21 @@ class TestValidateState(TempRepoTest):
             good, count=True)))
         self.assertTrue(
             any("resume.count" in error for error in errors), repr(errors))
-        # automation_state 词汇
+        # wake_state 词汇
         errors = state.validate_state(make_state(resume=dict(
-            good, automation_state="waiting"))
+            good, wake_state="waiting"))
         )
         self.assertTrue(
-            any("resume.automation_state" in error for error in errors),
+            any("resume.wake_state" in error for error in errors),
             repr(errors))
-        # automation 字段空 str 拒绝、None 合法
+        # carrier 字段空 str 拒绝、None 合法
         errors = state.validate_state(make_state(resume=dict(
             good, wake_at="")))
         self.assertTrue(
             any("resume.wake_at" in error for error in errors), repr(errors))
         manual = {"mode": "manual", "max": 0, "count": 0,
-                  "automation_id": None, "wake_at": None, "armed_at": None,
-                  "automation_state": "none"}
+                  "carrier_id": None, "wake_at": None, "armed_at": None,
+                  "wake_state": "none"}
         self.assertEqual(
             state.validate_state(make_state(resume=manual)), [])
 
@@ -380,9 +372,10 @@ class TestNewTaskState(TempRepoTest):
                            "round": None})
         self.assertEqual(
             st["resume"], {"mode": "manual", "max": 0, "count": 0,
-                           "automation_id": None, "wake_at": None,
-                           "armed_at": None, "automation_state": "none"})
-        self.assertEqual(st["auto_approve_workflow"], True)
+                           "carrier_id": None, "wake_at": None,
+                           "armed_at": None, "wake_state": "none"})
+        # v3 P1-C：免确认是仓库级配置，任务 schema 不再携带该字段
+        self.assertNotIn("auto_approve_workflow", st)
         self.assertEqual(
             st["repository"], {"root": str(Path(self.repo).resolve())})
 
@@ -392,8 +385,8 @@ class TestNewTaskState(TempRepoTest):
             worker_model=VALID_MODEL)
         self.assertEqual(
             st["resume"], {"mode": "manual", "max": 0, "count": 0,
-                           "automation_id": None, "wake_at": None,
-                           "armed_at": None, "automation_state": "none"})
+                           "carrier_id": None, "wake_at": None,
+                           "armed_at": None, "wake_state": "none"})
 
     def test_resume_from_partial_dict(self):
         st = state.new_task_state(
@@ -402,7 +395,7 @@ class TestNewTaskState(TempRepoTest):
         self.assertEqual(st["resume"]["mode"], "auto")
         self.assertEqual(st["resume"]["max"], 0)
         self.assertEqual(st["resume"]["count"], 0)
-        self.assertEqual(st["resume"]["automation_state"], "none")
+        self.assertEqual(st["resume"]["wake_state"], "none")
 
     def test_resume_from_full_dict(self):
         st = state.new_task_state(
@@ -411,8 +404,8 @@ class TestNewTaskState(TempRepoTest):
         self.assertEqual(st["resume"]["mode"], "auto")
         self.assertEqual(st["resume"]["max"], 3)
         self.assertEqual(st["resume"]["count"], 0)
-        self.assertEqual(st["resume"]["automation_id"], None)
-        self.assertEqual(st["resume"]["automation_state"], "none")
+        self.assertEqual(st["resume"]["carrier_id"], None)
+        self.assertEqual(st["resume"]["wake_state"], "none")
 
     def test_blocks_type_error(self):
         for bad in ("nope", 7, {"id": "x"}):

@@ -40,9 +40,9 @@
 
 纪律（本模块的硬边界）：
     - 绝不重试网络：一次 fetch 失败即降级（quota 是 best-effort 观测
-      面，重试只会拖慢派发路径）；provider 探测按 report.py 的装配
-      顺序（zai → bigmodel，任一成功即用）逐个尝试一轮后立即放弃，
-      不对同一 provider 二次尝试；
+      面，重试只会拖慢派发路径）；provider 探测按 _PROVIDER_ORDER
+      装配顺序（zai → bigmodel，任一成功即用）逐个尝试一轮后立即
+      放弃，不对同一 provider 二次尝试；
     - 异常绝不外泄：QuotaProviderError 只取 kind 分类、其余异常只取
       类型名进 reason——绝不透传异常文本（可能携带 URL / 响应体）；
     - credential safety（§37）：返回 dict 与缓存文件绝不含凭证材料
@@ -56,7 +56,7 @@
     - now 注入（None → 当前 UTC）供测试；timeout_seconds 透传
       provider 构造（None → provider 默认 5.0 秒，§37 条款 3）。
 
-测试注入纪律（全部测试零真实网络，对齐 report.py）：
+测试注入纪律（全部测试零真实网络）：
     provider 构造经模块级工厂 _build_providers(api_key, timeout_seconds)
     （测试 monkeypatch 本函数注入 fake provider）；凭证解析经模块级
     resolve_credential 名字（测试 monkeypatch 注入，或注入
@@ -65,10 +65,7 @@
 依赖：
     仅 Python 3.7 标准库（json / os / datetime / hashlib）+ runtime.durable_io
     （v2.2.1 WU-221-A2 起缓存原子写委托其 atomic_write_json），零第
-    三方依赖，`python3 -S` 可运行。provider 装配照抄 runtime/quota/
-    report.py（_PROVIDER_ORDER + 逐个探测、任一成功即用；report.py
-    本身不改，允许少量重复，见 _PROVIDER_ORDER 处注释）。风格对齐
-    runtime/quota/parser.py。
+    三方依赖，`python3 -S` 可运行。风格对齐 runtime/quota/parser.py。
 
 来源：
     v2.1 设计（已蒸馏入 docs/architecture.md：Runtime Quota 集成，
@@ -112,20 +109,19 @@ CACHE_TTL_FRESH_SECONDS = 300
 # 不新增顶层散落文件）
 CACHE_FILE_NAME = "quota-cache.json"
 
-# provider 探测顺序（照抄 runtime/quota/report.py 的 _PROVIDER_ORDER：
-# zai 在前 bigmodel 在后，任一成功即用——provider 类与凭证形态的
-# 对应关系与 report.py 保持一致，report.py 本身不改）
+# provider 探测顺序：zai 在前 bigmodel 在后，任一成功即用（provider
+# 类与凭证形态的对应关系以此为准）
 _PROVIDER_ORDER = (("zai", ZaiQuotaProvider), ("bigmodel", BigModelQuotaProvider))
 
 
-# —— 测试注入点：模块级 provider 工厂（对齐 report.py._build_providers） ——
+# —— 测试注入点：模块级 provider 工厂 ——
 
 def _build_providers(api_key, timeout_seconds=None):
     """按探测顺序构造 [(name, provider)]（测试 monkeypatch 本函数）。
 
-    照抄 report.py 的装配，仅追加 timeout_seconds 透传（None →
-    provider 构造默认 5.0 秒；非 None 时以关键字参数传入，provider
-    签名的其余参数保持默认）。
+    timeout_seconds 透传 provider 构造（None → provider 构造默认
+    5.0 秒；非 None 时以关键字参数传入，provider 签名的其余参数
+    保持默认）。
     """
     if timeout_seconds is None:
         return [(name, cls(api_key)) for name, cls in _PROVIDER_ORDER]
@@ -133,7 +129,7 @@ def _build_providers(api_key, timeout_seconds=None):
             for name, cls in _PROVIDER_ORDER]
 
 
-# —— 时间助手（口径与 report.py 一致；原同源的 scheduler.py 已删） ——
+# —— 时间助手 ——
 
 def _normalize_now(now):
     """归一 now 注入参数：None → 当前 UTC；datetime / ISO 串 → 时刻。
@@ -474,9 +470,9 @@ def resolve_window(repo_root, *, now=None) -> dict:
 
     参数：
       - repo_root：仓库 / 账本根（语义同 resolve_quota_detail）；
-      - now：参考时刻注入（同 resolve_quota_detail；按规格逐字口径
-        只透传给 resolve_quota_detail 的缓存新鲜期判定，
-        earliest_future_reset_at 恒用当前时钟）。
+      - now：参考时刻注入（同 resolve_quota_detail；透传给缓存新鲜
+        期判定与 parser.earliest_future_reset_at 的「未来」判定，
+        None → 两处均用当前时钟）。
 
     返回（键冻结，四键；绝不含凭证材料，§37）：
       {"status": <四态之一或 None>,
@@ -488,8 +484,8 @@ def resolve_window(repo_root, *, now=None) -> dict:
     percent 与 reset_at 为 None；否则 remaining_percent 取 kind ==
     "five_hour" 的首个窗口的 remaining_percent（没有则 None）；
     reset_at 取 parser.earliest_future_reset_at(parser.evaluate(
-    snapshot))。任何异常 → status "UNKNOWN"、source None、其余
-    None（观测面 fail-open，绝不抛给调用方）。
+    snapshot), now=now)。任何异常 → status "UNKNOWN"、source None、
+    其余 None（观测面 fail-open，绝不抛给调用方）。
     """
     status = None
     source = None
@@ -509,7 +505,7 @@ def resolve_window(repo_root, *, now=None) -> dict:
                         remaining_percent = window.get("remaining_percent")
                         break
             reset_at = parser.earliest_future_reset_at(
-                parser.evaluate(snapshot))
+                parser.evaluate(snapshot), now=now)
     except Exception:
         # 观测面绝不抛异常：任何环节失败 → UNKNOWN / None 降级
         return {

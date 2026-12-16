@@ -17,11 +17,11 @@
       validation 拒绝；验收后又 launch 新 run 时拒绝；再次 validate
       后放行；fix-first 累加 fix_rounds 且到上限拒绝；rethink 归零；
       ship 不变；round 字段正确；终态冻结；形状拒绝；
-    - arm_wake：成功形状与 wake_armed 事件；manual 模式拒绝；空 id /
-      空 wake_at 拒绝；
+    - arm_wake：成功形状与 wake_armed 事件；manual 模式拒绝；空
+      carrier_id / 空 wake_at 拒绝；
     - record_wake_resumed：count 递增、waiting_user → active、
-      automation_state 变 "fired"、事件 payload；预算耗尽拒绝；
-      manual 拒绝；终态冻结；
+      wake_state 变 "fired"（carrier_id 保留）、事件 payload；预算
+      耗尽拒绝；manual 拒绝；终态冻结；
     - set_status：active ↔ waiting_user 双向与同态幂等；终态词汇拒
       绝；迁入 waiting_user 落事件、迁入 active 不落事件；终态迁移
       拒绝；
@@ -152,10 +152,11 @@ class TestStartTask(TaskCase):
         self.assertEqual(st["resume"]["mode"], "manual")
 
     def test_start_flags_and_strict_cross_constraint(self):
-        st = self.start(task_id="t-flags", final_review=False,
-                        auto_approve_workflow=False)
+        st = self.start(task_id="t-flags", final_review=False)
         self.assertIs(st["final_review"], False)
-        self.assertIs(st["auto_approve_workflow"], False)
+        # v3 P1-C：auto_approve_workflow 不再是任务字段（options 中的
+        # 同名项不再被读取）
+        self.assertNotIn("auto_approve_workflow", st)
         # strict + final_review=False → validate 拒绝（交叉约束）
         with self.assertRaises(ValueError):
             self.start(task_id="t-strict-bad", assure="strict",
@@ -433,31 +434,31 @@ class TestArmWake(TaskCase):
 
     def test_arm_wake_success_shape_and_event(self):
         self.start(task_id="t-auto", resume={"mode": "auto", "max": 2})
-        st = task.arm_wake(self.repo, "t-auto", "auto-id-1",
+        st = task.arm_wake(self.repo, "t-auto", "carrier-bg-1",
                            "2026-01-02T00:00:00+00:00")
         block = st["resume"]
-        self.assertEqual(block["automation_id"], "auto-id-1")
+        self.assertEqual(block["carrier_id"], "carrier-bg-1")
         self.assertEqual(block["wake_at"], "2026-01-02T00:00:00+00:00")
         self.assertIsInstance(block["armed_at"], str)
         self.assertTrue(block["armed_at"])
-        self.assertEqual(block["automation_state"], "armed")
+        self.assertEqual(block["wake_state"], "armed")
         self.assertEqual(self.journal_names("t-auto"),
                          ["task_started", "wake_armed"])
         event = journal.read_events(self.repo, "t-auto")[1]
-        self.assertEqual(event["automation_id"], "auto-id-1")
+        self.assertEqual(event["carrier_id"], "carrier-bg-1")
         self.assertEqual(event["wake_at"], "2026-01-02T00:00:00+00:00")
         self.assertEqual(event["count"], 0)
 
     def test_arm_wake_manual_rejected(self):
         self.start(task_id="t-manual")
         with self.assertRaises(ValueError) as cm:
-            task.arm_wake(self.repo, "t-manual", "auto-id", "w")
+            task.arm_wake(self.repo, "t-manual", "carrier-bg", "w")
         self.assertIn('resume.mode "auto"', str(cm.exception))
 
     def test_arm_wake_empty_id_and_wake_at_rejected(self):
-        for automation_id in ("", None, 42):
+        for carrier_id in ("", None, 42):
             with self.assertRaises(ValueError):
-                task.arm_wake(self.repo, "t-x", automation_id, "w")
+                task.arm_wake(self.repo, "t-x", carrier_id, "w")
         for wake_at in ("", None, 42):
             with self.assertRaises(ValueError):
                 task.arm_wake(self.repo, "t-x", "a", wake_at)
@@ -471,11 +472,13 @@ class TestRecordWakeResumed(TaskCase):
 
     def test_wake_resume_counts_and_transitions(self):
         self.start(task_id="t-auto", resume={"mode": "auto", "max": 2})
-        task.arm_wake(self.repo, "t-auto", "auto-id-1", "w")
+        task.arm_wake(self.repo, "t-auto", "carrier-bg-1", "w")
         task.set_status(self.repo, "t-auto", "waiting_user")
         st = task.record_wake_resumed(self.repo, "t-auto")
         self.assertEqual(st["resume"]["count"], 1)
-        self.assertEqual(st["resume"]["automation_state"], "fired")
+        self.assertEqual(st["resume"]["wake_state"], "fired")
+        # carrier_id 保留供追溯
+        self.assertEqual(st["resume"]["carrier_id"], "carrier-bg-1")
         self.assertEqual(st["status"], "active")
         names = self.journal_names("t-auto")
         self.assertEqual(names, ["task_started", "wake_armed", "waiting_user",

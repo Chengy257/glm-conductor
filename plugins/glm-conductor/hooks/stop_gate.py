@@ -1,48 +1,55 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""GLM Conductor v2.4 Phase 2 完成守卫（工作包 P2-D，单元 W4）。
+"""GLM Conductor v3 Stop 完成守卫（hooks/hooks.json Stop 事件）。
 
 职责：
     以 ZCode 插件钩子（hooks/hooks.json 声明）挂在 Stop 事件上，对
-    触发域内的 v2.4 任务按序做四查，全部通过时执行 runtime.task.complete
-    （置 completed + 释放仓库写者守卫 + journal task_completed 事件）
-    并放行；任一失败则以 stdout 单行 block JSON 请求模型续跑，reason
-    为恰好一条最严重、可操作的英文理由（四查顺序即严重序）。本钩子
+    触发域内的 v3 任务按序做四查加一放行，全部通过时执行
+    runtime.task.complete（置 completed + 释放仓库写者守卫 + journal
+    task_finished 事件）并放行；任一失败则以 stdout 单行 block JSON
+    请求模型续跑，reason 为恰好一条最严重、可操作的英文理由。本钩子
     只是最后防线——同一套判定经 evaluate_completion(repo_root, task_id)
     暴露为可导入函数，生命周期 API 侧（主会话）可显式调用。
 
-四查（按序，首败即返）：
-      1. writer_guard：仓库无活跃写 workflow——
-         runtime.writer_guard.inspect(生效仓库根) 为空即过；持有者是
-         本任务同样放行（本任务 Workflow 的预约要到终态收尾才释放，
-         完成门自身就是释放点）；被其他任务持有 → 拦截并逐字报出
-         持有者 task_id 与 workflow_run_id；已注册委派 run
-         （state.workflow_run_id 非空）而守卫缺失 → 拦截（missing
-         writer reservation——委派任务完成前必须仍持有守卫，AF-04）；
-         无 run id（solo/audit 或未注册委派 run）守卫缺失仍放行；
-      2. ownership：实际改动路径（ownership.git_touched_files）全部
-         落在 dag 全节点 ownership scope 并集内
+检查序（按序，首败即返）：
+      1. writer_guard：生效仓库根上 runtime.writer_guard.inspect——
+         持有者是本任务放行（预约要到终态收尾才释放，完成门自身就
+         是释放点）；被其他任务持有 → 拦截并逐字报出持有者 task_id
+         与 workflow_run_id；没有持有者且 workflow_runs 非空 → 拦截
+         （missing writer reservation——已记账实施 run 的任务完成前
+         必须仍持有守卫）；
+      2. 实施中放行：recovery.last_run_after_validation 为 True（最
+         后一次实施 run 晚于最近一次验收）→ 返回 allow，不完成任务、
+         不动状态与守卫。含义：实施工作流在后台运行，主会话必须能
+         结束回合去等宿主的完成通知；工作流报告结果后由主会话验收
+         （validate），守卫从下一查起重新生效。没有这一分支，主会话
+         提交工作流后永远无法结束回合。放行时若 git 实际改动里有
+         blocks ownership 并集之外的越界路径，stderr 一行英文警告
+         列出这些路径（只提示，不拦截——越界最终仍会在验收之后的
+         所有权检查被拦下，那时任务已不再实施中）。
+      3. ownership：实际改动路径（ownership.git_touched_files）全部
+         落在任务 blocks 全节点 ownership scope 并集内
          （task.ownership_scopes + ownership.classify_paths）；越界路径
-         逐条列出，并附参与比对的 dag 节点 id；
-      3. validation：validation.status == "passed" 且
+         逐条列出，并附参与比对的 blocks 节点 id；
+      4. validation：validation.status == "passed" 且
          validation.change_id 等于当前 change_id.compute_change_id
          （相关改动文件集 = task.relevant_changed_files：ownership
-         scope 并集 ∩ git 工作区实际改动，与 W3 记录侧同一派生与
+         scope 并集 ∩ git 工作区实际改动，与记录侧同一派生与
          实现——任何 owned 文件变化都会使既有记录过期）；
-      4. review：route.assurance == "high" 时 review.verdict 必须为
-         "ship" 且 review.change_id 等于当前 change_id。
-    standard 保障任务无独立审查义务（查 4 跳过）；fix-first / rethink
-    永不满足完成；验证 / 评审的新鲜度统一锚定任务级 change_id。
+      5. 终审：任务的 final_review 为 True 时，review.verdict 必须为
+         "ship" 且 review.change_id 等于当前 change_id；final_review
+         为 False 时跳过本检查。
+    fix-first / rethink 永不满足完成；验证 / 评审的新鲜度统一锚定任
+    务级 change_id。
 
-触发域（v2.4 收窄）：
-    账本根 discover_tasks 的 active 桶中 status == "active" 的 v2.4
-    任务。停泊态（waiting_quota / waiting_user / blocked）是有意的
-    停止点，收尾不发生在本回合，一律放行；终态任务无可评估；v2.3
-    遗留任务放行并附一行迁移指引（LEGACY_STATE_GUIDANCE，绝不假装
-    能判完成）；无活跃 conductor 任务静默放行（与 v2.3 外壳一致）。
-    corrupt / orphaned 任务目录不参与拦截，仅 stderr 一行提示。
+触发域：
+    账本根 discover_tasks 的 active 桶中 status == "active" 的 v3
+    任务。waiting_user 是有意的停止点，收尾不发生在本回合，一律放
+    行；终态任务无可评估；无活跃 conductor 任务静默放行（普通会话
+    零干预）。corrupt / orphaned 任务目录不参与拦截，仅 stderr 一行
+    提示。
 
-v2.3 外壳保留面（进程 I/O）：
+进程 I/O 外壳（沿袭，逐字不变）：
     读 Stop 事件 JSON（read_stop_event，容错）、stdout 单行决策 JSON
     （emit_block_json，block 之外零输出）、stderr 提示（warn_stderr，
     UTF-8 字节写）、账本根定位（ledger_root）、钩子自身崩溃的
@@ -51,11 +58,12 @@ v2.3 外壳保留面（进程 I/O）：
     阻断会话）。求值期结构性错误（非 git 仓库 / git 故障的
     ChangeIdError、非法 scope 模式的 OwnershipError 等）按任务隔离
     降级：stderr 一行 "ENFORCEMENT DEGRADED: ..." 报告后放行该任务
-    （基础设施故障不是完成证据，沿用 v2.3 外壳的 fail-open 契约；
-    前缀与 session_start 一致，兑现 enforcement 技能与
-    troubleshooting 的既有降级报文契约）。
+    （基础设施故障不是完成证据，沿用 fail-open 契约；前缀与
+    session_start 一致，兑现 enforcement 技能与 troubleshooting 的
+    既有降级报文契约）。_run_guard 遇到实施中放行时，stderr 一行英
+    文提示（含任务 id、last_run_id）后放行，不输出 block JSON。
 
-守卫总预算（v2.6.0 Phase C，规格 §3 WP-R3 有界截止期）：
+守卫总预算（有界截止期，沿袭不变）：
     git 观察整体受共享单调截止期约束：main() 启动即取 time.monotonic
     截止期 = 启动时刻 + 总预算 − 安全余量。总预算默认 =
     HOOK_STOP_TIMEOUT_MS（hooks.json Stop timeoutMs=5000 的进程内
@@ -73,42 +81,35 @@ v2.3 外壳保留面（进程 I/O）：
     自检 / 生命周期 API 侧）时不注册截止期，git 超时行为与 CLI 侧
     一致（仅 env 配置值生效）。
 
-v2.3 完成门拆除面（v2.4 无对应物，见
-docs/roadmap/V2_4_PHASE_2_STATE_ASSURANCE_RETIREMENT_SPEC.md §5）：
-    finalizing 完成请求态、receipts/ 扫描与 runner 真实性链、
-    许可 / 租约检查、逐命令 verification 证据
-    （verification_stale / verification_missing 等逐命令 check 词汇）、
-    visual_evidence 比对、continuity 第 0 位检查、v2.3 的
-    evaluate_task / collect_violations 逐任务求值管线、
-    gate_blocked / gate_exhausted / gate_degraded 记账机器（本钩子
-    不再向 journal 写任何事件——唯一的 journal 写入来自
-    runtime.task.complete 的 task_completed）、gate_passed 记账、
-    多任务违规清单与 "Also failing" 附注。
+v3 拆除面（本钩子不再存在这些概念）：
+    v2.3 遗留任务迁移指引（state.is_legacy_state /
+    LEGACY_STATE_GUIDANCE，随 v3 状态层退役）、waiting_quota 停泊态、
+    route.assurance 保障路由块——相关分支与消息一并删除；journal
+    终态事件统一为 runtime.task.complete 的 task_finished。
 
 evaluate_completion(repo_root, task_id) 契约：
-    repo_root 为任务账本根（.glm-conductor/tasks/<task-id>/ 所在根，
-    与 v2.3 一致）；生效仓库根经 state.resolve_repository_root 解析
-    （repository.root 绑定优先，账本根回退）。返回判定记录 dict：
+    repo_root 为任务账本根（.glm-conductor/tasks/<task-id>/ 所在根）；
+    生效仓库根经 state.resolve_repository_root 解析（repository.root
+    绑定优先，账本根回退）。返回判定记录 dict：
       {"decision": "allow" | "block",
        "check":    COMPLETION_CHECKS 之一或 None（allow 时），
        "detail":   结构化字段 dict 或 None，
        "reason":   英文理由或 None（allow 时）}
     四查全过时本函数就地执行 runtime.task.complete（判过即收尾）。
-    任务缺失 / v2.3 遗留 → ValueError（遗留消息携带处置指引）；
-    change_id 求值 / ownership 匹配的结构性错误原样上抛
-    （ChangeIdError / OwnershipError），由调用方裁决降级方式。
-    钩子壳消费本函数：block → stdout 决策 JSON；异常 → stderr 降级
-    放行该任务。
+    任务缺失 → ValueError；实施中放行（第 2 步）返回 allow 且 detail
+    为 {"in_flight": True, "last_run_id": <最后一次 run 的 run_id 或
+    None>}，放行时若 git 实际改动里有越界路径，stderr 一行英文警告
+    列出这些路径（只提示，不拦截）；change_id 求值 / ownership 匹配
+    的结构性错误原样上抛（ChangeIdError / OwnershipError），由调用
+    方裁决降级方式。
+    钩子壳消费本函数：block → stdout 决策 JSON；实施中放行 → stderr
+    一行提示；异常 → stderr 降级放行该任务。
 
 依赖：
-    仅 Python 3 标准库 + runtime.state（W1）/ runtime.change_id（W2）/
-    runtime.task（W3 生命周期）/ runtime.ownership（P1-C）/
-    runtime.writer_guard（P1-E）；3.7 兼容语法（注解引号形式）。
-
-来源：
-    docs/roadmap/V2_4_PHASE_2_WORKFLOW_EXECUTION_PLAN.md W4（单元规格）
-    + docs/roadmap/V2_4_PHASE_2_STATE_ASSURANCE_RETIREMENT_SPEC.md §5
-    （完成守卫四查与拆除清单）。
+    仅 Python 3 标准库 + runtime.state / runtime.change_id /
+    runtime.task / runtime.ownership / runtime.writer_guard /
+    runtime.recovery（实施中放行的共享判定）；3.7 兼容语法（注解引
+    号形式）。
 """
 
 import json
@@ -117,11 +118,12 @@ import sys
 import time
 from pathlib import Path
 
-# 接线插件根以复用 runtime（钩子脚本与 runtime/ 同插件；v2.3 外壳保留）
+# 接线插件根以复用 runtime（钩子脚本与 runtime/ 同插件）
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN_ROOT))
 
-# 四查词汇（按严重序排列；evaluate_completion 结果的 check 字段取值）
+# 四查词汇（按严重序排列；evaluate_completion 结果的 check 字段取值；
+# 实施中放行不是一查，不进去）
 COMPLETION_CHECKS = ("writer_guard", "ownership", "validation", "review")
 
 # —— 守卫总预算（hooks.json Stop timeoutMs=5000 的进程内镜像；不改 hooks.json） ——
@@ -131,7 +133,7 @@ GUARD_BUDGET_ENV_VAR = "GLM_CONDUCTOR_GUARD_BUDGET_MS"
 # 进程启动 / stdin 读取 / stderr 报错 / 宿主杀停延迟的安全余量（秒）
 GUARD_SAFETY_MARGIN_SECONDS = 0.6
 
-# —— 模型可见报文模板（W3a 集中：值冻结逐字不变，W3b 统一换英文） ——
+# —— 模型可见报文模板（集中定义：值冻结逐字不变） ——
 # block 理由 / ValueError 消息 / stderr 提示 / 降级报文正文的唯一出处；
 # 本地定义（locally defined, not imported from runtime/messages.py）；
 # ENFORCEMENT DEGRADED 前缀保持英文。
@@ -147,36 +149,34 @@ GUARD_REASON_TEMPLATE = (
     "- Holder workflow_run_id: %s\n"
     "Wait for the holding task to wrap up (its terminal wrap-up "
     "releases the guard automatically), or have the operator "
-    "verify the leftover record and release it explicitly "
-    "(runtime.cli writer-release --force), "
-    "then request completion of this task again.")
+    "verify the leftover record and release it for its holder "
+    "task, then request completion of this task again.")
 
-# 查 1 失败理由：已注册委派 run 的守卫预约缺失（AF-04）
+# 查 1 失败理由：已记账实施 run 而守卫预约缺失
 RESERVATION_MISSING_REASON_TEMPLATE = (
-    "Completion blocked: task %s has a registered delegated run, "
-    "but the repository writer guard reservation is missing "
-    "(missing writer reservation — a delegated task must still "
-    "hold this repository's writer guard until completion).\n"
+    "Completion blocked: task %s has workflow runs recorded, but "
+    "the repository writer guard reservation is missing "
+    "(missing writer reservation — a task with recorded workflow "
+    "runs must still hold this repository's writer guard until "
+    "completion).\n"
     "- Task task_id: %s\n"
-    "- Registered workflow_run_id: %s\n"
-    "First inspect the reservation state via cli.py writer-show "
-    "and check whether the guard record was cleared by mistake; "
-    "restore the write reservation for this task (cli.py "
-    "writer-acquire <repo_root> "
-    "<task_id> --run-id <workflow_run_id>) and then request "
-    "completion.")
+    "- Last workflow run_id: %s\n"
+    "First check whether the guard record was cleared by mistake "
+    "(`status <task_id>` shows the writer guard holder), restore "
+    "the write reservation for this task (re-running `launch "
+    "<task_id> <run_id>` acquires it), and then request completion.")
 
 # 查 2 失败理由：ownership 越界（头行 / 逐路径行 / 未覆盖说明 / 处置脚注）
 OWNERSHIP_REASON_HEADER_TEMPLATE = (
     "Completion blocked: the following actually changed paths are "
-    "outside the dag ownership union (task %s):")
+    "outside the ownership union of the task's blocks (task %s):")
 OWNERSHIP_REASON_PATH_LINE_TEMPLATE = "- %s"
 OWNERSHIP_REASON_UNCOVERED_TEMPLATE = (
     "The paths above are not covered by the ownership scope of "
-    "any dag node (compared against: %s)")
-OWNERSHIP_REASON_NO_SCOPE_NOTE = "the dag declares no ownership"
+    "any block (compared against: %s)")
+OWNERSHIP_REASON_NO_SCOPE_NOTE = "the task declares no ownership"
 OWNERSHIP_REASON_FOOTER = (
-    "Add these paths to the ownership scopes of the owning nodes "
+    "Add these paths to the ownership scopes of the owning blocks "
     "(a scope change invalidates existing validation, which must "
     "be re-recorded), or revert the out-of-scope changes and "
     "re-validate, then request completion.")
@@ -185,47 +185,56 @@ OWNERSHIP_REASON_FOOTER = (
 VALIDATION_MISSING_REASON_TEMPLATE = (
     "Completion blocked: task %s has no passed validation record "
     "yet (validation.status=%r).\n"
-    "Complete the main validation and record a passed result via "
-    "runtime.task.record_validation, then request completion.")
+    "Complete the implementation workflow, then record a passed "
+    "result (`validate %s passed`), and request completion again.")
 VALIDATION_STALE_REASON_TEMPLATE = (
     "Completion blocked: the validation record is stale — "
     "task-relevant files changed again after validation "
     "(task %s).\n"
     "- Recorded change_id: %s\n"
     "- Current change_id: %s\n"
-    "Re-validate and refresh the record via "
-    "runtime.task.record_validation, then request completion.")
+    "Re-record a passed validation (`validate %s passed`) and "
+    "request completion again.")
 
-# 查 4 失败理由：评审缺失 / 过期
+# 查 4 失败理由：终审缺失 / 过期
 REVIEW_MISSING_REASON_TEMPLATE = (
-    "Completion blocked: high-assurance tasks require a ship "
-    "review (task %s, review.verdict=%r).\n"
-    "Complete the review and record a ship verdict via "
-    "runtime.task.record_review (a passed validation record is a "
-    "prerequisite), then request completion.")
+    "Completion blocked: task %s has final_review enabled but no "
+    "ship review yet (review.verdict=%r).\n"
+    "Dispatch glm-reviewer once for the final review and record "
+    "the verdict (`review %s <reviewer> <verdict>`), then request "
+    "completion.")
 REVIEW_STALE_REASON_TEMPLATE = (
     "Completion blocked: the review record is stale — "
     "task-relevant files changed again after the review "
     "(task %s).\n"
-    "Re-review and refresh the ship verdict via "
-    "runtime.task.record_review, then request completion.")
+    "Re-review and record a fresh ship verdict, then request "
+    "completion.")
 
-# evaluate_completion 的 ValueError 消息（任务缺失 / v2.3 遗留）
+# 实施中放行的 stderr 提示（含任务 id、last_run_id）
+IN_FLIGHT_NOTE_TEMPLATE = (
+    "GLM CONDUCTOR: task %s allows the turn to end — implementation "
+    "workflow still running (last_run_id: %s); run validate once it "
+    "reports")
+
+# 实施中放行时的越界路径 stderr 警告（只提示，不拦截——越界最终仍
+# 会在验收之后的所有权检查被拦下）
+IN_FLIGHT_OUT_OF_SCOPE_WARNING_TEMPLATE = (
+    "GLM CONDUCTOR: task %s allows the turn to end with"
+    " out-of-scope paths (%s); ownership is enforced again at"
+    " acceptance, after the implementation workflow reports")
+
+# evaluate_completion 的 ValueError 消息（任务缺失）
 TASK_MISSING_MESSAGE_TEMPLATE = (
     "Task %s does not exist (no state.json); the completion gate "
     "cannot evaluate it")
-LEGACY_TASK_MESSAGE_TEMPLATE = "Task %s is a v2.3 legacy task: %s"
 
-# _run_guard 的 stderr 提示（orphaned / corrupt / legacy）
+# _run_guard 的 stderr 提示（orphaned / corrupt）
 ORPHANED_TASK_WARNING_TEMPLATE = (
     "GLM CONDUCTOR: task directory %s has no state.json "
     "(orphaned); completion gate skips it")
 CORRUPT_TASK_WARNING_TEMPLATE = (
     "GLM CONDUCTOR: state.json of task %s is unreadable (%s); "
     "completion gate skips it")
-LEGACY_TASK_WARNING_TEMPLATE = (
-    "GLM CONDUCTOR: task %s is a v2.3 legacy task; the completion "
-    "gate does not evaluate it: %s")
 
 # 降级报文（求值期按任务隔离降级 / 钩子自身崩溃 fail-open）
 DEGRADED_TASK_SKIP_MESSAGE_TEMPLATE = (
@@ -256,13 +265,13 @@ def _git_observation_budget_seconds() -> float:
     return seconds if seconds > 0 else 0.0
 
 
-# —— 进程 I/O 外壳（v2.3 保留面，逐字沿用） ——
+# —— 进程 I/O 外壳（沿袭，逐字不变） ——
 
 def ledger_root():
     """返回任务账本根：优先 ZCODE_PROJECT_DIR（ZCode 钩子进程注入），
     缺失时回退当前工作目录。
 
-    语义与 v2.3 一致：.glm-conductor/tasks 发现与 state / journal I/O
+    语义沿袭：.glm-conductor/tasks 发现与 state / journal I/O
     恒在此根；git 求值根按任务 repository.root 绑定解析
     （state.resolve_repository_root，绑定优先、本根回退）。
     """
@@ -341,13 +350,13 @@ def _display_id(value):
     return UNBOUND_ID_DISPLAY
 
 
-def _dag_node_ids(task_state) -> "list[str]":
-    """dag 全节点的 id 列表（保持声明序、去重；形状异常容错跳过）。"""
+def _block_ids(task_state) -> "list[str]":
+    """blocks 全节点的 id 列表（保持声明序、去重；形状异常容错跳过）。"""
     seen = []
-    dag = task_state.get("dag")
-    if not isinstance(dag, list):
+    blocks = task_state.get("blocks")
+    if not isinstance(blocks, list):
         return seen
-    for node in dag:
+    for node in blocks:
         if not isinstance(node, dict):
             continue
         node_id = node.get("id")
@@ -367,24 +376,23 @@ def _guard_reason(task_id, holder) -> str:
 
 
 def _reservation_missing_reason(task_id, workflow_run_id) -> str:
-    """查 1 失败理由（委派任务守卫缺失）：点名任务与已注册的 run id。
+    """查 1 失败理由（已记账实施 run 而守卫缺失）：点名任务与末次 run id。
 
-    已注册委派 run（workflow_run_id 非空）的任务完成前必须仍持有本
-    仓库写者守卫（AF-04）；预约缺失说明生命周期不变式已破（记录被
-    误清 / 损坏），绝不放行。
+    workflow_runs 非空的任务完成前必须仍持有本仓库写者守卫；预约缺
+    失说明生命周期不变式已破（记录被误清 / 损坏），绝不放行。
     """
     return RESERVATION_MISSING_REASON_TEMPLATE % (
-        task_id, task_id, workflow_run_id)
+        task_id, task_id, _display_id(workflow_run_id))
 
 
-def _ownership_reason(task_id, out_of_scope, node_ids) -> str:
-    """查 2 失败理由：越界路径逐条列出，附参与比对的 dag 节点 id。"""
+def _ownership_reason(task_id, out_of_scope, block_ids) -> str:
+    """查 2 失败理由：越界路径逐条列出，附参与比对的 blocks 节点 id。"""
     lines = [OWNERSHIP_REASON_HEADER_TEMPLATE % task_id]
     for path in out_of_scope:
         lines.append(OWNERSHIP_REASON_PATH_LINE_TEMPLATE % path)
     lines.append(
         OWNERSHIP_REASON_UNCOVERED_TEMPLATE
-        % (", ".join(node_ids) if node_ids
+        % (", ".join(block_ids) if block_ids
            else OWNERSHIP_REASON_NO_SCOPE_NOTE))
     lines.append(OWNERSHIP_REASON_FOOTER)
     return "\n".join(lines)
@@ -392,18 +400,18 @@ def _ownership_reason(task_id, out_of_scope, node_ids) -> str:
 
 def _validation_missing_reason(task_id, status) -> str:
     """查 3 失败理由（未通过分支）：点名当前 validation.status。"""
-    return VALIDATION_MISSING_REASON_TEMPLATE % (task_id, status)
+    return VALIDATION_MISSING_REASON_TEMPLATE % (task_id, status, task_id)
 
 
 def _validation_stale_reason(task_id, recorded, current) -> str:
     """查 3 失败理由（过期分支）：change_id 不一致，两侧都报。"""
     return VALIDATION_STALE_REASON_TEMPLATE % (
-        task_id, _display_id(recorded), current)
+        task_id, _display_id(recorded), current, task_id)
 
 
 def _review_missing_reason(task_id, verdict) -> str:
-    """查 4 失败理由（无 ship 分支）：high 保障必须有 ship 评审。"""
-    return REVIEW_MISSING_REASON_TEMPLATE % (task_id, verdict)
+    """查 4 失败理由（无 ship 分支）：final_review 任务必须有 ship 终审。"""
+    return REVIEW_MISSING_REASON_TEMPLATE % (task_id, verdict, task_id)
 
 
 def _review_stale_reason(task_id) -> str:
@@ -423,7 +431,7 @@ _ALLOW = {"decision": "allow", "check": None, "detail": None, "reason": None}
 # —— 四查求值（可导入入口） ——
 
 def evaluate_completion(repo_root, task_id) -> dict:
-    """对单个 v2.4 任务按序做四查；全过就地完成任务并放行（W4）。
+    """对单个 v3 任务按序做四查加一放行；全过就地完成任务并放行。
 
     参数与语义：
       - repo_root：任务账本根（.glm-conductor/tasks/<task-id>/ 所在根）；
@@ -434,34 +442,30 @@ def evaluate_completion(repo_root, task_id) -> dict:
 
     错误：
       - 任务缺失（无 state.json）→ ValueError；
-      - v2.3 遗留任务 → ValueError（消息携带 LEGACY_STATE_GUIDANCE，
-        绝不假装能判完成）；
       - state.json JSON 损坏 → ValueError（load_state 不静默）；
       - change_id 求值 / ownership 匹配的结构性错误（ChangeIdError /
         OwnershipError，如非 git 仓库、非法 scope 模式）原样上抛，
         由调用方裁决降级方式（钩子壳按任务隔离降级放行）。
 
     四查全过 → runtime.task.complete（status=completed + 释放仓库
-    写者守卫 + journal task_completed 事件）后返回 allow；任何一查
-    失败 → 返回 block（不落盘、不改状态、不动守卫）。
+    写者守卫 + journal task_finished 事件）后返回 allow；实施中放行
+    （第 2 步）返回 allow 且 detail 为 {"in_flight": True,
+    "last_run_id": ...}，不完成任务、不动状态与守卫；任何一查失败
+    → 返回 block（不落盘、不改状态、不动守卫）。
     """
-    from runtime import change_id, ownership, state, task, writer_guard
+    from runtime import change_id, ownership, recovery, state, task, writer_guard
 
     st = state.load_state(repo_root, task_id)
     if st is None:
         raise ValueError(TASK_MISSING_MESSAGE_TEMPLATE % task_id)
-    if state.is_legacy_state(st):
-        raise ValueError(
-            LEGACY_TASK_MESSAGE_TEMPLATE
-            % (task_id, state.LEGACY_STATE_GUIDANCE))
 
     effective_root = state.resolve_repository_root(st, repo_root)
-    node_ids = _dag_node_ids(st)
+    block_ids = _block_ids(st)
     scopes = task.ownership_scopes(st)
 
     # 查 1：无活跃写 workflow（持有者是自己放行——完成门就是释放点）；
-    # 已注册委派 run 的任务在守卫缺失时同样拦截（AF-04：missing
-    # writer reservation——完成前必须仍持有守卫；无 run id 放行）
+    # workflow_runs 非空的任务在守卫缺失时同样拦截（missing writer
+    # reservation——完成前必须仍持有守卫；无 run 记账放行）
     holder = writer_guard.inspect(effective_root)
     if holder is not None and holder.get("task_id") != task_id:
         return _block(
@@ -469,25 +473,48 @@ def evaluate_completion(repo_root, task_id) -> dict:
             {"holder_task_id": holder.get("task_id"),
              "holder_workflow_run_id": holder.get("workflow_run_id")},
             _guard_reason(task_id, holder))
-    if holder is None:
-        registered_run_id = st.get("workflow_run_id")
-        if isinstance(registered_run_id, str) and registered_run_id != "":
-            return _block(
-                "writer_guard",
-                {"missing_writer_reservation": True,
-                 "workflow_run_id": registered_run_id},
-                _reservation_missing_reason(task_id, registered_run_id))
+    runs = st.get("workflow_runs")
+    has_runs = isinstance(runs, list) and bool(runs)
+    if holder is None and has_runs:
+        last_run = _section(runs[-1])
+        last_run_id = last_run.get("run_id")
+        return _block(
+            "writer_guard",
+            {"missing_writer_reservation": True,
+             "workflow_run_id": last_run_id},
+            _reservation_missing_reason(task_id, last_run_id))
 
-    # 查 2：实际改动 ⊆ dag ownership 并集（越界路径逐条点名）
+    # 第 2 步：实施中放行（不是一查，不进 COMPLETION_CHECKS）——
+    # 实施工作流在后台运行，主会话必须能结束回合去等宿主的完成通
+    # 知；不完成任务、不动状态与守卫（判定与 recovery.next_action
+    # 共用 last_run_after_validation，两处口径一致）。放行前先做越
+    # 界观察：git 实际改动里有 blocks ownership 并集之外的路径时，
+    # stderr 一行英文警告列出（只提示，不拦截——越界最终仍会在验收
+    # 之后的所有权检查被拦下，那时任务已不再实施中）
     touched = ownership.git_touched_files(effective_root)
     _owned_hits, out_of_scope = ownership.classify_paths(touched, scopes)
+    if recovery.last_run_after_validation(st):
+        if out_of_scope:
+            warn_stderr(
+                IN_FLIGHT_OUT_OF_SCOPE_WARNING_TEMPLATE
+                % (task_id, ", ".join(out_of_scope)))
+        last_run = _section(runs[-1]) if has_runs else {}
+        return {
+            "decision": "allow",
+            "check": None,
+            "reason": None,
+            "detail": {"in_flight": True,
+                       "last_run_id": last_run.get("run_id")},
+        }
+
+    # 查 2：实际改动 ⊆ blocks ownership 并集（越界路径逐条点名）
     if out_of_scope:
         return _block(
             "ownership",
-            {"out_of_scope": out_of_scope, "node_ids": node_ids},
-            _ownership_reason(task_id, out_of_scope, node_ids))
+            {"out_of_scope": out_of_scope, "block_ids": block_ids},
+            _ownership_reason(task_id, out_of_scope, block_ids))
 
-    # 查 3：验证通过且新鲜（change_id 与 W3 记录侧同一派生与实现：
+    # 查 3：验证通过且新鲜（change_id 与记录侧同一派生与实现：
     # 同调 task.relevant_changed_files——scope 并集 ∩ git 实际改动）
     current = change_id.compute_change_id(
         effective_root, task.relevant_changed_files(st, effective_root))
@@ -508,9 +535,8 @@ def evaluate_completion(repo_root, task_id) -> dict:
              "current_change_id": current},
             _validation_stale_reason(task_id, recorded, current))
 
-    # 查 4：high 保障 → ship 评审且新鲜（standard 无独立审查义务）
-    route = _section(st.get("route"))
-    if route.get("assurance") == "high":
+    # 查 4：终审（final_review 为 False → 无独立终审义务，跳过）
+    if st.get("final_review"):
         review = _section(st.get("review"))
         if review.get("verdict") != "ship":
             return _block(
@@ -527,7 +553,7 @@ def evaluate_completion(repo_root, task_id) -> dict:
                  "current_change_id": current},
                 _review_stale_reason(task_id))
 
-    # 全过 → 收尾（completed + 释放守卫 + task_completed 事件）并放行
+    # 全过 → 收尾（completed + 释放守卫 + task_finished 事件）并放行
     task.complete(repo_root, task_id)
     return dict(_ALLOW)
 
@@ -535,7 +561,7 @@ def evaluate_completion(repo_root, task_id) -> dict:
 # —— Stop 钩子主流程（外壳薄包装） ——
 
 def main():
-    """v2.4 完成守卫主流程（进程入口；四查本体见 _run_guard）。
+    """v3 完成守卫主流程（进程入口；四查本体见 _run_guard）。
 
     返回值恒为 0（block 是 stdout JSON 决策，不用退出码 2）；除 block
     的单行 JSON 外不向 stdout 写任何内容，一切提示只走 stderr。
@@ -564,15 +590,16 @@ def _run_guard():
 
     stop_hook_active=true（续行循环中的 Stop）照常校验（载荷不参与
     分支决策，保留解析以备扩展）。触发域见模块 docstring：仅对
-    status == "active" 的 v2.4 任务四查；第一个 block 即输出并返回
-    （恰好一条理由），全绿任务已随 evaluate_completion 就地完成。
+    status == "active" 的 v3 任务四查；第一个 block 即输出并返回
+    （恰好一条理由），实施中放行的任务 stderr 一行提示后放行（不出
+    block JSON），全绿任务已随 evaluate_completion 就地完成。
     """
     from runtime import state
 
-    # 1) 读 stdin（容错；v2.3 外壳保留面）
+    # 1) 读 stdin（容错）
     read_stop_event()
 
-    # 2) 账本根与任务发现（v2.3 外壳保留面：discover_tasks 四分类）
+    # 2) 账本根与任务发现（discover_tasks 四分类）
     ledger = ledger_root()
     discovery = state.discover_tasks(ledger)
 
@@ -587,9 +614,9 @@ def _run_guard():
     if not active:
         return 0  # 无活跃 conductor 任务 → 静默放行（普通会话零干预）
 
-    # 4) 逐任务筛选求值域（目录名排序，确定性）：v2.3 遗留 → 一行
-    #    迁移指引放行；停泊态（waiting_quota / waiting_user / blocked）
-    #    与形状异常 → 放行；仅 status == "active" 的 v2.4 任务进入四查
+    # 4) 逐任务筛选求值域（目录名排序，确定性）：waiting_user 是有
+    #    意的停止点，放行（收尾不发生在本回合）；仅 status ==
+    #    "active" 的任务进入四查
     gated = []
     for name in sorted(active):
         try:
@@ -599,20 +626,17 @@ def _run_guard():
             continue
         if st is None:
             continue
-        if state.is_legacy_state(st):
-            warn_stderr(
-                LEGACY_TASK_WARNING_TEMPLATE
-                % (name, state.LEGACY_STATE_GUIDANCE))
-            continue
         if st.get("status") != "active":
-            continue  # 停泊态：有意停止点，放行（收尾不发生在本回合）
+            continue  # waiting_user：有意停止点，放行
         gated.append(name)
 
     # 5) 四查逐任务求值：首个 block 即 stdout 决策 JSON（恰好一条
-    #    英文理由）；求值结构性错误（非 git 仓库等）按任务隔离降级
-    #    放行（stderr 一行 ENFORCEMENT DEGRADED 报告，沿用 v2.3 外壳
-    #    fail-open 契约；git 挂起时该报文由 min(env, 剩余总预算) 的
-    #    单次超时先于宿主硬杀触发，降级可见）
+    #    英文理由）；实施中放行 → stderr 一行提示（含任务 id 与
+    #    last_run_id）后放行该任务，不输出 block JSON；求值结构性错
+    #    误（非 git 仓库等）按任务隔离降级放行（stderr 一行
+    #    ENFORCEMENT DEGRADED 报告，沿用 fail-open 契约；git 挂起时
+    #    该报文由 min(env, 剩余总预算) 的单次超时先于宿主硬杀触发，
+    #    降级可见）
     for name in gated:
         try:
             result = evaluate_completion(ledger, name)
@@ -622,6 +646,11 @@ def _run_guard():
         if result["decision"] == "block":
             emit_block_json(result["reason"])
             return 0
+        detail = result.get("detail")
+        if isinstance(detail, dict) and detail.get("in_flight"):
+            warn_stderr(
+                IN_FLIGHT_NOTE_TEMPLATE
+                % (name, _display_id(detail.get("last_run_id"))))
     return 0
 
 
