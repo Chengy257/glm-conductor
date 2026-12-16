@@ -84,6 +84,9 @@ from datetime import datetime, timezone
 from runtime import durable_io
 from runtime.quota.bigmodel import BigModelQuotaProvider
 from runtime.quota.credentials import resolve_credential
+# v3 P1-A：resolve_window 需要 parser 模块本体（earliest_future_reset_at
+# / evaluate 的模块级引用，规格逐字口径），既有 from-import 原样保留。
+from runtime.quota import parser
 # v2.4 Phase 3 P3-A：evaluate（§28 四态评估）的规范落点为 parser
 # （自 scheduler.py 行为保持移入，scheduler 已删除）。
 from runtime.quota.parser import QUOTA_STATUSES, evaluate
@@ -461,4 +464,63 @@ def resolve_quota_detail(repo_root, *, now=None, force_refresh=False) -> dict:
         "status": core["status"],
         "snapshot": core["snapshot"],
         "fetched_at": core["fetched_at"],
+    }
+
+
+# —— 观测入口：额度窗口观测（v3 P1-A 新增，供 P1-C CLI 调用） ——
+
+def resolve_window(repo_root, *, now=None) -> dict:
+    """观测当前额度窗口（v3 P1-A）——恒返回四键 dict，绝不抛异常。
+
+    参数：
+      - repo_root：仓库 / 账本根（语义同 resolve_quota_detail）；
+      - now：参考时刻注入（同 resolve_quota_detail；按规格逐字口径
+        只透传给 resolve_quota_detail 的缓存新鲜期判定，
+        earliest_future_reset_at 恒用当前时钟）。
+
+    返回（键冻结，四键；绝不含凭证材料，§37）：
+      {"status": <四态之一或 None>,
+       "remaining_percent": <five_hour 窗余量百分比或 None>,
+       "reset_at": <最早未来 reset 的原始观测串或 None>,
+       "source": <QUOTA_SOURCES 四值之一或 None>}
+    实现：调用同模块 resolve_quota_detail(repo_root, now=now)；
+    status / source 取自其返回值；snapshot 非 dict → remaining_
+    percent 与 reset_at 为 None；否则 remaining_percent 取 kind ==
+    "five_hour" 的首个窗口的 remaining_percent（没有则 None）；
+    reset_at 取 parser.earliest_future_reset_at(parser.evaluate(
+    snapshot))。任何异常 → status "UNKNOWN"、source None、其余
+    None（观测面 fail-open，绝不抛给调用方）。
+    """
+    status = None
+    source = None
+    remaining_percent = None
+    reset_at = None
+    try:
+        detail = resolve_quota_detail(repo_root, now=now)
+        status = detail.get("status")
+        source = detail.get("source")
+        snapshot = detail.get("snapshot")
+        if isinstance(snapshot, dict):
+            windows = snapshot.get("windows")
+            if isinstance(windows, list):
+                for window in windows:
+                    if (isinstance(window, dict)
+                            and window.get("kind") == "five_hour"):
+                        remaining_percent = window.get("remaining_percent")
+                        break
+            reset_at = parser.earliest_future_reset_at(
+                parser.evaluate(snapshot))
+    except Exception:
+        # 观测面绝不抛异常：任何环节失败 → UNKNOWN / None 降级
+        return {
+            "status": "UNKNOWN",
+            "remaining_percent": None,
+            "reset_at": None,
+            "source": None,
+        }
+    return {
+        "status": status,
+        "remaining_percent": remaining_percent,
+        "reset_at": reset_at,
+        "source": source,
     }

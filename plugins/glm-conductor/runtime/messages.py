@@ -26,8 +26,8 @@
 # —— 共享：legacy 指引与结构性分类锚 ——
 # ============================================================
 
-# v2.3 遗留任务的一行处置指引（消费方原样向用户报告；原 state.py
-# 模块常量，经 state.LEGACY_STATE_GUIDANCE 再导出保持既有导入面）
+# v2.3 遗留任务的一行处置指引（cli.py / hooks / recovery.py 尚在引用
+# 该语义面，本块先保留；v3 后续块重写消费方时再行退役）
 LEGACY_STATE_GUIDANCE = (
     "v2.3 legacy task: wrap up or explicitly abandon it under 2.3.x"
     " (v2.4 does not auto-migrate and never fabricates v2.4"
@@ -324,15 +324,11 @@ CLI_UNEXPECTED_ERROR = "%s: %s"
 TASK_MISSING = (
     "Task %s does not exist (no state.json); cannot perform the "
     "lifecycle operation")
-TASK_LEGACY_LIFECYCLE = (
-    "Task %s is a v2.3 legacy task; the v2.4 lifecycle layer "
-    "refuses to operate on it: %s")
 TASK_TERMINAL_FROZEN = (
     "%s: task %s is already in terminal state %r; the ledger is "
-    "frozen (to reopen, go through state.reopen_task)")
+    "frozen (terminal states accept no transitions in v3)")
 TASK_TRANSITION_NO_TARGETS = (
-    "none (terminal states accept no transitions; to reopen "
-    "explicitly, go through state.reopen_task)")
+    "none (terminal states accept no transitions)")
 TASK_TRANSITION_DISALLOWED = (
     "%s: status transition %r → %r is not allowed (allowed "
     "targets of %s: %s; "
@@ -340,48 +336,40 @@ TASK_TRANSITION_DISALLOWED = (
 
 # —— 创建 / 读取 ——
 
+# 保留说明：TASK_CREATE_ALREADY_EXISTS 仍被存续测试（test_cli_lifecycle /
+# test_cli_error_classification）引用，按规格 §4 零引用才删的纪律保留；
+# v3 创建入口 start_task 用 TASK_START_* 新常量。
 TASK_CREATE_ALREADY_EXISTS = (
     "create_task: task %s already exists (state.json already on "
     "disk); refusing to recreate (an existing ledger is never "
     "overwritten)")
-TASK_CREATE_STATE_INVALID = "create_task: task state is invalid; refusing to persist: %s"
-TASK_LOAD_LEGACY = "Task %s is a v2.3 legacy task: %s"
 
-# —— 委派 run 关联 ——
+# —— v3 启动（start_task） ——
 
-TASK_RECORD_RUN_ID_EMPTY = (
-    "record_workflow_run: workflow_run_id must be a non-empty "
+TASK_START_ALREADY_EXISTS = (
+    "start_task: task %s already exists (state.json already on "
+    "disk); refusing to recreate (an existing ledger is never "
+    "overwritten)")
+TASK_START_STATE_INVALID = (
+    "start_task: task state is invalid; refusing to persist: %s")
+TASK_START_OPTIONS_TYPE = "start_task: options must be a dict, got %s"
+TASK_START_WORKER_MODEL_REQUIRED = (
+    "start_task: options must include a \"worker_model\" key "
+    "(required)")
+
+# —— 实施 run 记账（record_launch） ——
+
+TASK_LAUNCH_RUN_ID_EMPTY = (
+    "record_launch: run_id must be a non-empty string, got %r")
+TASK_LAUNCH_KIND_INVALID = (
+    "record_launch: kind %r is not in the allowed values (%s)")
+TASK_LAUNCH_RESUMED_FROM_INVALID = (
+    "record_launch: resumed_from must be None or a non-empty "
     "string, got %r")
-TASK_RECORD_RUN_NO_RESERVATION = (
-    "record_workflow_run: registering a delegated run requires "
-    "holding this repository's writer guard first "
-    "(missing writer reservation) — task %s currently holds no "
-    "write reservation; acquire one via host-side writer-acquire "
-    "before registering")
-TASK_RECORD_RUN_GUARD_HELD_BY_OTHER = (
-    "record_workflow_run: this repository's writer guard is "
-    "currently held by another task "
-    "(task_id=%r, workflow_run_id=%r); task %s must not register "
-    "a delegated run")
-TASK_RECORD_RUN_GUARD_RACE = (
-    "record_workflow_run: while attaching the run id, this "
-    "repository's writer guard became held by another task "
-    "(task_id=%r, workflow_run_id=%r); refusing "
-    "this registration")
-
-# —— 直派链块委派（v2.8.0 W-B3，journal-only） ——
-
-TASK_CHAIN_BLOCK_ID_EMPTY = (
-    "record_chain_block: block_id must be a non-empty string, got %r")
-TASK_CHAIN_BLOCK_ROLE_INVALID = (
-    "record_chain_block: role %r is not in the allowed values (%s)")
-TASK_CHAIN_BLOCK_OWNERSHIP_INVALID = (
-    "record_chain_block: ownership must be a non-empty string or "
-    "None, got %r")
-TASK_CHAIN_BLOCK_DUPLICATE = (
-    "record_chain_block: task %s already has a chain_block_delegated "
-    "event for block_id %r; a repeated block id is a scheduling-error "
-    "signal, refusing to append a duplicate event")
+TASK_LAUNCH_GUARD_CONFLICT = (
+    "record_launch: this repository's writer guard is currently "
+    "held by another task "
+    "(task_id=%r, workflow_run_id=%r); task %s must not launch")
 
 # —— 任务级验证 / 审查 ——
 
@@ -401,6 +389,22 @@ TASK_RECORD_VALIDATION_COMMANDS_TYPE = (
 TASK_RECORD_VALIDATION_COMMAND_ITEM_EMPTY = (
     "record_validation: every item of commands must be a "
     "non-empty string")
+
+# —— 终审顺序闸与修复轮上限（v3） ——
+
+TASK_REVIEW_MAX_FIX_ROUNDS_INVALID = (
+    "record_review: max_fix_rounds must be an integer >= 0 "
+    "(booleans are not integers), got %r")
+TASK_REVIEW_FIX_ROUND_CAP = (
+    "record_review: the fix-round cap is reached (fix_rounds=%d "
+    ">= max_fix_rounds=%d); return to the analysis phase instead "
+    "of recording another fix-first verdict")
+TASK_REVIEW_STALE_AFTER_LAUNCH = (
+    "record_review: an implementation run was launched after the "
+    "last validation "
+    "(last workflow_run recorded_at=%s > validation.recorded_at=%s)"
+    "; task %s must finish all implementation runs and re-validate "
+    "before the review")
 TASK_RECORD_REVIEW_REVIEWER_EMPTY = (
     "record_review: reviewer must be a non-empty string, got %r")
 TASK_RECORD_REVIEW_VERDICT_INVALID = (
@@ -409,126 +413,37 @@ TASK_RECORD_REVIEW_FINDINGS_INVALID = (
     "record_review: findings must be a non-empty string or None, "
     "got %r")
 
-# —— 状态 / phase 推进 ——
+# —— 状态推进（set_status；终态只能经 complete / fail / cancel） ——
 
 TASK_SET_STATUS_INVALID = "set_status: status %r is not in the allowed values (%s)"
-TASK_SET_PHASE_INVALID = "set_phase: phase %r is not in the allowed values (%s)"
 
-# —— 额度等待 / 恢复 ——
+# —— v3 唤醒武装 / 唤醒恢复记账 ——
 
-TASK_QUOTA_VIEW_NOT_DICT = (
-    "quota_view must be a normalized observation JSON object "
-    "(with status/reset_at/"
-    "source/observed_at), got %s")
-TASK_QUOTA_VIEW_STATUS_INVALID = "quota_view.status %r is not in the allowed values (%s)"
-TASK_AUTHORIZE_MAX_RESUMES_INVALID = (
-    "authorize_quota_resume: max_resumes must be an integer "
-    ">= 0, "
-    "got %r")
-TASK_AUTHORIZE_STATUS_INVALID = (
-    "authorize_quota_resume: task %s is in %r; authorization "
-    "requires the task "
-    "to be waiting_quota or active")
-TASK_AUTHORIZE_BUDGET_BELOW_COUNT = (
-    "authorize_quota_resume: max_resumes %d must not be less "
-    "than the used "
-    "resume_count %r (budget invariant: resume_count <= "
-    "max_resumes)")
-
-# —— 定时唤醒决策（decision.reason 文案） ——
-
-TASK_DECISION_NOT_WAITING = (
-    "Task status is %r, not waiting_quota (a duplicate wake is "
-    "safe; "
-    "no action is taken)")
+# 保留说明：TASK_DECISION_EXHAUSTED / TASK_DECISION_BUDGET_EXHAUSTED
+# 仍被存续测试（test_cli_v24）引用，按规格 §4 零引用才删的纪律保留；
+# v2 决策原语已随本块退役，v3 后续块重写消费方时再行退役。
 TASK_DECISION_EXHAUSTED = "Quota observation is %s; keep waiting"
-TASK_DECISION_UNKNOWN = "Quota observation is UNKNOWN; do not fabricate availability, keep waiting"
-TASK_DECISION_NOT_AUTHORIZED = (
-    "quota_resume.mode=%r (automatic resume not authorized); "
-    "waiting for the user"
-    " to explicitly authorize_quota_resume")
 TASK_DECISION_BUDGET_EXHAUSTED = (
     "Automatic resume budget is exhausted (resume_count=%d >= "
     "max_resumes=%d); the task moves to waiting_user for the "
     "user to handle")
-TASK_DECISION_CONTINUITY_UNARMED = (
-    "continuity-unarmed: auto continuity is not armed "
-    "(quota_resume.automation_id=%r); the witness of a future "
-    "scheduled "
-    "activation is missing, so resume-authorized is never "
-    "issued; the task stays "
-    "waiting_quota with zero budget consumed — this is an "
-    "operational-liveness gap, not "
-    "authorization exhaustion; first create the scheduled "
-    "activation host-side and "
-    "bind it with bind_quota_automation, then confirm ready "
-    "via quota_continuity_preflight")
-TASK_DECISION_NO_RUN = (
-    "scheduled_activation_decision: task %s has no associated "
-    "workflow_run_id; there is no run to resume, refusing to "
-    "issue resume-authorized")
-TASK_DECISION_RESUME_AUTHORIZED = (
-    "Quota is available (%s), authorized, with budget remaining "
-    "(%d/%d); the count is only "
-    "staged — after the host resume call is accepted, call "
-    "confirm_resume_started to commit it")
+TASK_ARM_ID_EMPTY = (
+    "arm_wake: automation_id must be a non-empty string, got %r")
+TASK_ARM_WAKE_AT_EMPTY = (
+    "arm_wake: wake_at must be a non-empty string, got %r")
+TASK_ARM_MODE_INVALID = (
+    "arm_wake: task %s has resume.mode=%r; arming a wake requires "
+    "resume.mode \"auto\"")
+TASK_WAKE_MODE_INVALID = (
+    "record_wake_resumed: task %s has resume.mode=%r; recording a "
+    "wake resume requires resume.mode \"auto\"")
+TASK_WAKE_BUDGET_EXHAUSTED = (
+    "record_wake_resumed: the resume budget of task %s is "
+    "exhausted (resume.count=%d >= resume.max=%d); move the task "
+    "to waiting_user for the user to handle")
 
-# —— 恢复落账确认 ——
+# —— worker 模型 pin（v2 面已退役）/ 终态收尾 ——
 
-TASK_CONFIRM_NOT_WAITING = (
-    "confirm_resume_started: task %s is in %r, not "
-    "waiting_quota"
-    " — no staged resume decision to commit (duplicate "
-    "confirmation is safe: after confirmation the task has "
-    "already moved to active)")
-TASK_CONFIRM_NOT_AUTHORIZED = (
-    "confirm_resume_started: task %s has quota_resume.mode=%r; "
-    "automatic resume is not authorized, refusing to commit")
-TASK_CONFIRM_COUNT_SHAPE = (
-    "confirm_resume_started: the quota_resume counters of task "
-    "%s have an invalid shape "
-    "(resume_count=%r / max_resumes=%r); refusing to commit")
-TASK_CONFIRM_BUDGET_EXHAUSTED = (
-    "confirm_resume_started: the budget of task %s is exhausted "
-    "(resume_count="
-    "%d >= max_resumes=%d); no staged decision to commit")
-
-# —— auto 连续性武装 / 清理 ——
-
-TASK_BIND_STATUS_INVALID = (
-    "bind_quota_automation: task %s is in %r; binding requires "
-    "the task to be in "
-    " %s (terminal states never gain new binding facts; terminal "
-    "cleanup goes through clear_quota_"
-    "automation)")
-TASK_BIND_CONFLICT = (
-    "bind_quota_automation: task %s is already bound to "
-    "automation_id %r; "
-    "refusing to silently replace it with %r (a replacement must "
-    "first be reconciled through the host-side lifecycle, then "
-    "follow the "
-    "explicit clear_quota_automation → bind_quota_automation "
-    "sequence)")
-TASK_BIND_ID_EMPTY = (
-    "bind_quota_automation: automation_id must be a non-empty "
-    "string, "
-    "got %r")
-TASK_CLEAR_MISMATCH = (
-    "clear_quota_automation: the given automation_id %r does not "
-    "match the existing binding of task %s, %r"
-    "; refusing to clear (exact reconciliation; pass None when "
-    "there is no expectation to unconditionally clear the "
-    "existing binding)")
-
-# —— 连续性预检（reason 为规格 §4.1 给出的英文短句） ——
-
-TASK_PREFLIGHT_MANUAL = "manual mode does not require scheduled activation"
-TASK_PREFLIGHT_ARMED = "auto continuity armed"
-TASK_PREFLIGHT_UNARMED = "auto continuity is not armed"
-
-# —— worker 模型 pin / 终态收尾 ——
-
-TASK_PIN_REJECTED = "pin_worker_model: %s"
 TASK_FINISH_POST_COMMIT_MISMATCH = (
     "%s: after the state transaction committed, task %s is in "
     "%r, not the target terminal state %r; refusing to "
@@ -546,9 +461,6 @@ STATE_NORMALIZE_NOT_DICT = (
 STATE_NORMALIZE_MISSING_KEY = (
     "Task identity normalization failed: missing task identity "
     "key (%s)")
-STATE_NORMALIZE_KEY_MISMATCH = (
-    "Task identity normalization failed: multiple identity keys "
-    "disagree (%s=%r vs %s=%r)")
 STATE_NORMALIZE_EMPTY_VALUE = (
     "Task identity normalization failed: the value of %s must be "
     "a non-empty string")
@@ -558,23 +470,33 @@ STATE_NORMALIZE_EMPTY_VALUE = (
 STATE_ENUM_ERROR = "%s %r is not in the allowed values (%s)"
 STATE_STR_LIST_NOT_ARRAY = "%s must be an array"
 STATE_STR_LIST_ITEM_EMPTY = "%s[%d] must be a non-empty string"
-STATE_ROUTE_NOT_OBJECT = "route must be a JSON object"
 STATE_REPOSITORY_NOT_OBJECT = "repository must be a JSON object"
 STATE_REPOSITORY_ROOT_EMPTY = "repository.root must be a non-empty string"
-STATE_DAG_NOT_ARRAY = "dag must be an array"
+STATE_BLOCKS_NOT_ARRAY = "blocks must be an array"
 STATE_VALIDATION_NOT_OBJECT = "validation must be a JSON object"
 STATE_VALIDATION_FIELD_INVALID = "validation.%s must be a non-empty string or null"
+STATE_VALIDATION_KEYS_MISMATCH = (
+    "validation must contain exactly the keys (%s)")
 STATE_REVIEW_NOT_OBJECT = "review must be a JSON object"
 STATE_REVIEW_FIELD_INVALID = "review.%s must be a non-empty string or null"
-STATE_QUOTA_RESUME_NOT_OBJECT = "quota_resume must be a JSON object"
-STATE_QUOTA_RESUME_COUNT_INVALID = "quota_resume.%s must be an integer >= 0"
-STATE_QUOTA_RESUME_BUDGET_INVARIANT = (
-    "quota_resume.resume_count %d must not exceed quota_resume."
-    "max_resumes %d (budget invariant: resume_count <= "
-    "max_resumes)")
-STATE_QUOTA_RESUME_AUTOMATION_ID_INVALID = (
-    "quota_resume.automation_id must be a non-empty string or null")
-STATE_WORKER_MODEL_INVALID = "worker_model must be a non-empty string or null"
+STATE_REVIEW_KEYS_MISMATCH = (
+    "review must contain exactly the keys (%s)")
+STATE_RESUME_NOT_OBJECT = "resume must be a JSON object"
+STATE_RESUME_KEYS_MISMATCH = (
+    "resume must contain exactly the keys (%s)")
+STATE_RESUME_COUNT_INVALID = (
+    "resume.%s must be an integer >= 0 (booleans are not integers)")
+STATE_RESUME_BUDGET_INVARIANT = (
+    "resume.count %d must not exceed resume.max %d "
+    "(budget invariant: count <= max)")
+STATE_RESUME_AUTOMATION_FIELD_INVALID = (
+    "resume.%s must be a non-empty string or null")
+STATE_WORKER_MODEL_INVALID = (
+    "worker_model must be a non-empty provider-qualified model id"
+    " (no whitespace, must contain '/')")
+STATE_REVIEW_ROUND_INVALID = (
+    "review.round must be an integer >= 0 or null (booleans are "
+    "not integers)")
 STATE_AUTO_APPROVE_INVALID = (
     "auto_approve_workflow must be a boolean (true or false)")
 STATE_NOT_OBJECT = "state must be a JSON object"
@@ -585,13 +507,31 @@ STATE_TASK_ID_FORMAT = (
     " (must start with an alphanumeric and contain only "
     "alphanumerics and hyphens)")
 STATE_GOAL_EMPTY = "goal must be a non-empty string"
-STATE_WORKFLOW_RUN_ID_INVALID = "workflow_run_id must be a non-empty string or null"
+
+# —— v3 顶层新增键（blocks / assure / final_review / fix_rounds /
+#    workflow_runs） ——
+
+STATE_FINAL_REVIEW_INVALID = (
+    "final_review must be a boolean (true or false)")
+STATE_FIX_ROUNDS_INVALID = (
+    "fix_rounds must be an integer >= 0 (booleans are not integers)")
+STATE_ASSURE_STRICT_FINAL_REVIEW_REQUIRED = (
+    "assure \"strict\" requires final_review=True (strict "
+    "assurance mandates the final review)")
+STATE_WORKFLOW_RUNS_NOT_ARRAY = "workflow_runs must be an array"
+STATE_WORKFLOW_RUNS_ENTRY_INVALID = (
+    "workflow_runs[%d] must be a JSON object")
+STATE_WORKFLOW_RUNS_ENTRY_KEYS = (
+    "workflow_runs[%d] must contain exactly the keys (%s)")
+STATE_WORKFLOW_RUNS_FIELD_EMPTY = (
+    "workflow_runs[%d].%s must be a non-empty string")
+STATE_WORKFLOW_RUNS_FIELD_NULLABLE = (
+    "workflow_runs[%d].%s must be a non-empty string or null")
 
 # —— 状态迁移门 ——
 
 STATE_TRANSITION_NO_TARGETS = (
-    "none (terminal states accept no transitions; to reopen "
-    "explicitly, go through reopen_task)")
+    "none (terminal states accept no transitions)")
 STATE_TRANSITION_DISALLOWED = (
     "status transition refused: %r → %r is not allowed "
     "(allowed targets of %s: %s; "
@@ -627,27 +567,22 @@ STATE_SAVE_DIR_ID_MISMATCH = (
     ")")
 STATE_LOAD_CORRUPT = "state.json is corrupt and cannot be parsed (%s): %s"
 
-# —— 重开 / 仓库根绑定 / 构造 ——
+# —— 仓库根绑定 / 构造 ——
 
-STATE_REOPEN_NOT_TERMINAL = (
-    "reopen_task: the status of task %s is %r; a non-terminal "
-    "task needs no reopen "
-    "(for migration go through transition_task_status)")
 STATE_BIND_REPO_ROOT_INVALID = (
     "bind_repository_root: repo_root must be a non-empty string "
     "path, got %r")
-STATE_NEW_TASK_ROUTE_TYPE = (
-    "new_task_state: route must be a dict (the v2.4 route "
-    "carries mode/"
-    "assurance), got %s")
-STATE_NEW_TASK_DAG_NODES_TYPE = (
-    "new_task_state: dag_nodes must be a list or tuple, got %s")
+STATE_NEW_TASK_BLOCKS_TYPE = (
+    "new_task_state: blocks must be a list or tuple, got %s")
+STATE_NEW_TASK_RESUME_TYPE = (
+    "new_task_state: resume must be a dict or None, got %s")
 
 # —— 发现（corrupt / orphaned 桶 reason） ——
 
 STATE_DISCOVER_CORRUPT = "state.json is corrupt: %s"
 STATE_DISCOVER_UNREADABLE = "state.json is unreadable: %s"
 STATE_DISCOVER_NO_STATE = "no state.json"
+STATE_DISCOVER_UNKNOWN_STATUS = "unknown status: %s"
 
 # ============================================================
 # —— runtime/writer_guard.py：结构校验消息 ——
@@ -664,15 +599,6 @@ WRITER_GUARD_RUN_ID_INVALID = (
 # ============================================================
 # —— v2.7.0 W1/W2：唤醒载体四级降级 + 免确认面单源常量 ——
 # ============================================================
-
-# bind 同 id 换 kind 的拒绝文案（runtime/task.py bind_quota_automation；
-# 原 B4 节点暂置 task.py，批次集成按单源纪律上移至此，值逐字节不变）
-TASK_BIND_KIND_CONFLICT = (
-    "bind_quota_automation: task %s is already bound to automation_id"
-    " %r with automation_kind %r; refusing to silently rebind the"
-    " same witness with kind %r (the carrier kind is never switched"
-    " silently; rebinding under another carrier kind goes through the"
-    " explicit clear_quota_automation → bind_quota_automation sequence)")
 
 # carrier 三子命令 USAGE 段（CLI_USAGE 主串缀尾，cli.py USAGE 直读单源）
 CLI_USAGE_CARRIER_EXTENSION = (

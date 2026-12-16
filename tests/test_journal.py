@@ -68,14 +68,14 @@ class TestAppendEvent(JournalTestCase):
     def test_append_returns_event_with_ts(self):
         written = journal.append_event(
             self.root, TASK_ID,
-            {"event": "verification", "command": "pytest", "status": "pass"})
+            {"event": "validation_recorded", "command": "pytest", "status": "pass"})
         self.assertIsInstance(written, dict)
-        self.assertEqual(written["event"], "verification")
+        self.assertEqual(written["event"], "validation_recorded")
         self.assertEqual(written["command"], "pytest")
         self.assertIn("ts", written)
 
     def test_ts_auto_is_iso8601_utc(self):
-        written = journal.append_event(self.root, TASK_ID, {"event": "task_created"})
+        written = journal.append_event(self.root, TASK_ID, {"event": "task_started"})
         ts = written["ts"]
         self.assertRegex(ts, TS_AUTO_RE)
         # 可被 fromisoformat 解析且确为 UTC
@@ -85,7 +85,7 @@ class TestAppendEvent(JournalTestCase):
     def test_ts_explicit_adopted(self):
         explicit = "2026-08-28T00:00:00.000+00:00"
         written = journal.append_event(
-            self.root, TASK_ID, {"event": "review", "verdict": "ship"},
+            self.root, TASK_ID, {"event": "review_recorded", "verdict": "ship"},
             ts=explicit)
         self.assertEqual(written["ts"], explicit)
         events = journal.read_events(self.root, TASK_ID)
@@ -95,11 +95,11 @@ class TestAppendEvent(JournalTestCase):
         with self.assertRaises(journal.JournalError):
             journal.append_event(
                 self.root, TASK_ID,
-                {"event": "task_created", "ts": "2026-01-01T00:00:00+00:00"})
+                {"event": "task_started", "ts": "2026-01-01T00:00:00+00:00"})
         self.assertFalse(journal.journal_path(self.root, TASK_ID).exists())
 
     def test_event_non_dict_rejected(self):
-        for bad in ("verification", 42, None, ["event"], ("event",)):
+        for bad in ("route_selected", 42, None, ["event"], ("event",)):
             with self.assertRaises(journal.JournalError, msg=repr(bad)):
                 journal.append_event(self.root, TASK_ID, bad)
         self.assertFalse(journal.journal_path(self.root, TASK_ID).exists())
@@ -115,26 +115,40 @@ class TestAppendEvent(JournalTestCase):
             journal.append_event(self.root, TASK_ID, {"event": ""})
         self.assertFalse(journal.journal_path(self.root, TASK_ID).exists())
 
+    def test_event_name_outside_vocabulary_rejected_before_io(self):
+        """非法事件名抛 JournalError 且文件未被创建（封闭词汇强制）。"""
+        for bad_name in ("route_selected", "task_created", "completed",
+                         "waiting_quota", "gate_blocked", "implementation_started"):
+            with self.assertRaises(journal.JournalError) as cm:
+                journal.append_event(self.root, TASK_ID, {"event": bad_name})
+            self.assertIn("allowed task events", str(cm.exception))
+        self.assertFalse(journal.journal_path(self.root, TASK_ID).exists())
+        # 恰八名逐一合法写入（词汇内不受限）
+        for name in journal.TASK_EVENTS:
+            journal.append_event(self.root, TASK_ID, {"event": name})
+        names = [e["event"] for e in journal.read_events(self.root, TASK_ID)]
+        self.assertEqual(names, list(journal.TASK_EVENTS))
+
     def test_append_creates_missing_dirs(self):
         path = journal.journal_path(self.root, "deep/nested-task-9f8e7d")
         self.assertFalse(path.exists())
         journal.append_event(self.root, "deep/nested-task-9f8e7d",
-                             {"event": "task_created"})
+                             {"event": "task_started"})
         self.assertTrue(path.is_file())
 
     def test_two_appends_keep_existing_content(self):
-        journal.append_event(self.root, TASK_ID, {"event": "task_created"})
-        journal.append_event(self.root, TASK_ID, {"event": "route_selected",
-                                                  "mode": "delegate"})
+        journal.append_event(self.root, TASK_ID, {"event": "task_started"})
+        journal.append_event(self.root, TASK_ID, {"event": "workflow_started",
+                                                 "mode": "delegate"})
         events = journal.read_events(self.root, TASK_ID)
         self.assertEqual(len(events), 2)
         self.assertEqual([e["event"] for e in events],
-                         ["task_created", "route_selected"])
+                         ["task_started", "workflow_started"])
 
     def test_line_format_utf8_and_key_order(self):
         journal.append_event(
             self.root, TASK_ID,
-            {"event": "verification", "command": "python3 -m unittest",
+            {"event": "validation_recorded", "command": "python3 -m unittest",
              "note": "中文备注"})
         lines = self.raw_lines()
         self.assertEqual(len(lines), 1)
@@ -149,9 +163,9 @@ class TestAppendEvent(JournalTestCase):
             ["ts", "event", "command", "note"])
 
     def test_input_dict_not_mutated(self):
-        event = {"event": "review"}
+        event = {"event": "review_recorded"}
         journal.append_event(self.root, TASK_ID, event)
-        self.assertEqual(event, {"event": "review"})
+        self.assertEqual(event, {"event": "review_recorded"})
 
 
 class TestReadEvents(JournalTestCase):
@@ -160,10 +174,10 @@ class TestReadEvents(JournalTestCase):
         self.assertEqual(journal.read_events(self.root, TASK_ID), [])
 
     def test_roundtrip_multiple_order_content(self):
-        first = {"event": "task_created", "task_id": TASK_ID}
-        second = {"event": "route_selected", "mode": "delegate",
-                  "assurance": "high"}
-        third = {"event": "verification", "command": "python3 -m unittest",
+        first = {"event": "task_started", "task_id": TASK_ID}
+        second = {"event": "workflow_started", "mode": "delegate",
+                  "note": "route note"}
+        third = {"event": "validation_recorded", "command": "python3 -m unittest",
                  "status": "pass"}
         journal.append_event(self.root, TASK_ID, first)
         journal.append_event(self.root, TASK_ID, second)
@@ -180,27 +194,27 @@ class TestReadEvents(JournalTestCase):
 
     def test_bad_line_tolerated_by_default(self):
         self.write_raw(
-            '{"ts":"2026-08-28T00:00:00.000+00:00","event":"task_created"}\n'
+            '{"ts":"2026-08-28T00:00:00.000+00:00","event":"task_started"}\n'
             '{broken-json\n')
         events = journal.read_events(self.root, TASK_ID)
-        self.assertEqual([e["event"] for e in events], ["task_created"])
+        self.assertEqual([e["event"] for e in events], ["task_started"])
 
     def test_truncated_tail_line_tolerated(self):
         # 写入中断常见的截断尾行：最后一行没有换行且 JSON 不完整
         self.write_raw(
-            '{"ts":"2026-08-28T00:00:00.000+00:00","event":"completed"}\n'
+            '{"ts":"2026-08-28T00:00:00.000+00:00","event":"task_finished"}\n'
             '{"ts":"2026-08-28T00:00:01.000+0')
         events = journal.read_events(self.root, TASK_ID)
-        self.assertEqual([e["event"] for e in events], ["completed"])
+        self.assertEqual([e["event"] for e in events], ["task_finished"])
 
     def test_bad_line_non_dict_tolerated_by_default(self):
         # 合法 JSON 但非 dict 的行同样按坏行处理
         self.write_raw(
-            '{"ts":"2026-08-28T00:00:00.000+00:00","event":"completed"}\n'
+            '{"ts":"2026-08-28T00:00:00.000+00:00","event":"task_finished"}\n'
             '[1, 2, 3]\n'
             '"just-a-string"\n')
         events = journal.read_events(self.root, TASK_ID)
-        self.assertEqual([e["event"] for e in events], ["completed"])
+        self.assertEqual([e["event"] for e in events], ["task_finished"])
 
     def test_strict_raises_with_line_number(self):
         # 坏行在第 2 行
@@ -225,26 +239,26 @@ class TestReadEvents(JournalTestCase):
     def test_blank_lines_skipped(self):
         self.write_raw(
             "\n"
-            '{"ts":"2026-08-28T00:00:00.000+00:00","event":"task_created"}\n'
+            '{"ts":"2026-08-28T00:00:00.000+00:00","event":"task_started"}\n'
             "   \n"
-            '{"ts":"2026-08-28T00:00:01.000+00:00","event":"completed"}\n'
+            '{"ts":"2026-08-28T00:00:01.000+00:00","event":"task_finished"}\n'
             "\n")
         events = journal.read_events(self.root, TASK_ID)
         self.assertEqual([e["event"] for e in events],
-                         ["task_created", "completed"])
+                         ["task_started", "task_finished"])
 
     def test_roundtrip_values_with_line_separator_chars(self):
         # U+2028 / U+0085 经 ensure_ascii=False 原样写入（合法 JSON 单行
         # 内容），按行读取不得在这些字符处断行导致事件被拆丢
-        first = {"event": "verification",
+        first = {"event": "validation_recorded",
                  "note": "含 U+2028 行分隔符：\u2028之后仍是同一行"}
-        second = {"event": "review",
+        second = {"event": "review_recorded",
                   "note": "含 U+0085 NEL：\u0085之后仍是同一行"}
         journal.append_event(self.root, TASK_ID, first)
         journal.append_event(self.root, TASK_ID, second)
         events = journal.read_events(self.root, TASK_ID)
         self.assertEqual([e["event"] for e in events],
-                         ["verification", "review"])
+                         ["validation_recorded", "review_recorded"])
         self.assertEqual(events[0]["note"], first["note"])
         self.assertEqual(events[1]["note"], second["note"])
 
@@ -253,12 +267,12 @@ class TestReadEvents(JournalTestCase):
         # 容错，不得抛 UnicodeDecodeError 让整个日志不可读；撕裂行按坏行
         # 逻辑处理（默认跳过 / strict 报错）
         journal.append_event(self.root, TASK_ID,
-                             {"event": "completed", "note": "中文完成"})
+                             {"event": "task_finished", "note": "中文完成"})
         with journal.journal_path(self.root, TASK_ID).open("ab") as fh:
             # 二进制追加："中文" 的 UTF-8 编码去掉最后一字节，制造撕裂尾行
             fh.write("中文".encode("utf-8")[:-1])
         events = journal.read_events(self.root, TASK_ID)
-        self.assertEqual([e["event"] for e in events], ["completed"])
+        self.assertEqual([e["event"] for e in events], ["task_finished"])
         self.assertEqual(events[0]["note"], "中文完成")
         # strict=True：撕裂字符所在行解析失败，按坏行报 JournalError
         with self.assertRaises(journal.JournalError):
@@ -269,13 +283,14 @@ class TestTailEvents(JournalTestCase):
 
     def setUp(self):
         super().setUp()
-        # 5 条事件，其中 3 条 verification 交错分布
-        self.verification_ts = []
-        for i, event in enumerate(["verification", "review", "verification",
-                                   "review", "verification"]):
+        # 5 条事件，其中 3 条 validation_recorded 交错分布
+        self.recorded_ts = []
+        for i, event in enumerate(["validation_recorded", "review_recorded",
+                                   "validation_recorded", "review_recorded",
+                                   "validation_recorded"]):
             ts = "2026-08-28T00:00:0%d.000+00:00" % i
-            if event == "verification":
-                self.verification_ts.append(ts)
+            if event == "validation_recorded":
+                self.recorded_ts.append(ts)
             journal.append_event(
                 self.root, TASK_ID, {"event": event, "seq": i}, ts=ts)
 
@@ -287,19 +302,23 @@ class TestTailEvents(JournalTestCase):
         self.assertEqual([e["seq"] for e in tail], [0, 1, 2, 3, 4])
 
     def test_tail_event_filter(self):
-        tail = journal.tail_events(self.root, TASK_ID, event="verification")
+        tail = journal.tail_events(self.root, TASK_ID,
+                                   event="validation_recorded")
         self.assertEqual(len(tail), 3)
         self.assertEqual([e["event"] for e in tail],
-                         ["verification", "verification", "verification"])
-        # 过滤后再取尾部：最近 2 条 verification
-        tail = journal.tail_events(self.root, TASK_ID, 2, event="verification")
+                         ["validation_recorded", "validation_recorded",
+                          "validation_recorded"])
+        # 过滤后再取尾部：最近 2 条 validation_recorded
+        tail = journal.tail_events(self.root, TASK_ID, 2,
+                            event="validation_recorded")
         self.assertEqual([e["ts"] for e in tail],
-                         self.verification_ts[1:])
+                         self.recorded_ts[1:])
 
     def test_tail_default_n_is_20(self):
         for i in range(25):
             journal.append_event(
-                self.root, "task-tail-20", {"event": "review", "seq": i})
+                self.root, "task-tail-20",
+                {"event": "review_recorded", "seq": i})
         tail = journal.tail_events(self.root, "task-tail-20")
         self.assertEqual(len(tail), 20)
         self.assertEqual([e["seq"] for e in tail], list(range(5, 25)))

@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""GLM Conductor v2 任务执行日志层（events.jsonl）。
+"""GLM Conductor v3 任务执行日志层（events.jsonl）。
 
 职责：
-    管理 v2 任务的本地执行日志 `.glm-conductor/tasks/<task-id>/events.jsonl`：
+    管理 v3 任务的本地执行日志 `.glm-conductor/tasks/<task-id>/events.jsonl`：
     append-only 追加、容错读取、尾部查询。用途是本地执行溯源
     （调试 / 恢复 / 审计），不是遥测。
-    （v2.2 C5a 曾并设的控制面 journal `.glm-conductor/quota/events.jsonl`
-    及其 API 已随 Global Quota Clock 在 v2.4 Phase 3 P3-D 一并删除，
-    本模块只服务任务级 journal。）
 
 约束（§56）：
     - append-only：append_event 是本模块唯一写入口，只以追加模式（"a"）
@@ -40,27 +37,20 @@ from pathlib import Path
 
 JOURNAL_FILENAME = "events.jsonl"
 
-# 推荐事件名词汇表（文档性常量；append_event 不强制成员资格——
-# 未来阶段会新增事件名，保持开放式）。v2.4 Phase 2（W6）起收缩为
-# 任务级集：与 runtime/task.py 的 TASK_JOURNAL_EVENTS 恰十一名一致
-# （v2.8.0 D-C +chain_block_delegated），
-# v2.3 宿主子代理生命周期镜像词（implementation_started /
-# dispatch_* / lease_recovered / unit_finished / reviewer_invoked 等）
-# 与完成门记账词（gate_blocked 等）随 v2.3 执行面退役一并移除；
-# quota 控制面事件词汇（quota_epoch_advanced 等）连同控制面 journal
-# API 已在 Phase 3 随 quota/continuity 控制面收口一并删除。
-RECOMMENDED_EVENTS = (
-    "route_selected",       # SELECTIVE ROUTE 声明（runtime.task.create_task）
-    "workflow_started",     # 委派 Workflow run 关联（record_workflow_run）
-    "chain_block_delegated",  # 直派链块委派（v2.8.0 D-C，record_chain_block）
-    "workflow_reassessed",  # 路由重估（声明的词汇名，主会话记录）
-    "validation_recorded",  # 任务级验证记录（record_validation）
-    "review_recorded",      # 任务级审查记录（record_review）
-    "waiting_quota",        # 额度等待进出（enter/exit_waiting_quota）
-    "quota_resume_confirmed",  # 暂存恢复计数落账（P3-C，task.confirm_resume_started）
-    "task_completed",       # 任务完成终态（task.complete）
-    "task_failed",          # 任务失败终态（task.fail）
-    "task_cancelled",       # 任务显式取消终态（task.cancel）
+# 任务级事件封闭词汇表（恰八名）：append_event 在任何 I/O 之前强制
+# 成员资格——词汇外事件名抛 JournalError（绝不写入半条非法事件）。
+# 词汇收紧由 v3 任务状态机定稿驱动：七态路由 / 配额续跑 / 链式块 /
+# 终态三分事件（task_completed / task_failed / task_cancelled）随
+# v2 schema 一并退役，终态统一为 task_finished（outcome 三值）。
+TASK_EVENTS = (
+    "task_started",         # 任务创建落盘（runtime.task.start_task）
+    "workflow_started",     # 实施 run 记账（task.record_launch）
+    "validation_recorded",  # 任务级验证记录（task.record_validation）
+    "review_recorded",      # 任务级审查记录（task.record_review）
+    "wake_armed",           # auto 模式唤醒武装（task.arm_wake）
+    "wake_resumed",         # 定时唤醒恢复记账（task.record_wake_resumed）
+    "waiting_user",         # 迁入 waiting_user（task.set_status）
+    "task_finished",        # 终态收尾（task.complete / fail / cancel）
 )
 
 
@@ -79,6 +69,8 @@ def append_event(repo_root, task_id, event, *, ts=None):
 
     校验（结构性错误抛 JournalError，且在任何 I/O 之前完成）：
       - event 必须是 dict 且含非空 str 的 "event" 键；
+      - 事件名必须 ∈ TASK_EVENTS（封闭词汇；词汇外拒绝，消息列出
+        全部合法事件名）；
       - event 不得含 "ts" 键（时间戳由本函数管理，调用方不得伪造）。
 
     ts：缺省时自动生成 datetime.now(timezone.utc).isoformat(
@@ -94,6 +86,10 @@ def append_event(repo_root, task_id, event, *, ts=None):
     name = event.get("event")
     if not isinstance(name, str) or not name:
         raise JournalError('event must contain a non-empty str "event" key')
+    if name not in TASK_EVENTS:
+        raise JournalError(
+            "unknown event %r; allowed task events: %s"
+            % (name, ", ".join(TASK_EVENTS)))
     if "ts" in event:
         raise JournalError(
             'event must not carry its own "ts" key'
