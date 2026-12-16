@@ -59,8 +59,8 @@
     ChangeIdError、非法 scope 模式的 OwnershipError 等）按任务隔离
     降级：stderr 一行 "ENFORCEMENT DEGRADED: ..." 报告后放行该任务
     （基础设施故障不是完成证据，沿用 fail-open 契约；前缀与
-    session_start 一致，兑现 enforcement 技能与 troubleshooting 的
-    既有降级报文契约）。_run_guard 遇到实施中放行时，stderr 一行英
+    session_start 一致，兑现 troubleshooting 的既有降级报文契约）。
+    _run_guard 遇到实施中放行时，stderr 一行英
     文提示（含任务 id、last_run_id）后放行，不输出 block JSON。
 
 守卫总预算（有界截止期，沿袭不变）：
