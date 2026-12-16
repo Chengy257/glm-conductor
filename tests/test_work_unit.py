@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""runtime.work_unit v3.0 新增可选块字段（label / gate / max_attempts）单元测试（P2-I）。
+
+仅 Python 3 标准库（unittest），零第三方依赖、零磁盘 I/O。
+
+覆盖（P2-I §1）：
+    - NODE_OPTIONAL_KEYS 含三个新键；
+    - new_node：给出时写入、None 时不写键、gate 复制为新 list、
+      非法形状抛 TypeError / ValueError；
+    - validate_node：label 非空字符串、gate 数组长度 ≥ 1 且项全为
+      非空字符串、max_attempts 整数（bool 不算）1..5；错误前缀
+      node.<字段名> 且聚合不短路。
+
+基础形状（必填四元组 + 可选数组）的既有覆盖在 tests/test_static_node.py，
+本文件不重复。运行：
+    cd <repo_root> && python3 -m unittest tests.test_work_unit -v
+"""
+
+import sys, unittest
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
+from runtime import work_unit
+from runtime.workflow import compiler
+
+
+# —— 测试夹具 ——
+
+TASK_CONTEXT = {
+    "task_ref": "T-WU-001",
+    "goal": "同步 v3.0 新增块字段",
+    "repository": "glm-conductor",
+}
+
+
+def base_node():
+    """构造一个只含必填字段 + ownership 的最小合法节点 dict。"""
+    return work_unit.new_node("n1", "目标", ownership=("src/**",))
+
+
+# —— new_node：新字段构造 ——
+
+class NewNodeBlockFieldsTest(unittest.TestCase):
+    """new_node 三个新关键字参数：写入 / 缺省不写 / 复制 / 非法形状。"""
+
+    def test_optional_keys_registered(self):
+        """NODE_OPTIONAL_KEYS 含 label / gate / max_attempts。"""
+        for key in ("label", "gate", "max_attempts"):
+            self.assertIn(key, work_unit.NODE_OPTIONAL_KEYS)
+
+    def test_unset_fields_not_written(self):
+        """None 缺省：三个新键都不写入返回 dict。"""
+        node = base_node()
+        self.assertNotIn("label", node)
+        self.assertNotIn("gate", node)
+        self.assertNotIn("max_attempts", node)
+
+    def test_fields_written_when_given(self):
+        """给出时写入：label / gate / max_attempts 全落 dict，gate
+        归一为 list。"""
+        node = work_unit.new_node(
+            "n1", "目标", ownership=("src/**",),
+            label="认证门面", gate=("npm", "test"), max_attempts=3)
+        self.assertEqual(node["label"], "认证门面")
+        self.assertEqual(node["gate"], ["npm", "test"])
+        self.assertEqual(node["max_attempts"], 3)
+        self.assertIsInstance(node["gate"], list)
+
+    def test_gate_copied_not_aliased(self):
+        """gate 入参复制为新的 list：调用方后续修改不影响节点。"""
+        gate = ["npm", "test"]
+        node = work_unit.new_node("n1", "目标", ownership=("src/**",),
+                                  gate=gate)
+        gate.append("evil")
+        self.assertEqual(node["gate"], ["npm", "test"])
+
+    def test_bad_shapes_raise(self):
+        """非法形状：label 非 str / 空串，gate 非 list / 空项，
+        max_attempts 非 int / bool / 越界。"""
+        with self.assertRaises(TypeError):
+            work_unit.new_node("n1", "目标", ownership=("src/**",),
+                               label=7)
+        with self.assertRaises(ValueError):
+            work_unit.new_node("n1", "目标", ownership=("src/**",),
+                               label="")
+        with self.assertRaises(TypeError):
+            work_unit.new_node("n1", "目标", ownership=("src/**",),
+                               gate="npm")
+        with self.assertRaises(ValueError):
+            work_unit.new_node("n1", "目标", ownership=("src/**",),
+                               gate=("npm", ""))
+        with self.assertRaises(TypeError):
+            work_unit.new_node("n1", "目标", ownership=("src/**",),
+                               max_attempts="3")
+        with self.assertRaises(TypeError):
+            work_unit.new_node("n1", "目标", ownership=("src/**",),
+                               max_attempts=True)
+        with self.assertRaises(ValueError):
+            work_unit.new_node("n1", "目标", ownership=("src/**",),
+                               max_attempts=0)
+        with self.assertRaises(ValueError):
+            work_unit.new_node("n1", "目标", ownership=("src/**",),
+                               max_attempts=6)
+
+
+# —— validate_node：新字段规则 ——
+
+class ValidateLabelTest(unittest.TestCase):
+    """label：存在时必须是非空字符串（错误前缀 node.label）。"""
+
+    def test_valid_label_zero_errors(self):
+        """合法 label 零错误。"""
+        node = base_node()
+        node["label"] = "认证门面"
+        self.assertEqual(work_unit.validate_node(node), [])
+
+    def test_empty_label_rejected(self):
+        """空串 label 报 node.label 错误。"""
+        node = base_node()
+        node["label"] = ""
+        self.assertIn("node.label must be a non-empty string",
+                      work_unit.validate_node(node))
+
+    def test_non_string_label_rejected(self):
+        """非字符串 label 报 node.label 错误。"""
+        node = base_node()
+        node["label"] = 7
+        self.assertIn("node.label must be a non-empty string",
+                      work_unit.validate_node(node))
+
+
+class ValidateGateTest(unittest.TestCase):
+    """gate：数组、长度 ≥ 1、每项非空字符串（错误前缀 node.gate）。"""
+
+    def test_valid_gate_zero_errors(self):
+        """合法 gate 零错误。"""
+        node = base_node()
+        node["gate"] = ["npm", "test"]
+        self.assertEqual(work_unit.validate_node(node), [])
+
+    def test_non_array_gate_rejected(self):
+        """非数组 gate 报 node.gate must be an array。"""
+        node = base_node()
+        node["gate"] = "npm test"
+        self.assertIn("node.gate must be an array",
+                      work_unit.validate_node(node))
+
+    def test_empty_gate_rejected(self):
+        """空数组 gate 报 node.gate must not be an empty array。"""
+        node = base_node()
+        node["gate"] = []
+        self.assertIn("node.gate must not be an empty array",
+                      work_unit.validate_node(node))
+
+    def test_non_string_item_rejected(self):
+        """非字符串项报 node.gate[i]。"""
+        node = base_node()
+        node["gate"] = ["npm", 7]
+        self.assertIn("node.gate[1] must be a non-empty string",
+                      work_unit.validate_node(node))
+
+
+class ValidateMaxAttemptsTest(unittest.TestCase):
+    """max_attempts：整数（bool 不算）、1..5（错误前缀 node.max_attempts）。"""
+
+    def test_valid_values_zero_errors(self):
+        """1 与 5 边界值合法。"""
+        node = base_node()
+        node["max_attempts"] = 1
+        self.assertEqual(work_unit.validate_node(node), [])
+        node["max_attempts"] = 5
+        self.assertEqual(work_unit.validate_node(node), [])
+
+    def test_bool_rejected(self):
+        """bool 不算整数（True/False → 错误）。"""
+        node = base_node()
+        node["max_attempts"] = True
+        self.assertIn(
+            "node.max_attempts must be an integer between 1 and 5",
+            work_unit.validate_node(node))
+
+    def test_zero_and_six_rejected(self):
+        """0 与 6 越界报错。"""
+        node = base_node()
+        node["max_attempts"] = 0
+        self.assertIn(
+            "node.max_attempts must be an integer between 1 and 5",
+            work_unit.validate_node(node))
+        node["max_attempts"] = 6
+        self.assertIn(
+            "node.max_attempts must be an integer between 1 and 5",
+            work_unit.validate_node(node))
+
+
+class ValidateAggregationTest(unittest.TestCase):
+    """多字段同时非法：聚合全部错误，不短路。"""
+
+    def test_all_block_field_errors_aggregated(self):
+        """label / gate / max_attempts 同时非法 → 三类错误全在。"""
+        node = {"id": "n1", "objective": "目标", "depends_on": [],
+                "ownership": ["src/**"], "label": "",
+                "gate": [], "max_attempts": True}
+        errors = work_unit.validate_node(node)
+        self.assertIn("node.label must be a non-empty string", errors)
+        self.assertIn("node.gate must not be an empty array", errors)
+        self.assertIn(
+            "node.max_attempts must be an integer between 1 and 5", errors)
+        self.assertGreaterEqual(len(errors), 3)
+
+    def test_block_fields_combine_with_base_errors(self):
+        """新字段错误与基础形状错误（如空 ownership）聚合。"""
+        node = {"id": "n1", "objective": "目标", "depends_on": [],
+                "ownership": [], "gate": "npm", "max_attempts": 6}
+        errors = work_unit.validate_node(node)
+        self.assertTrue(any(e.startswith("node.ownership") for e in errors))
+        self.assertIn("node.gate must be an array", errors)
+        self.assertIn(
+            "node.max_attempts must be an integer between 1 and 5", errors)
+
+
+class CompileIntegrationTest(unittest.TestCase):
+    """新字段经编译器编译：合法通过、非法抛 WorkflowCompileError。"""
+
+    def test_valid_gated_node_compiles(self):
+        """带 label / gate / max_attempts 的节点编译成功，
+        world.run 命令名为字符串字面量。"""
+        node = work_unit.new_node(
+            "impl-x", "目标", ownership=("src/x/**",),
+            label="X 验证", gate=("npm", "test"), max_attempts=3)
+        source = compiler.compile_workflow([node], TASK_CONTEXT)
+        self.assertIn('phase("X 验证")', source)
+        self.assertIn('world.run("npm", ["test"], '
+                      '{ output: { tail: 16384 } });', source)
+        self.assertIn("attempt_impl_x <= 3", source)
+
+    def test_invalid_gate_rejected_at_compile(self):
+        """非法 gate 形状 → WorkflowCompileError（聚合消息）。"""
+        node = work_unit.new_node(
+            "impl-x", "目标", ownership=("src/x/**",), gate=[])
+        with self.assertRaises(compiler.WorkflowCompileError):
+            compiler.compile_workflow([node], TASK_CONTEXT)
+
+
+if __name__ == "__main__":
+    unittest.main()

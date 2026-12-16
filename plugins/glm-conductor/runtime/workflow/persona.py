@@ -1,38 +1,41 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""GLM Conductor v2.4 原生 Workflow 文本工人 persona（Phase 1 工作包 P1-D，单元 U4）。
+"""GLM Conductor v3.0 原生 Workflow 文本工人 persona（编译器 2.0，P2-I）。
 
 职责：
-    普通文本实施通道的唯一权威 persona 来源：
+    普通文本实施通道的唯一权威 persona / ask 文本来源：
       - TEXT_WORKER_PERSONA：文本工人的系统级人设与执行纪律，供
         compiler 生成的 Workflow 脚本以 actor persona 形式内嵌
         （W0 事实：宿主 runtime 不消费插件 agent 定义，角色仿真必须
         把 persona 文本复制进脚本——docs/reviews/
-        ZCODE_3_14_NATIVE_WORKFLOW_RESULTS.md §3 WF-02）；
-      - build_ask(node, task_context)：单节点 ask 指令文本——objective、
-        ownership、interfaces、constraints、local_check 与结果契约
-        逐节展开，随节点经 ask 下发。
+        ZCODE_3_14_NATIVE_WORKFLOW_RESULTS.md W0/WF-02）；
+      - build_ask(node, task_context)：单块 ask 指令文本——objective、
+        ownership、interfaces、constraints、local_check、gate 与结果
+        契约逐节展开，随节点经 ask 下发；
+      - build_retry_ask(node, task_context)：门失败重试提问的三段
+        文本（prefix / separator / suffix 字符串常量），生成源把它们
+        与命令输出尾部拼接后交回同一个 worker。
 
 语义来源：
-    自 v2.3 实施者代理定义迁移语义：只执行所给有界 objective；
-    尊重 ownership / interfaces / constraints；不重新设计架构；模糊处
-    返回 reassessment 重估请求而非自行决策；诚实运行可选 local_check；
-    返回结构化实施结果。不迁移宿主会话专用的旧词法——本模块文本与
-    compiler 生成源零 permit / receipt / lease 词汇（U4 禁词扫描锚定）。
+    自 v2.3 实施者代理定义迁移语义：只执行所给有界 objective；尊重
+    ownership / interfaces / constraints；不重新设计架构；模糊处返回
+    reassessment 重估请求而非自行决策；诚实运行可选 local_check；
+    门失败时只修输出指出的问题；返回结构化实施结果。本模块文本与
+    compiler 生成源零 permit / lease / receipt 词汇（U4 禁词扫描锚定）。
 
 依赖：
     零导入（纯字符串构造），与 runtime 其他模块无导入关系。
 
 来源：
     docs/roadmap/V2_4_PHASE_1_NATIVE_SEMANTIC_CORE_SPEC.md §5（persona.py）
-    + docs/roadmap/V2_4_PHASE_1_WORKFLOW_EXECUTION_PLAN.md U4。
+    + .local-dev/v3/p2-i.md §2（v3.0 编译器 2.0）。
 """
 
-
-# 文本工人 persona（唯一权威来源；compiler 原样内嵌进生成脚本）
+# 文本工人 persona（唯一权威来源；compiler 原样内嵌进生成脚本）。
+# v3 口径：编译期计划替代主会话路由（v2 的 "routing decisions" 词汇
+# 已去除），执行纪律全保留，新增门重试纪律一条。
 TEXT_WORKER_PERSONA = """\
-You are the text implementation worker (text worker) inside a GLM Conductor native Workflow. The main session\
- has already completed planning, task decomposition, and routing decisions, and hands you one bounded objective;\
+You are the text implementation worker (text worker) inside a GLM Conductor native Workflow. The compile-time plan has already fixed the block order, ownership boundaries, and interfaces; the script hands you one bounded objective;\
  your job is to execute that objective precisely, not to redesign the architecture.
 
 Execution discipline:
@@ -42,9 +45,30 @@ Execution discipline:
 - Other agents may be editing the same repository in parallel: never revert their unrelated changes and never tidy up code unrelated to this objective.
 - On substantive ambiguity, scope conflict, or a missing specification, do not decide on your own: return an explicit reassessment request in the result's reassessment field and let the main session adjudicate.
 - When local_check is non-empty, honestly run every item and record the results and failures as they are; when local_check is empty, fabricate no checks. Never fabricate output; never omit failures.
+- The script may run a deterministic verification command (a gate) after your work; when it fails you are asked again and handed the tail of its output; at that point fix only what that output points out.
 
 Return contract:
 - Complete, partially complete, or blocked, always return the structured implementation result exactly as the ask instructs; a completion claim without evidence is invalid."""
+
+# 门重试缺省尝试次数（max_attempts 缺省为 2；编译器与 ask 文本共用
+# 同一缺省值来源，P2-I §3.4）。
+GATE_DEFAULT_ATTEMPTS = 2
+
+# 门重试提问三段文本模板（build_retry_ask 的唯一出处；确定性常量）。
+GATE_RETRY_PREFIX_TEMPLATE = (
+    "[Node %s] Gate retry: the deterministic verification command below "
+    "failed after your work.\n"
+    "gate command: %s\n"
+    "Fix only what the output points out, and only within your declared "
+    "ownership; after fixing, rerun the gate command yourself to confirm "
+    "it passes; then return the structured implementation result per the "
+    "result contract at the end. If the gate cannot be made to pass, "
+    "status must be \"partial\" or \"blocked\" and gaps must state why.\n"
+    "Tail of the command output (stdout first, then stderr):")
+GATE_RETRY_SEPARATOR = ("\n--- stdout tail above; stderr tail below ---\n")
+GATE_RETRY_SUFFIX_TEMPLATE = (
+    "\n[Node %s] End of gate output; return per the result contract "
+    "stated above.")
 
 
 def _str_items(value) -> "list[str]":
@@ -64,6 +88,39 @@ def _context_value(task_context, key) -> str:
     return value
 
 
+def _gate_attempts(node) -> int:
+    """容错读取 max_attempts：缺失 / 非法 → GATE_DEFAULT_ATTEMPTS。"""
+    if not isinstance(node, dict):
+        return GATE_DEFAULT_ATTEMPTS
+    value = node.get("max_attempts")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return GATE_DEFAULT_ATTEMPTS
+    if value < 1 or value > 5:
+        return GATE_DEFAULT_ATTEMPTS
+    return value
+
+
+def _gate_command(node) -> str:
+    """容错读取门命令全文：gate 非 list → 空串；否则空格连接。"""
+    if not isinstance(node, dict):
+        return ""
+    gate = node.get("gate")
+    if not isinstance(gate, list):
+        return ""
+    return " ".join(str(item) for item in gate)
+
+
+def _gate_section_items(node) -> "list[str]":
+    """门小节条目：命令全文 + 允许尝试次数（未声明 → 空列表）。"""
+    if not isinstance(node.get("gate"), list) \
+            or not node.get("gate"):
+        return []
+    return [
+        "command: %s" % _gate_command(node),
+        "allowed attempts: %d" % _gate_attempts(node),
+    ]
+
+
 def _append_section(lines, title, items, empty_note) -> None:
     """追加一个「标题 + 逐条列表 / 空缺占位 + 空行」小节（保持确定性输出）。"""
     lines.append(title)
@@ -76,17 +133,16 @@ def _append_section(lines, title, items, empty_note) -> None:
 
 
 def build_ask(node, task_context) -> str:
-    """构造单节点 ask 指令文本（返回多行字符串，内容确定性）。
+    """构造单块 ask 指令文本（返回多行字符串，内容确定性）。
 
-    逐节展开（节点可选字段缺省时给 "(this node declares no ...)" 占位，
-    不省略小节——worker 拿到的指令形状恒定）：
+    逐节展开（节点可选字段缺省时给占位，不省略小节——worker 拿到的
+    指令形状恒定）：
       - 开头点名节点 id 与有界任务口径；
-      - objective (execute only this objective; do not redesign the
-        architecture)；
-      - ownership (repo-relative paths you may modify)；
-      - interfaces (surface that must stay compatible)；
-      - constraints (additional constraints)；
-      - local_check (optional local checks)；
+      - objective / ownership / interfaces / constraints / local_check
+        逐节展开；
+      - gate 小节（P2-I）：声明了门时列出命令全文与允许的尝试次数，
+        并说明「脚本会在你返回后运行它，你也可以自己先跑」；没有声明
+        时给占位行；
       - Task context（task_ref / goal / repository 回显）；
       - Result contract：NodeResult 六字段说明（node_id 用节点 id 原文、
         status 三值、changes、local_checks、reassessment、gaps）。
@@ -137,6 +193,12 @@ def build_ask(node, task_context) -> str:
         "record the results faithfully; fabricate none when empty):",
         _str_items(node.get("local_check")),
         "(this node declares no local checks)")
+    _append_section(
+        lines,
+        "gate (deterministic verification command: the script runs it "
+        "after you return; you may also run it yourself first):",
+        _gate_section_items(node),
+        "(this node declares no gate)")
     lines.append("Task context:")
     lines.append("- task_ref: %s" % _context_value(task_context, "task_ref"))
     lines.append("- goal: %s" % _context_value(task_context, "goal"))
@@ -163,3 +225,32 @@ def build_ask(node, task_context) -> str:
     lines.append("- gaps: uncovered items or known residue (empty array "
                  "when none)")
     return "\n".join(lines)
+
+
+def build_retry_ask(node, task_context) -> dict:
+    """构造门失败重试提问的三段文本（返回 dict，确定性）。
+
+    返回恰三键（生成源把它们与命令输出尾部按
+    prefix + stdout.tail + separator + stderr.tail + suffix 拼接）：
+      - "prefix"：点名节点 id 与门的命令全文，并给出重试要求：只在
+        自己 ownership 内修、修完自己重跑门命令、再按 NodeResult 契约
+        返回；若无法让门通过，status 必须是 "partial" 或 "blocked" 并
+        在 gaps 写明原因；
+      - "separator"：stdout 尾与 stderr 尾之间的分隔行；
+      - "suffix"：结尾点名节点 id，提醒按前述契约返回。
+
+    node 必须是 dict（非 dict 抛 TypeError）。编译器已先做
+    validate_node 校验，本函数对 gate / max_attempts 只做容错读取
+    （gate 非 list → 命令全文为空串；max_attempts 非法 → 缺省 2）。
+    """
+    if not isinstance(node, dict):
+        raise TypeError(
+            "build_retry_ask: node must be a static node dict, got %s"
+            % type(node).__name__)
+    node_id = node.get("id")
+    node_label = (node_id if isinstance(node_id, str) and node_id
+                  else "<missing-id>")
+    prefix = GATE_RETRY_PREFIX_TEMPLATE % (node_label, _gate_command(node))
+    separator = GATE_RETRY_SEPARATOR
+    suffix = GATE_RETRY_SUFFIX_TEMPLATE % node_label
+    return {"prefix": prefix, "separator": separator, "suffix": suffix}

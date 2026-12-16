@@ -1,0 +1,67 @@
+# Contracts
+
+## Block fields
+
+| Field | Required | Meaning |
+|---|---|---|
+| `id` | yes | Unique id in the task: letters, digits, `-` |
+| `objective` | yes | What gets delivered, in English: name the spec file and summarize it |
+| `depends_on` | yes | Ids that must land first: an interface hand-off or a consumed artifact, never convenience order |
+| `ownership` | yes | Repo-relative paths the block may modify (globs allowed); blocks that run in parallel must not overlap |
+| `interfaces` | no | Surfaces that must keep working |
+| `constraints` | no | Conventions and safety boundaries |
+| `local_check` | no | Commands the worker runs and reports honestly |
+| `label` | no | Stage name in the user's language (default: the first 40 characters of the objective) |
+| `gate` | no | One deterministic command `[cmd, ...args]` the script runs after the block; a non-zero exit hands the output back to the same worker |
+| `max_attempts` | no | Gate attempts per block, 1 to 5 (default 2) |
+
+A gate command name is a plain executable: no shell, no shell metacharacters. Arguments are passed as an array and never through a shell. The task card lists every gate command before the workflow starts, because confirmation-free submission has no approval card to show them.
+
+## Authoring rules
+
+- One block, one complete deliverable. An objective that can only be described as a sequence of steps belongs to a bigger block.
+- Split only when the objective names several independent deliverables, ownership crosses subsystem boundaries with no shared interface, or verification needs unrelated toolchains.
+- Blocks map to deliverables, never to review stages. Do not split a deliverable to get a review between its parts.
+- A `standard` task may arrive in batches; each batch is merged into the same task with `<cli> compile`. A `strict` task specifies every block up front and runs one workflow.
+- Give a block a `gate` whenever a command can decide its result (the test module, the lint, the build). Keep `local_check` for checks whose output a person must read.
+
+## Spec file template
+
+Path: `.glm-conductor/specs/<task_id>/<block_id>.md`. The spec is the real instruction; the objective only points at it.
+
+```markdown
+# <block id> - <deliverable in one sentence>
+
+## Outcome
+What must be true when this block is done.
+
+## Files you may modify
+- <the same paths as ownership>
+
+## Interfaces that must keep working
+- ...
+
+## Constraints
+- ...
+
+## Verification
+- `<command>` -> the result you expect
+```
+
+Tell the worker what to do when the spec conflicts with the code: describe the conflict in the result instead of improvising.
+
+## Final review protocol (`glm-reviewer`)
+
+Dispatch it once per task, after the last block landed and acceptance passed. Hand over:
+
+- the user's goal;
+- the blocks with their ownership, and the base revision to diff against;
+- the interfaces and constraints that must hold;
+- the verification commands and their actual output;
+- for visual work, the screenshots.
+
+Verdicts: `ship`, the deliverable stands. `fix-first`, a short list of must-fix items: fix with a new workflow, accept again, then dispatch a **new** reviewer. `rethink`, the approach is wrong: go back to analysis. At most `max_fix_rounds` fix rounds (default 2); past the cap the CLI rejects the review record and the task returns to analysis.
+
+## What a workflow returns
+
+The run returns `{nodes: [NodeResult, ...], gate_failures: [...]}` and publishes a report card. A `NodeResult` has `node_id`, `status` (`complete`, `partial` or `blocked`), `changes`, `local_checks`, `reassessment` and `gaps`. Worker reports are claims: acceptance is yours.

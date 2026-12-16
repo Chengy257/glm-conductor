@@ -87,6 +87,12 @@ def _repo_absolute(repo):
     return str(pathlib.Path(os.path.abspath(repo)).resolve())
 
 
+def _carrier_posix(path):
+    """续跑载体路径的正斜杠形态（仅替换分隔符，其余字符一律不变）：
+    Windows 反斜杠路径不加引号粘进 Git Bash 类 shell 会丢失分隔符。"""
+    return pathlib.Path(path).as_posix()
+
+
 def _parse_args(command, args, value_flags=(), boolean_flags=(),
                 repeatable=(), usage=""):
     """手写旗标解析（v3 薄壳统一入口；沿用现有手写风格，不引入 argparse）。
@@ -325,7 +331,8 @@ def _cmd_start(args):
         reset_at = resolver.resolve_window(repo)["reset_at"]
         wake = resume.arm_instruction(
             task_id, goal, st["status"], st["resume"],
-            _repo_absolute(repo), str(pathlib.Path(__file__).resolve()),
+            _carrier_posix(_repo_absolute(repo)),
+            _carrier_posix(pathlib.Path(__file__).resolve()),
             now=now, reset_at=reset_at,
             grace_minutes=merged["wake_grace_minutes"])
     else:
@@ -669,8 +676,8 @@ def _cmd_wake(args):
             reset_at = resolver.resolve_window(repo)["reset_at"]
             rearm = resume.arm_instruction(
                 task_id, st.get("goal"), st.get("status"), block,
-                _repo_absolute(repo),
-                str(pathlib.Path(__file__).resolve()),
+                _carrier_posix(_repo_absolute(repo)),
+                _carrier_posix(pathlib.Path(__file__).resolve()),
                 now=now, reset_at=reset_at,
                 grace_minutes=cfg["wake_grace_minutes"])
         else:
@@ -707,7 +714,8 @@ def _cmd_wake(args):
         reset_at = resolver.resolve_window(repo)["reset_at"]
         rearm = resume.arm_instruction(
             task_id, st.get("goal"), st.get("status"), block,
-            _repo_absolute(repo), str(pathlib.Path(__file__).resolve()),
+            _carrier_posix(_repo_absolute(repo)),
+            _carrier_posix(pathlib.Path(__file__).resolve()),
             now=now, reset_at=reset_at,
             grace_minutes=cfg["wake_grace_minutes"])
     else:

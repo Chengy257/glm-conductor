@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""提示面契约测试(v3 P2-J):三技能+四直派角色+四问访谈 → 一个技能、
+两个参考文件、两个命令、三个角色。
+
+纯文件断言,零网络。以仓库根(tests/ 的上一级)为基准定位;
+`import cli` 引导与 tests/test_contracts.py 同款。逐字一致性由主会话
+对照规格验收,本测试不依赖 `.local-dev/`。
+
+运行:
+    cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_prompt_surface -v
+"""
+
+import io
+import json
+import pathlib
+import re
+import sys
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+PLUGIN_ROOT = REPO_ROOT / "plugins" / "glm-conductor"
+
+# cli 契约:插件根与 runtime 目录都接入 sys.path 后 import cli
+# (与 tests/test_contracts.py 同款引导,双保险)
+for _path in (str(PLUGIN_ROOT), str(PLUGIN_ROOT / "runtime")):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+import cli  # noqa: E402
+
+# —— 路径锚 ——
+
+SKILL_DIR = PLUGIN_ROOT / "skills" / "conductor"
+COMMANDS_DIR = PLUGIN_ROOT / "commands"
+AGENTS_DIR = PLUGIN_ROOT / "agents"
+
+# 行数上限(规格 §8 第 1 条)
+LINE_LIMITS = (
+    ("skills/conductor/SKILL.md", 120),
+    ("skills/conductor/references/contracts.md", 120),
+    ("skills/conductor/references/runbook.md", 100),
+    ("agents/glm-reviewer.md", 80),
+)
+
+# CLI 调用写法扫描面:三个技能文件 + run.md(规格 §8 第 4 条)
+CLI_SCAN_FILES = (
+    "skills/conductor/SKILL.md",
+    "skills/conductor/references/contracts.md",
+    "skills/conductor/references/runbook.md",
+    "commands/run.md",
+)
+
+# 旧词汇黑名单(规格 §8 第 5 条;统一小写后做子串匹配)
+FORBIDDEN_PHRASES = (
+    "launch interview",
+    "workflow-model-select",
+    "worker-model-pin",
+    "conductor-scout",
+    "conductor-runner",
+    "conductor-impl",
+    "selective route",
+    "route reassessment",
+    "croncreate",
+    "delegability",
+)
+
+# CLI 调用写法:`<cli> <command>`(只取第一个词,子命令形态由此自然覆盖)
+CLI_CALL_RE = re.compile(r"<cli> ([a-z]+)")
+
+# 不成体系的 `conductor xxx` 说法;`glm-conductor wake` 因连字符被排除
+CONDUCTOR_PHRASE_RE = re.compile(r"(?<![A-Za-z:/-])conductor ([a-z]+)")
+
+
+def _read(relpath):
+    """读插件内相对路径文件 → 文本(UTF-8)。"""
+    with io.open(str(PLUGIN_ROOT / relpath), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _parse_frontmatter(text):
+    """读 .md 文件的 `--- ... ---` frontmatter → dict(无 frontmatter
+    → None)。仅认 `key: value` 行(单行标量),与 tests/test_contracts.py
+    同款解析假设。"""
+    if not text.startswith("---"):
+        return None
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return None
+    meta = {}
+    for line in parts[1].splitlines():
+        line = line.strip()
+        if not line or ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        meta[key.strip()] = value.strip()
+    return meta
+
+
+class PromptSurfaceLineLimitTest(unittest.TestCase):
+    """行数上限(按 splitlines() 计)。"""
+
+    def test_line_limits(self):
+        for rel, limit in LINE_LIMITS:
+            text = _read(rel)
+            with self.subTest(file=rel):
+                self.assertLessEqual(
+                    len(text.splitlines()), limit,
+                    "%s 行数 %d 超上限 %d" % (rel, len(text.splitlines()),
+                                             limit))
+
+
+class PromptSurfaceLayoutTest(unittest.TestCase):
+    """目录面:skills/、references/、agents/、commands/ 的恰有集合。"""
+
+    def test_skills_has_exactly_one_conductor_dir(self):
+        dirs = sorted(p.name for p in (PLUGIN_ROOT / "skills").iterdir()
+                      if p.is_dir())
+        self.assertEqual(dirs, ["conductor"])
+
+    def test_conductor_skill_md_name_matches_dir(self):
+        meta = _parse_frontmatter(_read("skills/conductor/SKILL.md"))
+        self.assertIsNotNone(meta)
+        self.assertEqual(meta.get("name"), "conductor")
+
+    def test_references_are_exactly_contracts_and_runbook(self):
+        entries = sorted(p.name for p in (SKILL_DIR / "references").iterdir())
+        self.assertEqual(entries, ["contracts.md", "runbook.md"])
+
+    def test_agents_are_exactly_three_roles(self):
+        entries = sorted(p.name for p in AGENTS_DIR.iterdir())
+        self.assertEqual(
+            entries,
+            ["glm-reviewer.md", "visual-implementer.md", "visual-reviewer.md"])
+
+    def test_commands_are_exactly_run_and_status(self):
+        entries = sorted(p.name for p in COMMANDS_DIR.iterdir())
+        self.assertEqual(entries, ["run.md", "status.md"])
+
+
+class PromptSurfaceCliCallTest(unittest.TestCase):
+    """CLI 调用写法:`<cli> <command>`,命令名全部落在 cli.COMMANDS 内;
+    正文不得出现不成体系的 `conductor xxx` 说法。"""
+
+    def test_cli_invocations_use_valid_commands(self):
+        for rel in CLI_SCAN_FILES:
+            text = _read(rel)
+            with self.subTest(file=rel):
+                for name in CLI_CALL_RE.findall(text):
+                    self.assertIn(
+                        name, cli.COMMANDS,
+                        "%s 里 <%s> 不是 cli.COMMANDS 中的命令" % (rel, name))
+
+    def test_skill_md_covers_all_ten_commands(self):
+        text = _read("skills/conductor/SKILL.md")
+        names = set(CLI_CALL_RE.findall(text))
+        self.assertEqual(names, set(cli.COMMANDS))
+
+    def test_no_unanchored_conductor_phrases(self):
+        for rel in CLI_SCAN_FILES:
+            text = _read(rel)
+            with self.subTest(file=rel):
+                for match in CONDUCTOR_PHRASE_RE.finditer(text):
+                    prefix = text[max(0, match.start() - 6):match.start()]
+                    if prefix == "<cli> ":
+                        self.assertIn(
+                            match.group(1), cli.COMMANDS,
+                            "%s 里 <cli> conductor %s 不是有效命令"
+                            % (rel, match.group(1)))
+                    else:
+                        self.fail(
+                            "%s 出现不成体系的 conductor 说法:%r"
+                            % (rel, match.group(0)))
+
+
+class PromptSurfaceForbiddenVocabTest(unittest.TestCase):
+    """旧词汇零出现(skills/conductor/、commands/、agents/glm-reviewer.md,
+    大小写不敏感)。"""
+
+    def _scan_paths(self):
+        paths = [p for p in sorted(SKILL_DIR.rglob("*")) if p.is_file()]
+        paths.extend(sorted(COMMANDS_DIR.iterdir()))
+        paths.append(AGENTS_DIR / "glm-reviewer.md")
+        return paths
+
+    def test_old_vocab_zero_occurrence(self):
+        paths = self._scan_paths()
+        self.assertTrue(paths, "扫描面为空(解析锚失效)")
+        for path in paths:
+            text = _read(str(path.relative_to(PLUGIN_ROOT))).lower()
+            for phrase in FORBIDDEN_PHRASES:
+                with self.subTest(file=path.name, phrase=phrase):
+                    self.assertNotIn(
+                        phrase, text,
+                        "%s 出现旧词汇 %r" % (path, phrase))
+
+
+class PromptSurfaceFrontmatterTest(unittest.TestCase):
+    """命令与角色文件的 frontmatter / 正文锚。"""
+
+    def test_run_md_frontmatter_and_arguments(self):
+        text = _read("commands/run.md")
+        meta = _parse_frontmatter(text)
+        self.assertIsNotNone(meta)
+        self.assertTrue(meta.get("description"))
+        self.assertTrue(meta.get("argument-hint"))
+        body = text.split("---", 2)[2]
+        self.assertIn("$ARGUMENTS", body)
+
+    def test_status_md_has_description(self):
+        meta = _parse_frontmatter(_read("commands/status.md"))
+        self.assertIsNotNone(meta)
+        self.assertTrue(meta.get("description"))
+
+    def test_glm_reviewer_no_model_key_and_verdict_line(self):
+        text = _read("agents/glm-reviewer.md")
+        meta = _parse_frontmatter(text)
+        self.assertIsNotNone(meta)
+        self.assertTrue(meta.get("name"))
+        self.assertTrue(meta.get("description"))
+        self.assertNotIn(
+            "model", meta,
+            "glm-reviewer 不得含 model 键(跟随会话模型)")
+        body = text.split("---", 2)[2]
+        self.assertIn("VERDICT: ship | fix-first | rethink", body)
+
+
+class PromptSurfaceManifestTest(unittest.TestCase):
+    """plugin.json:可解析,description 不含退役说法。"""
+
+    @classmethod
+    def setUpClass(cls):
+        with io.open(str(PLUGIN_ROOT / ".zcode-plugin" / "plugin.json"),
+                     encoding="utf-8") as fh:
+            cls.plugin = json.load(fh)
+
+    def test_plugin_json_parses(self):
+        self.assertEqual(self.plugin.get("name"), "glm-conductor")
+
+    def test_plugin_description_free_of_retired_terms(self):
+        description = self.plugin.get("description", "").lower()
+        self.assertNotIn(
+            "conductor-scout", description,
+            "plugin.json description 不得再提 conductor-scout")
+        self.assertNotIn(
+            "solo/delegate", description,
+            "plugin.json description 不得再提 solo/delegate 路由")
+
+
+if __name__ == "__main__":
+    unittest.main()

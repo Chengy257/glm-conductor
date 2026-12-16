@@ -1,39 +1,30 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.workflow（v2.4 原生 Workflow 编译器包）单元测试（工作包 P1-D，单元 U4）。
+"""runtime.workflow（v3.0 编译器 2.0）单元测试（P2-I）。
 
 运行：
     cd <repo_root> && python3 -X utf8 -m unittest tests.test_workflow_compiler -v
 
-覆盖（规格 U4 最低集 + 补充）：
+覆盖（P2-I §4 最低集 + 补充）：
     - compiler.compile_workflow：同输入两次编译字节全等（确定性红线，
-      含输入顺序无关的更强形态）；全部节点 id 出现在 actor 标签
-      （node-<id>）与结果映射（allResults["<id>"]）；阶段结构——
-      await Promise.all 次数 == ownership.plan_stages 阶段组数、组间
-      顺序 await（phase 与汇合点的位置交错）、phase 名称形如
-      「Stage i: id 列表」；NodeResult 接口恰六字段 + status 三值；
-      最终 return 按节点 id 升序聚合；ask 以 actor 方法调用形态生成
-      （含 .ask<NodeResult>(，且零自由函数 ask<NodeResult>(agent 前缀）；
-      ask 指令内嵌 objective /
-      ownership / interfaces / constraints / local_check / Task
-      context / Result contract；生成源禁词扫描（permit / lease /
-      credential / api_key /
-      secret）零命中；无时间戳 / 无随机面；形状 / 图 / task_context
-      校验失败抛 WorkflowCompileError；ownership 歧义模式抛
-      OwnershipConflictError（冲突即抛）；scope 明确重叠被确定性串行
-      （不是错误）；空 DAG 允许；
-    - persona：TEXT_WORKER_PERSONA 迁移语义锚点 + 零 permit / receipt
-      词；build_ask 含 objective、ownership、interfaces、constraints、
-      local_check、Task context 与 Result contract 六字段，可选字段
-      缺省占位（v2.6.1 W3b 起 ask 脚手架全英文，编译产物零 CJK；
-      W5 起收紧为全 ASCII——零非 ASCII 字符）；
-    - adapter：record_run / load_run 往返；artifact_path / node_map
-      可选字段；原子写行为（durable_io 唯一临时名，写后无
-      .durable-tmp. 残留、重复写整条替换、单文件）；缺失 / 损坏 /
-      task_ref 错配 → None（fail-open）；记录字段白名单——零子代理
-      状态镜像（running / retry / token / health 零命中）；特殊字符与
-      超长 task_ref 不逃逸记录目录、不互相碰撞；非法输入抛
-      WorkflowRunError；
+      含输入顺序无关的更强形态）；阶段名用用户的语言——显式 label、
+      缺省取 objective 折叠空白后前 40 字符、多块 " / " 连接、同名
+      阶段追加 " (n)"；每块恰一个 const worker_<id> = agent(...)
+      声明，ask 位于 Promise.all 内且 .then 回调含 report(result)；
+      含 "-" 的 id 生成合法变量名；有门的块——world.run 命令名字面量
+      + 参数数组 + for (let attempt_<id> = 1; ...) 循环 + 重试提问
+      复用 worker_<id>；门循环位于该阶段 Promise.all 之后且两门按
+      id 升序先后出现；终段 artifact.markdown("report", ...) 含
+      primary: true 与聚合 return；空 DAG：零 phase / report /
+      artifact 调用；门安全校验（空白 / 元字符 / shell 解释器名）与
+      max_attempts 非法值 → WorkflowCompileError；生成源禁词扫描
+      （Date.now / Math.random / permit / lease / receipt，大小写
+      不敏感）；注释边界卫生（hostile id 折叠 + 代码位转义）；
+    - persona：v3 人设锚点（含门重试纪律、零 "routing decisions"）与
+      禁词；build_ask 含 gate 小节（声明与未声明两种）；build_retry_ask
+      返回三键且含节点 id 与命令全文；
+    - adapter：record_run / load_run 往返；原子写行为；缺失 / 损坏 /
+      task_ref 错配 → None；记录字段白名单——零子代理状态镜像；
     - 导入冒烟：runtime.workflow 及三个子模块可独立导入，包级重导出
       与子模块同源。
 
@@ -61,32 +52,44 @@ TASK_CONTEXT = {
     "repository": "glm-conductor",
 }
 
-# 禁词（生成源与人设文本零命中；均为子串级扫描）
-FORBIDDEN_SOURCE_TOKENS = ("permit", "lease", "credential", "api_key", "secret")
+# 禁词（生成源与人设文本零命中；均为子串级、大小写不敏感扫描）
+FORBIDDEN_SOURCE_TOKENS = ("permit", "lease", "receipt")
 FORBIDDEN_PERSONA_TOKENS = ("permit", "receipt")
 
 
 def sample_nodes():
-    """三节点样例 DAG：impl-auth / impl-docs 并行（scope 不相交），
-    impl-tests 依赖 impl-auth——预期两个阶段。"""
+    """三节点样例 DAG：impl-auth（显式 label + 门，最多 3 次）与
+    impl-docs（缺省标签）并行（scope 不相交），impl-tests 依赖
+    impl-auth 并带缺省尝试次数的门——预期两个阶段。"""
     return [
         work_unit.new_node(
             "impl-auth", "实现认证模块的签名校验",
             ownership=("src/auth/**",),
             interfaces=("IAuth",),
             constraints=("禁改数据库 schema",),
-            local_check=("python3 -m compileall src/auth",)),
+            local_check=("python3 -m compileall src/auth",),
+            label="Auth core", gate=("npm", "test"), max_attempts=3),
         work_unit.new_node(
             "impl-docs", "补齐认证模块的用法文档",
             ownership=("docs/auth/**",)),
         work_unit.new_node(
             "impl-tests", "补齐认证模块的回归测试",
             depends_on=("impl-auth",),
-            ownership=("tests/auth/**",)),
+            ownership=("tests/auth/**",),
+            gate=("python3", "-m", "pytest", "tests/auth")),
     ]
 
 
 SAMPLE_NODE_IDS = ("impl-auth", "impl-docs", "impl-tests")
+
+
+def node_dict(overrides=None):
+    """绕过 new_node 构造期校验的原始 dict 夹具（门安全校验测试用）。"""
+    node = {"id": "impl-x", "objective": "目标", "depends_on": [],
+            "ownership": ["src/x/**"]}
+    if overrides:
+        node.update(overrides)
+    return node
 
 
 def compile_sample():
@@ -97,7 +100,7 @@ def compile_sample():
 # —— compiler：确定性 ——
 
 class CompileDeterminismTest(unittest.TestCase):
-    """确定性红线：同输入两次编译字节全等；无时间戳 / 随机面。"""
+    """确定性红线：同输入两次编译字节全等；无时间戳 / 随机 / 禁词面。"""
 
     def test_double_compile_byte_identical(self):
         first = compile_sample()
@@ -107,16 +110,13 @@ class CompileDeterminismTest(unittest.TestCase):
 
     def test_input_order_independent(self):
         # 更强形态：节点数组顺序不同，编译产物仍逐字节相同
-        # （plan_stages 文档契约：同一图不同输入顺序 → 相同输出）
         ordered = compile_sample()
         shuffled = compiler.compile_workflow(
             list(reversed(sample_nodes())), TASK_CONTEXT)
         self.assertEqual(ordered, shuffled)
 
     def test_no_timestamp_or_random_surface(self):
-        # v2.6.1 W3b：头部确定性声明注释（英文）含 "no timestamps" 字样，
-        # 禁词扫描因此只作用于代码面（非注释行）；声明注释本身经编译器
-        # 常量逐字钉住——时间戳 / 随机值仍绝无出现面
+        # 确定性声明注释锚定；禁词扫描只作用于代码面（非注释行）
         source = compile_sample()
         self.assertIn(compiler.DETERMINISTIC_COMMENT, source)
         code_lines = [line for line in source.splitlines()
@@ -124,119 +124,114 @@ class CompileDeterminismTest(unittest.TestCase):
         code_surface = "\n".join(code_lines)
         for banned in ("new Date", "Date.now", "Date(", "Math.random",
                        "created_at", "timestamp"):
-            self.assertNotIn(banned, code_surface,
-                             "生成源代码面出现时间戳 / 随机面：%r" % banned)
+            self.assertNotIn(banned, code_surface)
+
+    def test_forbidden_tokens_case_insensitive(self):
+        # P2-I §4：生成源不含 Date.now / Math.random / permit / lease /
+        # receipt（大小写不敏感，全文含注释）
+        source = compile_sample().lower()
+        for banned in ("date.now", "math.random") + FORBIDDEN_SOURCE_TOKENS:
+            self.assertNotIn(banned, source)
 
 
-# —— compiler：结构 ——
+# —— compiler：阶段标签 ——
+
+class CompileStageLabelTest(unittest.TestCase):
+    """阶段名用用户的语言：显式 label、objective 前 40 字缺省、
+    " / " 连接、同名阶段 " (n)" 后缀。"""
+
+    def test_phase_name_explicit_label(self):
+        source = compile_sample()
+        self.assertIn('phase("Auth core / 补齐认证模块的用法文档")', source)
+        self.assertIn('phase("补齐认证模块的回归测试")', source)
+
+    def test_phase_name_default_objective_fold_40(self):
+        # impl-docs 无 label：缺省标签 = objective 折叠空白后前 40 字符，
+        # 作为阶段 1 的第二个标签出现在 " / " 连接里
+        source = compile_sample()
+        self.assertIn('Auth core / 补齐认证模块的用法文档")', source)
+
+    def test_default_label_folds_whitespace_then_truncates_40(self):
+        # 折叠先于截断：objective 含换行 / 制表 / 多空白 → 单空格折叠后
+        # 取前 40 字符（第 40 个字符恰为 "t" 后的空格）
+        node = work_unit.new_node(
+            "impl-fold", "a  b\n\tc   d  e f g h i j k l m n o p q r s t "
+            "u v w x y z",
+            ownership=("src/fold/**",))
+        source = compiler.compile_workflow([node], TASK_CONTEXT)
+        self.assertIn('phase("a b c d e f g h i j k l m n o p q r s t ")',
+                      source)
+
+    def test_phase_name_dedup_suffix(self):
+        # 同名阶段：依赖链两个同 label 节点 → 两阶段同名，第二个追加 " (2)"
+        nodes = [
+            work_unit.new_node("impl-one", "改动一",
+                               ownership=("src/one/**",), label="Fix bug"),
+            work_unit.new_node("impl-two", "改动二",
+                               depends_on=("impl-one",),
+                               ownership=("src/two/**",), label="Fix bug"),
+        ]
+        source = compiler.compile_workflow(nodes, TASK_CONTEXT)
+        self.assertIn('phase("Fix bug")', source)
+        self.assertIn('phase("Fix bug (2)")', source)
+
+    def test_stage_header_comment_keeps_node_ids(self):
+        # 阶段注释头仍列块 id（逗号分隔），阶段标签只进 phase 实参
+        source = compile_sample()
+        self.assertIn("// == Stage 1: impl-auth, impl-docs ==", source)
+        self.assertIn("// == Stage 2: impl-tests ==", source)
+
+
+# —— compiler：生成源结构 ——
 
 class CompileStructureTest(unittest.TestCase):
-    """阶段结构、actor 标签、结果映射、NodeResult 接口与最终聚合。"""
+    """每块恰一个 agent 声明；ask 在 Promise.all 内；.then 含 report；
+    含 "-" 的 id 生成合法变量名；persona 内嵌；零 CJK 脚手架。"""
 
-    def setUp(self):
-        self.source = compile_sample()
-        self.stages = ownership.plan_stages(sample_nodes())
-
-    def test_all_node_ids_in_actor_labels(self):
-        for node_id in SAMPLE_NODE_IDS:
-            self.assertIn('"node-%s"' % node_id, self.source,
-                          "节点 id 未出现在 actor 标签：%s" % node_id)
-
-    def test_all_node_ids_in_result_mapping(self):
-        for node_id in SAMPLE_NODE_IDS:
-            key = 'allResults["%s"]' % node_id
-            self.assertEqual(self.source.count(key), 2,
-                             "结果映射键应恰出现两次（写 + 返回）：%s" % key)
-
-    def test_promise_all_count_equals_stage_count(self):
-        self.assertEqual(self.stages,
-                         [["impl-auth", "impl-docs"], ["impl-tests"]])
-        self.assertEqual(self.source.count("await Promise.all(["),
-                         len(self.stages))
-
-    def test_stages_sequential_between_groups(self):
-        # 组间顺序 await：每组 phase 标记之后才有本组汇合点，
-        # 且下一组 phase 在本组汇合点之后（位置严格交错）
-        positions = []
-        stage_number = 0
-        for node_ids in self.stages:
-            stage_number += 1
-            phase_at = self.source.index(
-                'phase("%s")'
-                % (compiler.STAGE_LABEL_TEMPLATE
-                   % (stage_number, ", ".join(sorted(node_ids)))))
-            join_at = self.source.index("await Promise.all([", phase_at)
-            positions.append((phase_at, join_at))
-        for index in range(len(positions) - 1):
-            self.assertLess(positions[index][1], positions[index + 1][0],
-                            "阶段组间未保持顺序 await：%r" % (positions,))
-
-    def test_phase_names_list_node_ids(self):
-        self.assertIn('phase("%s")'
-                      % (compiler.STAGE_LABEL_TEMPLATE
-                         % (1, "impl-auth, impl-docs")), self.source)
-        self.assertIn('phase("%s")'
-                      % (compiler.STAGE_LABEL_TEMPLATE
-                         % (2, "impl-tests")), self.source)
-
-    def test_node_result_interface_exact_fields(self):
-        self.assertIn("interface NodeResult {", self.source)
-        for field in compiler.NODE_RESULT_FIELDS:
-            self.assertIn("  %s:" % field, self.source)
-        self.assertIn('  status: %s;' % compiler.STATUS_UNION, self.source)
-        self.assertEqual(
-            compiler.NODE_RESULT_FIELDS,
-            ("node_id", "status", "changes", "local_checks",
-             "reassessment", "gaps"))
-
-    def test_final_return_sorted_by_node_id(self):
-        tail = self.source[
-            self.source.index(compiler.FINAL_AGGREGATION_COMMENT):]
-        self.assertIn("return [", tail)
-        offsets = [tail.index('allResults["%s"]' % node_id)
-                   for node_id in sorted(SAMPLE_NODE_IDS)]
-        self.assertEqual(offsets, sorted(offsets),
-                         "最终 return 未按节点 id 升序聚合")
-
-    def test_ask_embeds_node_context(self):
-        # 节点 id 原样出现在 ask 指令（标题点名）与全部声明细节
-        self.assertIn("[Node impl-auth]", self.source)
-        self.assertIn("实现认证模块的签名校验", self.source)
-        self.assertIn("src/auth/**", self.source)
-        self.assertIn("IAuth", self.source)
-        self.assertIn("禁改数据库 schema", self.source)
-        self.assertIn("python3 -m compileall src/auth", self.source)
-        self.assertIn("T-U4-001", self.source)
-        self.assertIn("为认证模块交付实现、文档与测试", self.source)
-        self.assertIn("glm-conductor", self.source)
-
-    def test_ask_is_actor_method_call(self):
-        # ask 是 agent 返回的 actor 的方法（facade 契约），不是自由函数：
-        # 每节点恰一处 agent("node-<id>", persona).ask<NodeResult>(指令)
-        self.assertEqual(self.source.count("agent(\"node-"),
+    def test_one_agent_declaration_per_block(self):
+        # 每块恰一个 const worker_<id> = agent("node-<id>", persona) 声明
+        source = compile_sample()
+        self.assertEqual(source.count('= agent("node-'),
                          len(SAMPLE_NODE_IDS))
-        self.assertEqual(self.source.count(".ask<NodeResult>("),
+        for node_id in SAMPLE_NODE_IDS:
+            self.assertIn('const worker_%s = agent("node-%s", persona);'
+                          % (node_id.replace("-", "_"), node_id), source)
+
+    def test_ask_inside_promise_all_with_report(self):
+        # ask 位于 await Promise.all([ ... ]) 内，.then 回调含
+        # report(result)；每块恰一次
+        source = compile_sample()
+        starts = [m for m in range(len(source))
+                  if source.startswith("await Promise.all([", m)]
+        ends = [source.index("]);", start) for start in starts]
+        body = "\n".join(source[s:e] for s, e in zip(starts, ends))
+        for node_id in SAMPLE_NODE_IDS:
+            self.assertIn("worker_%s.ask<NodeResult>("
+                          % node_id.replace("-", "_"), body)
+            self.assertIn('allResults["%s"] = result; report(result); })'
+                          % node_id, body)
+        self.assertEqual(body.count(".ask<NodeResult>("),
                          len(SAMPLE_NODE_IDS))
-        self.assertNotIn("ask<NodeResult>(agent", self.source,
-                         "生成源出现自由函数 ask 形态（应为 actor 方法）")
+
+    def test_hyphen_ids_yield_legal_identifiers(self):
+        # 含 "-" 的节点 id：变量名经 _ts_ident 消毒为合法标识符
+        source = compile_sample()
+        self.assertIn("const worker_impl_auth = agent(", source)
+        self.assertIn("for (let attempt_impl_auth = 1; "
+                      "attempt_impl_auth <= 3; attempt_impl_auth++) {",
+                      source)
+        self.assertIn("const gate_impl_auth = await world.run(", source)
 
     def test_persona_embedded_from_single_source(self):
-        self.assertIn("const persona: string =", self.source)
+        source = compile_sample()
+        self.assertIn("const persona: string =", source)
         embedded = json.dumps(persona.TEXT_WORKER_PERSONA,
                               ensure_ascii=False)
-        self.assertIn(embedded, self.source)
+        self.assertIn(embedded, source)
 
-    def test_empty_dag_allowed(self):
-        source = compiler.compile_workflow([], TASK_CONTEXT)
-        self.assertNotIn("await Promise.all([", source)
-        self.assertIn("return [];", source)
-
-    def test_compiled_artifact_zero_cjk(self):
-        # v2.6.1 W3b 红线（W5 收紧）：ask 脚手架英文化后，编译产物
-        # （含内嵌 ask）每个字符都必须是 ASCII——全量非 ASCII 拒绝，
-        # 不只 CJK 区段（CJK 标点等 ord<0x4E00 之外的盲区一并关闭）；
-        # 样例 DAG 含中文 objective 等用户内容——脚手架之外的节点
-        # 内容原样保留，故此处用全英文夹具编译
+    def test_compiled_artifact_zero_cjk_scaffold(self):
+        # 编译产物脚手架零非 ASCII：英文夹具的每个字符都必须是 ASCII
+        # （节点内容原样保留，不受此约束）
         english_nodes = [
             work_unit.new_node("impl-auth", "implement auth signature",
                                ownership=("src/auth/**",)),
@@ -249,57 +244,240 @@ class CompileStructureTest(unittest.TestCase):
             "repository": "glm-conductor",
         })
         for ch in source:
-            self.assertTrue(
-                ch.isascii(),
-                "编译产物出现非 ASCII 字符（要求全 ASCII）：%r" % ch)
+            self.assertTrue(ch.isascii(),
+                            "non-ascii char: %r" % ch)
 
 
-# —— compiler：注释边界卫生（WP-C P3） ——
+# —— compiler：门生成 ——
+
+class CompileGateTest(unittest.TestCase):
+    """有门的块：world.run 命令名字面量 + 参数数组 + 有界 for 循环 +
+    重试提问复用同一个 worker；门位于该阶段 Promise.all 之后。"""
+
+    def test_world_run_literal_command_and_args(self):
+        source = compile_sample()
+        self.assertIn('world.run("npm", ["test"], '
+                      "{ output: { tail: 16384 } });", source)
+        self.assertIn('world.run("python3", ["-m", "pytest", "tests/auth"], '
+                      "{ output: { tail: 16384 } });", source)
+
+    def test_gate_loop_bounded_with_default_attempts(self):
+        # impl-tests 的门未声明 max_attempts → 缺省 2
+        source = compile_sample()
+        self.assertIn("for (let attempt_impl_tests = 1; "
+                      "attempt_impl_tests <= 2; attempt_impl_tests++) {",
+                      source)
+        self.assertIn("for (let attempt_impl_auth = 1; "
+                      "attempt_impl_auth <= 3; attempt_impl_auth++) {",
+                      source)
+
+    def test_retry_ask_reuses_same_worker(self):
+        # 重试提问复用 worker_<id>，输出尾部经 stdout/stderr slice 拼接
+        source = compile_sample()
+        self.assertIn("await worker_impl_auth.ask<NodeResult>(", source)
+        self.assertIn("gate_impl_auth.stdout.slice(-2000)", source)
+        self.assertIn("gate_impl_auth.stderr.slice(-4000)", source)
+        self.assertIn('allResults["impl-auth"] = retry_impl_auth;', source)
+        self.assertIn("report(retry_impl_auth);", source)
+        # 重试前缀点名节点 id 与门的命令全文
+        self.assertIn("Gate retry", source)
+        self.assertIn("gate command: npm test", source)
+
+    def test_gate_failures_push_shape(self):
+        source = compile_sample()
+        self.assertIn('gateFailures.push("impl-auth: exit code " '
+                      "+ gate_impl_auth.exitCode);", source)
+        self.assertIn('gateFailures.push("impl-tests: exit code " '
+                      "+ gate_impl_tests.exitCode);", source)
+
+    def test_gate_after_promise_all_in_stage(self):
+        # 门循环位于该阶段的 Promise.all 之后
+        source = compile_sample()
+        join_at = source.index("await Promise.all([")
+        gate_at = source.index("// Gate for node impl-auth:")
+        self.assertLess(join_at, gate_at)
+        # 且下一阶段的 phase 在本阶段门循环之后
+        stage2_phase = source.index('phase("补齐认证模块的回归测试")')
+        gate_end = source.index("}", source.index("report(retry_impl_auth);"))
+        self.assertLess(gate_end, stage2_phase)
+
+    def test_two_gates_ascending_id_order(self):
+        # 两个带门的块在同一阶段：门循环按 id 升序先后出现
+        nodes = [
+            work_unit.new_node("impl-a", "改动 A",
+                               ownership=("src/a/**",),
+                               gate=("npm", "run", "lint")),
+            work_unit.new_node("impl-b", "改动 B",
+                               ownership=("src/b/**",),
+                               gate=("npm", "test")),
+        ]
+        source = compiler.compile_workflow(nodes, TASK_CONTEXT)
+        gate_a = source.index("// Gate for node impl-a:")
+        gate_b = source.index("// Gate for node impl-b:")
+        self.assertLess(gate_a, gate_b)
+        join_at = source.index("await Promise.all([")
+        self.assertLess(join_at, gate_a)
+
+
+# —— compiler：终段与空 DAG ——
+
+class CompileFinalSectionTest(unittest.TestCase):
+    """终段 artifact.markdown 报告 + 聚合 return；空 DAG 只生成头部
+    与 return。"""
+
+    def test_final_artifact_markdown_report(self):
+        source = compile_sample()
+        self.assertIn('await artifact.markdown("report", '
+                      'reportLines.join("\\n"), '
+                      "{ title: goal.slice(0, 60), primary: true });",
+                      source)
+
+    def test_final_return_shape(self):
+        source = compile_sample()
+        self.assertIn("return { nodes: "
+                      '[allResults["impl-auth"], allResults["impl-docs"], '
+                      'allResults["impl-tests"]], '
+                      "gate_failures: gateFailures };", source)
+
+    def test_final_report_loops_over_all_ids(self):
+        # 终段按 allIds 升序遍历，reassessment 非空才推送该行
+        source = compile_sample()
+        tail = source[source.index("// == Final report =="):]
+        self.assertIn("for (const nodeId of allIds) {", tail)
+        self.assertIn('const result: NodeResult = allResults[nodeId];', tail)
+        self.assertIn('if (result.reassessment !== "")', tail)
+        self.assertIn('reportLines.push("gate failures: " + '
+                      '(gateFailures.length === 0 ? "none" : '
+                      'gateFailures.join("; ")));', tail)
+
+    def test_empty_dag_header_and_return_only(self):
+        source = compiler.compile_workflow([], TASK_CONTEXT)
+        self.assertNotIn("phase(", source)
+        self.assertNotIn("report(", source)
+        self.assertNotIn("artifact.", source)
+        self.assertIn("return { nodes: [], gate_failures: gateFailures };",
+                      source)
+        self.assertIn("const allIds: string[] = [];", source)
+
+    def test_empty_dag_still_deterministic(self):
+        first = compiler.compile_workflow([], TASK_CONTEXT)
+        second = compiler.compile_workflow([], TASK_CONTEXT)
+        self.assertEqual(first, second)
+
+
+# —— compiler：门安全校验 ——
+
+class CompileGateSafetyTest(unittest.TestCase):
+    """门命令名（gate[0]）编译期安全校验：空白 / 元字符 / shell 解释器
+    名 → WorkflowCompileError（消息含节点 id 与命令名）。"""
+
+    def test_gate_shapes_rejected(self):
+        # 空数组 / 非字符串项 → validate_node 形状错误聚合抛出
+        with self.assertRaises(compiler.WorkflowCompileError):
+            compiler.compile_workflow(
+                [node_dict({"gate": []})], TASK_CONTEXT)
+        with self.assertRaises(compiler.WorkflowCompileError):
+            compiler.compile_workflow(
+                [node_dict({"gate": ["npm", 7]})], TASK_CONTEXT)
+
+    def test_command_with_whitespace_rejected(self):
+        exc = None
+        try:
+            compiler.compile_workflow(
+                [node_dict({"gate": ["npm test"]})], TASK_CONTEXT)
+        except compiler.WorkflowCompileError as caught:
+            exc = str(caught)
+        self.assertIsNotNone(exc)
+        self.assertIn("impl-x", exc)
+        self.assertIn("npm test", exc)
+
+    def test_command_with_metachar_rejected(self):
+        exc = None
+        try:
+            compiler.compile_workflow(
+                [node_dict({"gate": ["npm*", "test"]})], TASK_CONTEXT)
+        except compiler.WorkflowCompileError as caught:
+            exc = str(caught)
+        self.assertIsNotNone(exc)
+        self.assertIn("impl-x", exc)
+        self.assertIn("npm*", exc)
+
+    def test_shell_interpreters_rejected(self):
+        for command in ("bash", "./bash", "PowerShell", "sh", "zsh",
+                        "cmd", "pwsh", "C:\\Windows\\System32\\cmd.exe"):
+            with self.assertRaises(compiler.WorkflowCompileError):
+                compiler.compile_workflow(
+                    [node_dict({"gate": [command, "-c", "x"]})],
+                    TASK_CONTEXT)
+
+    def test_safe_gate_passes_and_lands_in_source(self):
+        # 合法门（无空白 / 无元字符 / 非解释器名）编译通过并落进生成源
+        source = compiler.compile_workflow(
+            [node_dict({"gate": ["npm", "run", "lint"]})], TASK_CONTEXT)
+        self.assertIn('world.run("npm", ["run", "lint"], '
+                      "{ output: { tail: 16384 } });", source)
+
+    def test_max_attempts_invalid_values_rejected(self):
+        # True / 0 / 6 → validate_node → WorkflowCompileError
+        for value in (True, 0, 6):
+            with self.assertRaises(compiler.WorkflowCompileError):
+                compiler.compile_workflow(
+                    [node_dict({"gate": ["npm", "test"],
+                                "max_attempts": value})], TASK_CONTEXT)
+
+    def test_max_attempts_boundary_values_compile(self):
+        # 1 与 5 边界值合法，循环上界逐字进入生成源
+        for value in (1, 5):
+            source = compiler.compile_workflow(
+                [node_dict({"gate": ["npm", "test"],
+                            "max_attempts": value})], TASK_CONTEXT)
+            self.assertIn("attempt_impl_x <= %d" % value, source)
+
+
+# —— compiler：注释边界卫生 ——
 
 class CompileCommentSanitizationTest(unittest.TestCase):
-    """节点 id 进入生成源 // 注释前经 _comment_text 折叠空白：
-    换行 / 制表等控制输入不得破坏注释边界（防换行截断）；
-    无空白 id 逐字不变，确定性保持。"""
+    """节点 id 进入生成源 // 注释前经 _comment_text 折叠空白；代码位经
+    _ts_string 转义；变量名经 _ts_ident 消毒——hostile 输入不得破坏
+    注释边界或生成非法变量名。"""
 
-    # 换行 / 回车 / 制表 / 垂直制表 / 换页等控制输入——折叠后均为
-    # 单空格分隔："bad id -with control"（\r \f 加入不改变期望折叠串）
     HOSTILE_ID = "bad\n\r id\t-with\x0b\x0ccontrol"
 
     def hostile_source(self):
-        nodes = [work_unit.new_node(self.HOSTILE_ID, "换行 id 的目标",
-                                    ownership=("src/hostile/**",))]
+        nodes = [work_unit.new_node(self.HOSTILE_ID, "目标",
+                                    ownership=("src/h/**",))]
         return compiler.compile_workflow(nodes, TASK_CONTEXT)
 
     def test_hostile_node_id_cannot_break_comment_boundary(self):
         source = self.hostile_source()
-        # 控制输入绝不以原文（含转义外的裸控制字符）进入注释位——
-        # 折叠后的单行形态才是注释位唯一形态
+        # 控制输入绝不以原文进入生成源（代码位转义 + 注释位折叠）
         self.assertNotIn(self.HOSTILE_ID, source)
-        # 注释位：阶段头与节点注释均为折叠单行（完整行内注释子串在
-        # 生成源中 contiguous 出现，即注释未被换行截断）
+        # 注释位：阶段头与节点注释均为折叠单行
         self.assertIn(compiler.STAGE_HEADER_COMMENT_TEMPLATE
                       % (1, "bad id -with control"), source)
         self.assertIn(compiler.NODE_COMMENT_TEMPLATE
                       % ("bad id -with control",
-                         "node-bad id -with control"), source)
+                         "bad id -with control"), source)
         # 代码位：actor 名 / 结果映射键经 _ts_string 转义保留原文
         self.assertIn(json.dumps("node-%s" % self.HOSTILE_ID,
                                  ensure_ascii=False), source)
         self.assertIn("allResults[%s]"
                       % json.dumps(self.HOSTILE_ID, ensure_ascii=False),
                       source)
-        # 结构面：注释位折叠 + 代码位转义后，生成源零裸控制字符
-        # （\r \v \f \t）——注释不可能被控制输入截断或续行
+        # 变量名：_ts_ident 消毒后仍是合法标识符形态
+        self.assertIn("const worker_bad___id__with__control = agent(",
+                      source)
+        # 结构面：生成源零裸控制字符（\r \v \f \t）
         for char in ("\r", "\x0b", "\x0c", "\t"):
             self.assertNotIn(char, source)
 
     def test_plain_node_id_comment_output_unchanged(self):
-        # 无空白 id：折叠是恒等变换，生成源与历史形态逐字节一致
+        # 无空白 id：折叠是恒等变换
         source = compile_sample()
         self.assertIn(compiler.STAGE_HEADER_COMMENT_TEMPLATE
                       % (1, "impl-auth, impl-docs"), source)
         self.assertIn(compiler.NODE_COMMENT_TEMPLATE
-                      % ("impl-auth", "node-impl-auth"), source)
+                      % ("impl-auth", "impl-auth"), source)
 
     def test_hostile_id_compile_deterministic(self):
         nodes = [work_unit.new_node("bad\nid", "目标",
@@ -309,33 +487,10 @@ class CompileCommentSanitizationTest(unittest.TestCase):
         self.assertEqual(first, second)
 
 
-# —— compiler：禁词 ——
-
-class CompileForbiddenTokenTest(unittest.TestCase):
-    """生成源禁词扫描（子串级、大小写不敏感）。"""
-
-    def test_forbidden_tokens_absent(self):
-        source = compile_sample().lower()
-        for token in FORBIDDEN_SOURCE_TOKENS:
-            self.assertNotIn(token, source, "生成源出现禁词：%r" % token)
-
-    def test_forbidden_tokens_absent_for_overlapping_stages(self):
-        # 重叠 scope 串行化路径的产物同样过禁词扫描
-        nodes = [
-            work_unit.new_node("impl-one", "同文件改动一",
-                               ownership=("src/same.ts",)),
-            work_unit.new_node("impl-two", "同文件改动二",
-                               ownership=("src/same.ts",)),
-        ]
-        source = compiler.compile_workflow(nodes, TASK_CONTEXT).lower()
-        for token in FORBIDDEN_SOURCE_TOKENS:
-            self.assertNotIn(token, source)
-
-
 # —— compiler：校验与冲突 ——
 
 class CompileValidationTest(unittest.TestCase):
-    """形状 / 图 / task_context 校验失败 → WorkflowCompileError；
+    """形状 / 图 / task_context / 门安全校验失败 → WorkflowCompileError；
     ownership 歧义 → OwnershipConflictError（冲突即抛）。"""
 
     def test_missing_required_key(self):
@@ -407,34 +562,41 @@ class CompileValidationTest(unittest.TestCase):
         ]
         source = compiler.compile_workflow(nodes, TASK_CONTEXT)
         self.assertEqual(source.count("await Promise.all(["), 2)
-        self.assertIn('phase("%s")'
-                      % (compiler.STAGE_LABEL_TEMPLATE
-                         % (1, "impl-one")), source)
-        self.assertIn('phase("%s")'
-                      % (compiler.STAGE_LABEL_TEMPLATE
-                         % (2, "impl-two")), source)
+        self.assertIn("// == Stage 1: impl-one ==", source)
+        self.assertIn("// == Stage 2: impl-two ==", source)
 
 
 # —— persona ——
 
 class PersonaTest(unittest.TestCase):
-    """TEXT_WORKER_PERSONA 语义锚点与禁词；build_ask 小节齐全。"""
+    """v3 人设锚点（含门重试纪律、零 "routing decisions"）与禁词；
+    build_ask 含 gate 小节；build_retry_ask 三键含节点 id 与命令全文。"""
 
     def test_persona_no_permit_or_receipt(self):
         text = persona.TEXT_WORKER_PERSONA.lower()
         for token in FORBIDDEN_PERSONA_TOKENS:
-            self.assertNotIn(token, text, "persona 出现禁词：%r" % token)
+            self.assertNotIn(token, text)
 
     def test_persona_migrated_semantics(self):
         text = persona.TEXT_WORKER_PERSONA
         for anchor in ("objective", "ownership", "interfaces", "constraints",
                        "reassessment", "local_check", "redesign",
                        "reassessment request", "structured",
-                       "fabricate"):
-            self.assertIn(anchor, text, "persona 缺语义锚点：%r" % anchor)
+                       "fabricate", "deterministic verification command"):
+            self.assertIn(anchor, text)
+
+    def test_persona_no_v2_routing_vocabulary(self):
+        # v3 口径：v2 的 "routing decisions" 词汇已去除
+        self.assertNotIn("routing decisions",
+                         persona.TEXT_WORKER_PERSONA)
+
+    def test_persona_gate_retry_discipline(self):
+        # 新增纪律：门失败 → 再次提问 + 输出尾部 → 只修指出的问题
+        text = persona.TEXT_WORKER_PERSONA
+        self.assertIn("a gate", text)
+        self.assertIn("fix only what that output points out", text)
 
     def test_persona_forbidden_tokens_safe_for_embedding(self):
-        # persona 会被原样内嵌进生成源，须同时满足生成源禁词集
         text = persona.TEXT_WORKER_PERSONA.lower()
         for token in FORBIDDEN_SOURCE_TOKENS:
             self.assertNotIn(token, text)
@@ -444,26 +606,60 @@ class PersonaTest(unittest.TestCase):
         ask = persona.build_ask(node, TASK_CONTEXT)
         for section in ("[Node impl-auth]", "objective", "ownership",
                         "interfaces", "constraints", "local_check",
+                        "gate (deterministic verification command: "
+                        "the script runs it after you return; you may "
+                        "also run it yourself first):",
                         "Task context", "Result contract", "node_id",
                         "status", "changes", "local_checks",
                         "reassessment", "gaps",
                         "complete", "partial", "blocked",
                         "T-U4-001", "glm-conductor"):
-            self.assertIn(section, ask, "ask 缺小节 / 字段：%r" % section)
-        for word in FORBIDDEN_PERSONA_TOKENS + FORBIDDEN_SOURCE_TOKENS:
-            self.assertNotIn(word, ask.lower())
+            self.assertIn(section, ask)
 
-    def test_build_ask_empty_optional_placeholders(self):
+    def test_build_ask_gate_section_declared(self):
+        node = sample_nodes()[0]
+        ask = persona.build_ask(node, TASK_CONTEXT)
+        self.assertIn("- command: npm test", ask)
+        self.assertIn("- allowed attempts: 3", ask)
+
+    def test_build_ask_gate_section_undeclared(self):
         bare = work_unit.new_node("impl-bare", "只有必填的目标",
                                   ownership=("src/bare/**",))
         ask = persona.build_ask(bare, TASK_CONTEXT)
-        self.assertIn("(this node declares no interfaces)", ask)
-        self.assertIn("(this node declares no additional constraints)", ask)
-        self.assertIn("(this node declares no local checks)", ask)
+        self.assertIn("(this node declares no gate)", ask)
+        self.assertNotIn("- command: npm test", ask)
 
     def test_build_ask_requires_dict_node(self):
         with self.assertRaises(TypeError):
             persona.build_ask("not-a-dict", TASK_CONTEXT)
+
+    def test_build_retry_ask_three_keys_with_id_and_command(self):
+        node = sample_nodes()[0]
+        retry = persona.build_retry_ask(node, TASK_CONTEXT)
+        self.assertEqual(sorted(retry.keys()),
+                         ["prefix", "separator", "suffix"])
+        self.assertIn("impl-auth", retry["prefix"])
+        self.assertIn("npm test", retry["prefix"])
+        self.assertIn("impl-auth", retry["suffix"])
+
+    def test_build_retry_ask_requires_fix_inside_ownership(self):
+        node = sample_nodes()[0]
+        retry = persona.build_retry_ask(node, TASK_CONTEXT)
+        self.assertIn("ownership", retry["prefix"])
+        self.assertIn("rerun the gate command", retry["prefix"])
+        self.assertIn('"partial"', retry["prefix"])
+        self.assertIn('"blocked"', retry["prefix"])
+        self.assertIn("gaps", retry["prefix"])
+
+    def test_build_retry_ask_deterministic(self):
+        node = sample_nodes()[0]
+        first = persona.build_retry_ask(node, TASK_CONTEXT)
+        second = persona.build_retry_ask(node, TASK_CONTEXT)
+        self.assertEqual(first, second)
+
+    def test_build_retry_ask_requires_dict_node(self):
+        with self.assertRaises(TypeError):
+            persona.build_retry_ask("not-a-dict", TASK_CONTEXT)
 
 
 # —— adapter ——
@@ -544,8 +740,7 @@ class AdapterAtomicWriteTest(AdapterFixture):
     def test_no_temp_residue_after_write(self):
         adapter.record_run("T-atom", "run-a")
         for name in self.record_names():
-            self.assertNotIn(durable_io.TEMP_MARKER, name,
-                             "写后残留临时文件：%s" % name)
+            self.assertNotIn(durable_io.TEMP_MARKER, name)
 
     def test_rewrite_replaces_single_file(self):
         adapter.record_run("T-atom", "run-first")
@@ -579,8 +774,7 @@ class AdapterNoStateMirroringTest(AdapterFixture):
             raw = handle.read()
         for banned in ("running", "retry", "token", "health",
                        "attempt", "quota"):
-            self.assertNotIn(banned, raw.lower(),
-                             "记录镜像了子代理 / 运行时状态：%r" % banned)
+            self.assertNotIn(banned, raw.lower())
 
 
 class AdapterNamingTest(AdapterFixture):

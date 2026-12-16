@@ -1,0 +1,63 @@
+# Runbook
+
+## Where the CLI is
+
+`<cli>` is `python3 <skill base>/../../runtime/cli.py`. When the skill base line is missing, the plugin cache lists the installed version under `~/.zcode/cli/plugins/cache/glm-conductor/glm-conductor/`; the CLI is `<version>/runtime/cli.py` beneath it. `<cli> doctor` confirms the interpreter, the hooks and the configuration.
+
+## Resume
+
+- **Why a background sleep**: the host allows one automation per session for its whole lifetime, so a chain of scheduled wakes cannot work. A background command is a host-side process: a quota stop ends your turn, the sleep keeps counting, and its exit wakes you with the wake line on stdout.
+- **Arm**: whenever `wake.action` or `rearm.action` is `background`, run its `command` with Bash in background mode and record the returned background task id: `<cli> wake <task_id> --armed <id> --wake-at <wake_at>`. Arm before the work that may be interrupted.
+- **Budget**: `max_resumes` (default 3) counts automatic resumes. A manual continue never counts. Past the budget no further timer is armed; the task keeps its state and continues when the user returns.
+- **Too far away**: `reset_too_far` (more than six hours to the next reset) means no timer was armed; the task resumes when the user returns.
+
+## Wake turn
+
+A background task exits with a line starting `[glm-conductor wake] task <task_id>`. Run `<cli> wake <task_id>`. On `noop`, reply with one line and do nothing else. On `resume_candidate`, check the task's last run with `GetWorkflowRun` before adding `--resume`:
+
+| Last run of the task | What was interrupted | Action |
+|---|---|---|
+| none | your analysis or spec writing | `wake <task_id> --resume`, continue |
+| `running` or `pending` | nothing: you are waiting for its notification | reply one line, no `--resume` |
+| paused by a usage cap | nothing: the host resumes the workflow by itself after the reset | reply one line, no `--resume`; never resume it before the reset |
+| `completed`, acceptance not recorded or failed | your acceptance | `wake <task_id> --resume`, continue at [4] |
+| `completed`, acceptance fresh, final review due | the final review step | `wake <task_id> --resume`, continue at [5] |
+| `errored` | nothing yet: the script must be fixed | `wake <task_id> --resume`, fix the script, `AmendWorkflow` |
+
+After `--resume`, when the output's `rearm.action` is `background`, arm it as above and continue the task from repository facts. Never redo finished blocks.
+
+## After an application restart
+
+The sleep is gone. The session-start hook lists unfinished tasks with a `next_action`. For a task whose `resume.wake_state` is `armed`: when `wake_at` has passed, run `wake <task_id> --resume`; otherwise run `wake <task_id>` and arm from its `rearm`.
+
+## Waiting for the user
+
+`<cli> wake <task_id> --wait` moves an active task to `waiting_user`, the only state in which you may end a turn with work outstanding. `<cli> wake <task_id> --resume` moves it back; it is the single continue entry for every assurance level.
+
+## What the Stop guard does
+
+When you end a turn, the guard evaluates every `active` task: writer guard (another task holds the repository write reservation, or runs were launched without one), in-flight pass (the last run is newer than the acceptance record: allowed, the workflow is still running; out-of-scope paths are only warned about), ownership (a changed path outside the blocks), acceptance (passed and still fresh), final review (`ship` and fresh, when `final_review` is on). All pass: the task is completed for you. Any failure: the turn is blocked with one reason; fix the cause and end the turn again.
+
+Any change to an owned file after acceptance makes the record stale: accept again, and review again when the task has a final review. `ENFORCEMENT DEGRADED` on stderr means the guard could not evaluate: tell the user the guard is degraded and do not treat that turn as completion.
+
+## Workflow trouble
+
+| Symptom | Action |
+|---|---|
+| Run `errored` (the script failed) | Edit the script file, `AmendWorkflow` with `path`; finished blocks are reused |
+| Run `stopped` with reason `provider` or `interrupted` | `ResumeWorkflowRun`; with reason `user`, ask before resuming |
+| Blocks came back `partial` or `blocked`, or `gate_failures` is not empty | Read the report card, refine the specs, submit a new workflow |
+| A block left no result because the run died | The notification carries every reported result; treat unreported blocks as not done |
+| `status` shows a write reservation held by a task that no longer exists | Confirm no workflow is running, then delete `<repo>/.glm-conductor/writer_guard.json` |
+
+## Confirmation-free workflow submission
+
+`<cli> config get auto_approve_workflow`: `all` (default) approves path, inline and saved submissions; `path` approves in-repository script files only; `off` makes the host ask every time. Change it with `<cli> config set auto_approve_workflow <value>`; add `--user` for the user-level file. Hooks run from the installed plugin cache, so a change takes effect in a new session after the cache is refreshed. A confirmation card that still appears means the hook in this session predates the change.
+
+## Worker model
+
+The default is `account:bigmodel-individual-coding-plan/GLM-5.3-Flash` at the `max` reasoning level (`<cli> config get worker_model`). Override per task with `<cli> start --model <provider/model[$level]>`, or check candidates with `--models <path>`: an id missing from the list is rejected. `glm-reviewer` and the visual roles take the host's agent settings; `<cli> doctor` reports overrides, and an override on `glm-reviewer` contradicts the rule that the reviewer follows the main model.
+
+## Blockers
+
+`<cli> status` lists unfinished tasks, corrupt task directories, the write reservation and the effective configuration. Start there.

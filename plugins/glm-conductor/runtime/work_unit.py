@@ -13,11 +13,15 @@
       - 校验：validate_node() 返回英文错误列表（空列表 = 合法），
         错误路径前缀形如 node.<字段名>，聚合全部错误不短路。
 
-静态节点形状（v2.4 Phase 1 语义核心规格 §3）：
+静态节点形状（v2.4 Phase 1 语义核心规格 §3 + v3.0 P2-I 新增块字段）：
       - 必填：id / objective / depends_on / ownership；
-      - 可选：interfaces / constraints / local_check（字符串数组，
+      - 可选数组：interfaces / constraints / local_check（字符串数组，
         缺省空列表，local_check 允许为空——静态声明无「必填非空」
-        语义，是否执行归编译后的 Workflow 侧）。
+        语义，是否执行归编译后的 Workflow 侧）；
+      - 可选块字段（P2-I）：label（非空字符串，阶段名用用户的语言）、
+        gate（命令数组，长度 ≥ 1，每项非空字符串；gate[0] 是命令名，
+        其余是参数）、max_attempts（整数（bool 不算），1 ≤ 值 ≤ 5）。
+        三者缺省不写入键（返回 dict 只含给出的键）。
 
 不提供（v2.3 遗留面，随 v2.3 执行面一并退役，W6 已删除）：
     status / WU_TRANSITIONS / transition / attempt / record_attempt /
@@ -38,8 +42,12 @@
 
 # 必填键（静态节点声明的事实四元组）
 NODE_REQUIRED_KEYS = ("id", "objective", "depends_on", "ownership")
-# 可选键（字符串数组，缺省空列表）
-NODE_OPTIONAL_KEYS = ("interfaces", "constraints", "local_check")
+# 可选键（字符串数组，缺省空列表 + v3.0 P2-I 块字段）
+NODE_OPTIONAL_KEYS = ("interfaces", "constraints", "local_check",
+                      "label", "gate", "max_attempts")
+# 可选字符串数组键（NODE_OPTIONAL_KEYS 的数组子集，validate_node
+# 逐键复用字符串数组规则；label / gate / max_attempts 各有专属规则）
+NODE_STRING_ARRAY_KEYS = ("interfaces", "constraints", "local_check")
 
 
 # —— 内部消息助手（沿用 v2.3 遗留实现的错误消息风格） ——
@@ -101,10 +109,22 @@ def _copy_str_list(name, value):
     return list(value)
 
 
+def _gate_errors(value) -> "list[str]":
+    """校验 gate：数组、长度 ≥ 1、每项非空字符串（gate[0] 是命令名，
+    其余是参数）。非数组报 "must be an array"；空数组报 "must not be
+    an empty array"；逐项复用字符串数组规则（node.gate 前缀）。"""
+    if not isinstance(value, list):
+        return ["node.gate must be an array"]
+    if not value:
+        return ["node.gate must not be an empty array"]
+    return _str_list_errors("node.gate", value)
+
+
 # —— 构造 ——
 
 def new_node(node_id, objective, *, depends_on=(), ownership=(),
-             interfaces=None, constraints=None, local_check=None) -> dict:
+             interfaces=None, constraints=None, local_check=None,
+             label=None, gate=None, max_attempts=None) -> dict:
     """构造静态节点 dict（只构造 + 形状校验，不查语义约束）。
 
     形状校验（非法抛 ValueError / TypeError，英文消息）：
@@ -115,13 +135,21 @@ def new_node(node_id, objective, *, depends_on=(), ownership=(),
         validate_node 落地；
       - depends_on / ownership / interfaces / constraints / local_check：
         必须是 list 或 tuple（否则 TypeError），各项必须是非空 str
-        （否则 ValueError）；入参一律复制为新的 list。
+        （否则 ValueError）；入参一律复制为新的 list；
+      - label（P2-I）：给出时必须是非空 str（非 str → TypeError，
+        空串 → ValueError）；
+      - gate（P2-I）：给出时必须是 list 或 tuple 且各项非空 str
+        （复用 _copy_str_list），复制为新的 list；
+      - max_attempts（P2-I）：给出时必须是 int 且 bool 不算
+        （bool → TypeError），1 ≤ 值 ≤ 5（越界 → ValueError）。
 
     缺省值：
       - depends_on / ownership 缺省空元组（构造从宽——「非空」是
         编译期语义约束，由 validate_node 落地）；
       - interfaces / constraints / local_check 缺省为新的空列表
-        （可选字段缺省空列表，保证返回 dict 形状完整）。
+        （可选字段缺省空列表，保证返回 dict 形状完整）；
+      - label / gate / max_attempts 缺省 None——为 None 时不写入键
+        （返回 dict 只含本模块声明的键 + 给出的可选块字段）。
 
     返回 dict 只含本模块声明的键，无任何运行时字段。
     """
@@ -131,7 +159,25 @@ def new_node(node_id, objective, *, depends_on=(), ownership=(),
             % type(node_id).__name__)
     if node_id == "":
         raise ValueError("new_node: node_id must be a non-empty string")
-    return {
+    if label is not None:
+        if not isinstance(label, str):
+            raise TypeError(
+                "new_node: label must be a string, got %s"
+                % type(label).__name__)
+        if label == "":
+            raise ValueError("new_node: label must be a non-empty string")
+    if gate is not None:
+        gate = _copy_str_list("gate", gate)
+    if max_attempts is not None:
+        if isinstance(max_attempts, bool) or not isinstance(max_attempts, int):
+            raise TypeError(
+                "new_node: max_attempts must be an integer, got %s"
+                % type(max_attempts).__name__)
+        if max_attempts < 1 or max_attempts > 5:
+            raise ValueError(
+                "new_node: max_attempts must be between 1 and 5, got %d"
+                % max_attempts)
+    node = {
         "id": node_id,
         "objective": objective,
         "depends_on": _copy_str_list("depends_on", depends_on),
@@ -140,6 +186,13 @@ def new_node(node_id, objective, *, depends_on=(), ownership=(),
         "constraints": _copy_str_list("constraints", constraints or ()),
         "local_check": _copy_str_list("local_check", local_check or ()),
     }
+    if label is not None:
+        node["label"] = label
+    if gate is not None:
+        node["gate"] = gate
+    if max_attempts is not None:
+        node["max_attempts"] = max_attempts
+    return node
 
 
 # —— 校验 ——
@@ -160,6 +213,10 @@ def validate_node(node) -> "list[str]":
       - 可选数组（interfaces / constraints / local_check）：存在时
         必须是字符串数组（允许空列表，local_check 无「必填非空」
         语义）；
+      - label：存在时必须是非空字符串；
+      - gate：存在时必须是数组，长度 ≥ 1，每一项是非空字符串
+        （gate[0] 是命令名，其余是参数）；
+      - max_attempts：存在时必须是整数（bool 不算），1 ≤ 值 ≤ 5；
       - 未知键忽略（向前兼容），不报错。
     """
     if not isinstance(node, dict):
@@ -189,7 +246,19 @@ def validate_node(node) -> "list[str]":
     if "ownership" in node:
         errors.extend(_repo_relative_errors("node.ownership",
                                             node["ownership"]))
-    for key in NODE_OPTIONAL_KEYS:
+    for key in NODE_STRING_ARRAY_KEYS:
         if key in node:
             errors.extend(_str_list_errors("node.%s" % key, node[key]))
+    if "label" in node:
+        value = node["label"]
+        if not isinstance(value, str) or value == "":
+            errors.append("node.label must be a non-empty string")
+    if "gate" in node:
+        errors.extend(_gate_errors(node["gate"]))
+    if "max_attempts" in node:
+        value = node["max_attempts"]
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or value < 1 or value > 5:
+            errors.append(
+                "node.max_attempts must be an integer between 1 and 5")
     return errors

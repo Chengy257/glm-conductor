@@ -1,7 +1,7 @@
 {
   "name": "glm-conductor",
   "version": "2.8.1",
-  "description": "Selective routing orchestration for GLM coding agents on ZCode Native Workflows. The main session (host model) stays the single architect: it declares solo/delegate/audit/full routes on two axes (Delegability x Assurance), compiles delegated work from a canonical static DAG into a ZCode Native Workflow, and owns task-level validation and acceptance. Minimal deterministic guarantees are built in - task-level change_id freshness, ownership scope, a one-active-write-Workflow-per-repo writer guard, and a four-check Stop-hook completion guard - plus optional user-authorized bounded quota resume with a four-level wake-carrier degradation matrix (native Scheduled Task / OS scheduled task via schtasks-crontab / sleep-only / fail-closed) and task-level confirmation-free path-type workflow submission (interview-authorized). Fresh-context read-only reviewers (glm-reviewer / visual-reviewer) cover high-assurance routes; visual-implementer remains the multimodal exception; a direct-dispatch quartet (conductor-scout / runner / impl-flash / impl) serves bounded read-only and write tasks outside full workflows.",
+  "description": "Bounded orchestration for coding agents on ZCode Native Workflows. The main session analyzes, decides, writes block specs and accepts the result; a GLM-5.3-Flash workflow implements each batch from a compiled static block list, with deterministic gates and bounded in-worker retries. One read-only final review per task (glm-reviewer), a Stop-hook completion guard (write reservation, ownership, acceptance freshness, final review), main-session resume across quota stops with a bounded budget, and repository-configured confirmation-free workflow submission.",
   "license": "MIT",
   "author": {
     "name": "Chengy257"
@@ -12,7 +12,7 @@
     "multi-agent",
     "native-workflow",
     "glm",
-    "quota-continuity"
+    "quota-resume"
   ],
   "skills": "./skills/"
 }

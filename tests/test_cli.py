@@ -164,6 +164,20 @@ class TestStart(CliCase):
         self.assertEqual(loaded["resume"]["mode"], "auto")
         self.assertNotIn("auto_approve_workflow", loaded)
 
+    def test_start_wake_paths_forward_slash(self):
+        # 唤醒载体的路径恒为正斜杠形态（仅换分隔符，其余不变）：
+        # Windows 反斜杠路径不加引号粘进 Git Bash 类 shell 会丢失
+        # 分隔符——无论本平台分隔符如何，载体行都不得含反斜杠
+        self.blocks_file()
+        with patch_window():
+            code, p = self.run_cli(
+                "start", "t-1", "goal one", "--blocks", "blocks.json",
+                "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertEqual(p["wake"]["action"], "background")
+        self.assertNotIn("\\", p["wake"]["command"])
+        self.assertNotIn("\\", p["wake"]["message"])
+
     def test_start_missing_blocks_flag(self):
         code, p = self.run_cli("start", "t-1", "goal", "--repo", self.repo)
         self.assertEqual(code, 2)
@@ -868,15 +882,16 @@ class TestDoctor(CliCase):
         self.assertEqual(p["agent_overrides"], [])
 
     def test_doctor_agent_overrides_fixture(self):
+        # fixture 描述 v3 现行 agent 面：glm-reviewer 仍在 agents/
+        # (stale false)；conductor-scout 已随 P2 删除 (stale true)；
+        # 非本插件的键（visual-judge）不产生条目。
         fixture = {
             "pluginAgentModelSelectionOverrides": {
-                "plugin:glm-conductor@glm-conductor:conductor-impl-flash": {
-                    "providerId": "account:p", "modelId": "m1",
-                    "options": {"reasoningLevel": "max"}},
                 "plugin:other@market:visual-judge": {
                     "providerId": "account:p", "modelId": "m2"},
-                "plugin:glm-conductor@glm-conductor:ghost-agent": {
-                    "providerId": "account:p", "modelId": "m0"},
+                "plugin:glm-conductor@glm-conductor:conductor-scout": {
+                    "providerId": "account:p", "modelId": "m0",
+                    "options": {"reasoningLevel": "max"}},
                 "plugin:glm-conductor@glm-conductor:glm-reviewer": {
                     "providerId": "account:p", "modelId": "m3",
                     "options": {"reasoningLevel": "high"}},
@@ -888,12 +903,11 @@ class TestDoctor(CliCase):
         entries = p["agent_overrides"]
         self.assertEqual(
             [e["agent"] for e in entries],
-            ["conductor-impl-flash", "ghost-agent", "glm-reviewer"])
-        self.assertEqual(entries[0]["model"], "account:p/m1")
+            ["conductor-scout", "glm-reviewer"])
+        self.assertEqual(entries[0]["model"], "account:p/m0")
         self.assertEqual(entries[0]["reasoning_level"], "max")
-        self.assertFalse(entries[0]["stale"])
-        self.assertTrue(entries[1]["stale"])
-        self.assertFalse(entries[2]["stale"])
+        self.assertTrue(entries[0]["stale"])
+        self.assertFalse(entries[1]["stale"])
         names = [c["name"] for c in p["checks"]]
         self.assertIn("reviewer_override", names)
         override_check = [c for c in p["checks"]

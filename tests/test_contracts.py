@@ -73,7 +73,7 @@ EXPECTED_TASK_EVENTS = (
 
 # 非 agent 引用排除：`/glm-conductor:<name>` 是 slash 命令引用，指向
 # commands/<name>.md 而非 agents/<name>.md（v2.7.0 W6 以来即排除；
-# v3 P1-E 起 quota 命令已并入 doctor，commands/ 无文件）
+# v3 P2 起 commands/ 落有 run/status 等命令文件，斜杠引用合法存在）
 AGENT_REF_RE = re.compile(r"(?<!/)glm-conductor:([A-Za-z0-9_][A-Za-z0-9_-]*)")
 
 # glm-reviewer 不得含 model 键（跟随会话模型——v3 P1-E §5.2）
@@ -242,8 +242,12 @@ class SkillFrontmatterContractTest(unittest.TestCase):
 
 
 class AgentReferenceContractTest(unittest.TestCase):
-    """skills/ 与 agents/ 全部文本：非斜杠形态 glm-conductor:<name>
-    引用都能找到 agents/<name>.md。"""
+    """skills/ 与 agents/ 全部文本：凡出现的非斜杠形态 glm-conductor:<name>
+    引用都能找到 agents/<name>.md。
+
+    v3 P2 重写提示面后这类引用可能合法地缺席——新文本以斜杠形态
+    /glm-conductor:<name> 指向 commands/ 下的命令、以裸名指向 agent
+    ——因此不再要求至少一条，只校验“存在者必可解析”。"""
 
     def test_every_agent_reference_resolves_to_agents_file(self):
         refs = set()
@@ -253,8 +257,6 @@ class AgentReferenceContractTest(unittest.TestCase):
                     text = fh.read()
                 for match in AGENT_REF_RE.finditer(text):
                     refs.add(match.group(1))
-        self.assertTrue(refs, "未发现任何 glm-conductor:<name> 引用"
-                              "（解析锚失效）")
         for name in sorted(refs):
             self.assertTrue(
                 (PLUGIN_ROOT / "agents" / (name + ".md")).is_file(),
