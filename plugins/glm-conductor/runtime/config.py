@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""glm-conductor v3.0 运行层配置面（v3 P1-A）。
+"""glm-conductor v3.2 运行层配置面。
 
 职责：
     以 DEFAULTS 模块常量为唯一默认值事实源，按「DEFAULTS ← 用户配置
     ← 项目配置」的顺序合并两层 JSON 配置文件，产出一份经
-    validate_config 校验的合并配置 dict，供后续 CLI 块（v3 P1-C）
-    与运行时消费。本模块只做纯合并 + 校验：绝不写盘，绝不改写
-    DEFAULTS。
+    validate_config 校验的合并配置 dict（load_config），以及每个键的
+    生效来源（load_config_with_sources），供 CLI 与权限钩子消费。
+    本模块只做纯合并 + 校验：绝不写盘，绝不改写 DEFAULTS。
 
 层级：
     1. DEFAULTS（模块常量，事实源）；
@@ -17,13 +17,23 @@
     3. 项目配置  project_config_path(repo_root)：恒为
        <repo_root>/.glm-conductor/config.json。
 
+语义要点：
+    - auto_approve_workflow 取值序 off < conductor < path < all；用户
+      级是上限，项目级只能下调（有效值 = 两层在 AUTO_APPROVE_MODES
+      中的较小者），用户级显式 off 时项目级无论写什么都是 off（永远
+      弹确认卡）。
+    - trusted_workspaces 只认用户级文件；项目级文件出现该键 →
+      ConfigError。
+    - canonical_workspace / is_trusted 为权限钩子与 config trust 共用
+      的信任清单助手（清单存用户给的路径原文，比较时现算规范形式）。
+
 错误口径：
     形状 / 未知键 / 取值越界 → ConfigError（ValueError 子类），消息
     英文、含文件路径等定位信息；validate_config 如实披露全部问题
     （英文错误列表，绝不抛异常）。
 
 依赖：
-    仅 Python 3.7 标准库（json / os / pathlib），零第三方依赖。
+    仅 Python 3.7 标准库（copy / json / os / pathlib），零第三方依赖。
 """
 
 import copy
@@ -37,21 +47,38 @@ DEFAULTS = {
     "worker_model": (
         "account:bigmodel-individual-coding-plan/GLM-5.3-Flash$max"
     ),
+    "scout_model": None,           # null = 沿用 frontmatter / 跟随会话模型
+    "reviewer_model": None,        # null = 沿用 frontmatter / 跟随会话模型
+    "trusted_workspaces": [],      # 仅用户级：已确认过的仓库根（存路径原文）
     "auto_resume": True,
     "max_resumes": 3,
     "wake_grace_minutes": 5,
     "skip_peak_hours": True,
     "peak_days": [1, 2, 3, 4, 5],
     "peak_windows": [["14:00", "18:00"]],
-    "auto_approve_workflow": "all",
+    "auto_approve_workflow": "conductor",
     "assure": "standard",
     "final_review": True,
     "max_fix_rounds": 2,
+    "max_parallel_workers": None,  # null = 不向宿主传 max_concurrency
+    "max_gate_attempts": 5,        # 块的 max_attempts 上限（块显式值优先，但不超过它）
+    "max_workflow_runs": None,     # 全任务 run 数上限，null = 不设
+    "allow_real_execution": True,  # 是否允许真的执行命令 / 测试
+    "allow_downloads": False,      # 外部下载
+    "allow_hpc_submit": False,     # HPC 作业提交
+    "git_commit": True,            # Git 操作授权
+    "git_push": False,
+    "git_merge": False,
+    "spec_required": False,        # 为真时 start 必须带 --spec
 }
 
-# auto_approve_workflow 的合法取值（v3 P1-C：仓库级免确认模式三值
-# 字符串，恰为 off / path / all；其它任何值——含布尔——非法）
-AUTO_APPROVE_MODES = ("off", "path", "all")
+# auto_approve_workflow 的合法取值（四值字符串，恰为 off / conductor /
+# path / all；元组顺序即强度序：索引越小越保守；其它任何值——含布尔——非法）
+AUTO_APPROVE_MODES = ("off", "conductor", "path", "all")
+
+# 仅允许出现在用户级配置文件中的键（项目级文件出现即 ConfigError）
+USER_ONLY_KEYS = ("trusted_workspaces",)
+
 # 可编辑键清单（config get/set 只认 DEFAULTS 的全部键；只读派生）
 EDITABLE_KEYS = tuple(sorted(DEFAULTS))
 
@@ -73,12 +100,22 @@ _ERR_NOT_OBJECT = "config must be a JSON object"
 _ERR_UNREADABLE = "cannot read config file %s: %s"
 _ERR_TOP_LEVEL = "config file %s must contain a JSON object"
 _ERR_UNKNOWN_KEYS = "unknown config key(s) in %s: %s; valid keys: %s"
+_ERR_USER_ONLY_KEY = (
+    "config key %s may only be set in the user config file, not in %s"
+)
 _ERR_BOOL = "%s must be a boolean"
 _ERR_MODE = (
     "auto_approve_workflow must be one of %s (booleans are not modes)"
     % ", ".join(AUTO_APPROVE_MODES)
 )
 _ERR_RANGE = "%s must be an int in range [%d, %d]"
+_ERR_POSINT_OR_NULL = (
+    "%s must be null or an int >= 1 (booleans are not ints)"
+)
+_ERR_TRUSTED_NOT_LIST = "trusted_workspaces must be a list"
+_ERR_TRUSTED_ITEM = (
+    "trusted_workspaces[%d] must be a non-empty string"
+)
 _ERR_CROSS_STRICT = "assure 'strict' requires final_review to be true"
 _ERR_CROSS_AUTO_RESUME = (
     "auto_resume true requires max_resumes to be at least 1"
@@ -196,27 +233,39 @@ def _is_hhmm(text) -> bool:
 def validate_config(config) -> "list[str]":
     """校验合并后配置 → 英文错误列表（空列表 = 合法；绝不抛异常）。
 
-    规则：worker_model 可被 split_worker_model 解析；auto_resume 与
-    final_review 为 bool；auto_approve_workflow ∈ AUTO_APPROVE_MODES
-    （布尔值报错）；max_resumes ∈ [0, 20]、wake_grace_minutes ∈
-    [0, 120]、max_fix_rounds ∈ [0, 5]（int 且 bool 不算）；assure ∈
-    ASSURE_LEVELS；skip_peak_hours 为 bool；peak_days 为非空 list、
-    元素为 [1, 7] 内的 int（bool 不算，ISO 星期：1 是星期一、7 是星
-    期日）；peak_windows 为非空 list、元素为恰含两个 "HH:MM" 字符串
-    的 list（24 小时制、零填充，开始早于结束——窗口不跨午夜，跨午
-    夜的窗口拆成两个表达）；交叉约束 1：assure == "strict" 时
-    final_review 必须为 True；交叉约束 2：auto_resume 为 True 时
-    max_resumes 必须 >= 1。config 非 dict →
-    ["config must be a JSON object"]。
+    规则：worker_model / scout_model / reviewer_model 可被
+    split_worker_model 解析（scout / reviewer 允许 None = 沿用
+    frontmatter / 跟随会话模型）；auto_resume、final_review 与授权六
+    键（allow_real_execution / allow_downloads / allow_hpc_submit /
+    git_commit / git_push / git_merge）、spec_required 为 bool；
+    auto_approve_workflow ∈ AUTO_APPROVE_MODES（布尔值报错）；
+    max_resumes ∈ [0, 20]、wake_grace_minutes ∈ [0, 120]、
+    max_fix_rounds ∈ [0, 5]（int 且 bool 不算）；max_parallel_workers
+    / max_workflow_runs 为 None 或 >= 1 的 int（bool 不算）；
+    max_gate_attempts ∈ [1, 5]（int 且 bool 不算）；trusted_workspaces
+    为 list（可空），元素为非空字符串；assure ∈ ASSURE_LEVELS；
+    skip_peak_hours 为 bool；peak_days 为非空 list、元素为 [1, 7] 内
+    的 int（bool 不算，ISO 星期：1 是星期一、7 是星期日）；
+    peak_windows 为非空 list、元素为恰含两个 "HH:MM" 字符串的 list
+    （24 小时制、零填充，开始早于结束——窗口不跨午夜，跨午夜的窗口
+    拆成两个表达）；交叉约束 1：assure == "strict" 时 final_review 必
+    须为 True；交叉约束 2：auto_resume 为 True 时 max_resumes 必须
+    >= 1。config 非 dict → ["config must be a JSON object"]。
     """
     if not isinstance(config, dict):
         return [_ERR_NOT_OBJECT]
     errors = []
-    try:
-        split_worker_model(config.get("worker_model"))
-    except ConfigError as exc:
-        errors.append("worker_model: %s" % (exc,))
-    for key in ("auto_resume", "final_review"):
+    for key in ("worker_model", "scout_model", "reviewer_model"):
+        value = config.get(key)
+        if key != "worker_model" and value is None:
+            continue
+        try:
+            split_worker_model(value)
+        except ConfigError as exc:
+            errors.append("%s: %s" % (key, exc))
+    for key in ("auto_resume", "final_review", "allow_real_execution",
+                "allow_downloads", "allow_hpc_submit", "git_commit",
+                "git_push", "git_merge", "spec_required"):
         if not isinstance(config.get(key), bool):
             errors.append(_ERR_BOOL % (key,))
     if config.get("auto_approve_workflow") not in AUTO_APPROVE_MODES:
@@ -234,6 +283,22 @@ def validate_config(config) -> "list[str]":
     fix_rounds = config.get("max_fix_rounds")
     if not _is_plain_int(fix_rounds) or not 0 <= fix_rounds <= 5:
         errors.append(_ERR_RANGE % ("max_fix_rounds", 0, 5))
+    for key in ("max_parallel_workers", "max_workflow_runs"):
+        value = config.get(key)
+        if value is None:
+            continue
+        if not _is_plain_int(value) or value < 1:
+            errors.append(_ERR_POSINT_OR_NULL % (key,))
+    gate_attempts = config.get("max_gate_attempts")
+    if not _is_plain_int(gate_attempts) or not 1 <= gate_attempts <= 5:
+        errors.append(_ERR_RANGE % ("max_gate_attempts", 1, 5))
+    trusted = config.get("trusted_workspaces")
+    if not isinstance(trusted, list):
+        errors.append(_ERR_TRUSTED_NOT_LIST)
+    else:
+        for index, item in enumerate(trusted):
+            if not isinstance(item, str) or not item:
+                errors.append(_ERR_TRUSTED_ITEM % index)
     peak_days = config.get("peak_days")
     if not isinstance(peak_days, list) or not peak_days:
         errors.append(_ERR_PEAK_DAYS_NOT_LIST)
@@ -283,34 +348,90 @@ def _read_config_object(path):
     return data
 
 
-def load_config(repo_root, *, environ=None):
-    """合并 DEFAULTS ← 用户配置 ← 项目配置 → 校验后的新 dict。
+def load_config_with_sources(repo_root, *, environ=None) -> dict:
+    """合并 DEFAULTS ← 用户配置 ← 项目配置 → {"config", "sources"}。
 
-    缺省值含自动续跑跳高峰三键（skip_peak_hours / peak_days /
-    peak_windows，v3.1 q1 §1.1）：skip_peak_hours 为真时自动续跑的
-    唤醒时刻落在高峰窗口内即推迟到窗口结束 + 宽限分钟。单文件：不
-    存在 → 跳过；JSON 损坏 / 顶层非对象 → ConfigError（消息含路径）；
-    含未知键 → ConfigError（消息列出未知键、路径与全部合法键名）。
-    合并后 validate_config 非空 → ConfigError（消息为用 "; " 连接的
-    错误列表）。environ 缺省取 os.environ（测试可注入）；返回新
-    dict，绝不改写 DEFAULTS。
+    sources 每键取 "default" | "user" | "project"，键集合恰为
+    DEFAULTS 的键集合：
+
+    - 普通键：DEFAULTS ← 用户配置 ← 项目配置，来源取最后写入的那层；
+    - auto_approve_workflow：用户级是上限，有效值 = 用户层与项目层
+      在 AUTO_APPROVE_MODES 中的较小者（某层未设置就跳过该层，两层
+      都没设置即缺省 conductor）；来源：项目层把它压得比用户层低 →
+      "project"，否则取用户层 → "user"，两层都没设置 → "default"；
+    - trusted_workspaces 只认用户级文件；项目级文件出现 USER_ONLY_KEYS
+      中的键 → ConfigError（消息点名路径与键）。
+
+    单文件口径：不存在 → 跳过；JSON 损坏 / 顶层非对象 / 含未知键 →
+    ConfigError（消息含文件路径）。合并后 validate_config 非空 →
+    ConfigError（消息为用 "; " 连接的错误列表）。environ 缺省取
+    os.environ（测试可注入）。返回新 dict，绝不改写 DEFAULTS。
     """
     env = os.environ if environ is None else environ
+    user_path = _user_config_path_from(env)
+    project_path = project_config_path(repo_root)
+    user_data = _read_config_object(user_path)
+    project_data = _read_config_object(project_path)
+
+    # 单文件形状检查（既有口径）：未知键按文件点名
+    for path, data in ((user_path, user_data),
+                       (project_path, project_data)):
+        if data is not None:
+            unknown = sorted(set(data) - set(DEFAULTS))
+            if unknown:
+                raise ConfigError(_ERR_UNKNOWN_KEYS % (
+                    path, ", ".join(unknown), ", ".join(sorted(DEFAULTS))))
+
+    # trusted_workspaces 只认用户级：项目级文件出现即拒绝
+    for key in USER_ONLY_KEYS:
+        if project_data is not None and key in project_data:
+            raise ConfigError(_ERR_USER_ONLY_KEY % (key, project_path))
+
     merged = copy.deepcopy(DEFAULTS)
-    for path in (_user_config_path_from(env),
-                 project_config_path(repo_root)):
-        data = _read_config_object(path)
+    sources = dict.fromkeys(DEFAULTS, "default")
+
+    # 普通键：用户层 → 项目层依次覆盖；来源取最后写入层。
+    # auto_approve_workflow 两层都不在此写入：取值序见下。
+    for data, source in ((user_data, "user"), (project_data, "project")):
         if data is None:
             continue
-        unknown = sorted(set(data) - set(DEFAULTS))
-        if unknown:
-            raise ConfigError(_ERR_UNKNOWN_KEYS % (
-                path, ", ".join(unknown), ", ".join(sorted(DEFAULTS))))
-        merged.update(data)
+        for key, value in data.items():
+            if key == "auto_approve_workflow":
+                continue
+            merged[key] = value
+            sources[key] = source
+    # auto_approve_workflow：用户级是上限（项目级只能下调）
+    user_mode = user_data.get("auto_approve_workflow") if user_data else None
+    project_mode = (project_data.get("auto_approve_workflow")
+                    if project_data else None)
+    if user_mode is not None or project_mode is not None:
+        candidates = [mode for mode in (user_mode, project_mode)
+                      if mode is not None]
+        effective = min(candidates, key=AUTO_APPROVE_MODES.index)
+        merged["auto_approve_workflow"] = effective
+        if project_mode is not None and (
+                user_mode is None
+                or (AUTO_APPROVE_MODES.index(project_mode)
+                    < AUTO_APPROVE_MODES.index(user_mode))):
+            sources["auto_approve_workflow"] = "project"
+        else:
+            sources["auto_approve_workflow"] = "user"
+
     problems = validate_config(merged)
     if problems:
         raise ConfigError("; ".join(problems))
-    return merged
+    return {"config": merged, "sources": sources}
+
+
+def load_config(repo_root, *, environ=None):
+    """合并 DEFAULTS ← 用户配置 ← 项目配置 → 校验后的新 dict。
+
+    返回全部键的扁平 dict；语义同 load_config_with_sources 的
+    "config" 一侧（见其 docstring）。本函数只是上者的 ["config"]
+    取值薄封装：不重复读文件、不复制合并逻辑。environ 缺省取
+    os.environ（测试可注入）；返回新 dict，绝不改写 DEFAULTS。
+    """
+    return load_config_with_sources(repo_root, environ=environ)["config"]
 
 
 def merge_options(config, overrides):
@@ -328,3 +449,30 @@ def merge_options(config, overrides):
     if problems:
         raise ConfigError("; ".join(problems))
     return merged
+
+
+def canonical_workspace(path) -> str:
+    """规范化工作区路径（信任清单与信任判断共用的同一形式）。
+
+    os.path.realpath(os.path.abspath(path))；Windows 上再做
+    os.path.normcase（盘符与全路径小写、正斜杠转反斜杠），使大小写
+    与分隔符变体归一。返回 str。
+    """
+    resolved = os.path.realpath(os.path.abspath(str(path)))
+    if os.name == "nt":
+        resolved = os.path.normcase(resolved)
+    return resolved
+
+
+def is_trusted(config, path) -> bool:
+    """path 已在 config 的 trusted_workspaces 信任清单中 → True。
+
+    清单里存的是用户给的路径原文；本助手对清单每一项与 path 都现算
+    canonical_workspace 再做相等比较（不做任何迁移）。清单为空或缺
+    键 → False。
+    """
+    canonical = canonical_workspace(path)
+    for entry in config.get("trusted_workspaces") or ():
+        if canonical_workspace(entry) == canonical:
+            return True
+    return False

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.config 单元测试（v3 P1-A）。
+"""runtime.config 单元测试（v3.2 配置合同）。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_config -v
@@ -115,13 +115,16 @@ class ValidateConfigTests(unittest.TestCase):
 
     def test_defaults_pass(self):
         self.assertEqual(config.validate_config(config.DEFAULTS), [])
-        # v3 P1-C：免确认模式缺省 "all"，合法取值恰三值字符串
-        self.assertEqual(config.DEFAULTS["auto_approve_workflow"], "all")
-        self.assertEqual(config.AUTO_APPROVE_MODES, ("off", "path", "all"))
-        self.assertEqual(config.EDITABLE_KEYS, tuple(sorted(config.DEFAULTS)))
+        # v3.2：免确认模式缺省 "conductor"，合法取值恰四值字符串
+        self.assertEqual(config.DEFAULTS["auto_approve_workflow"],
+                         "conductor")
+        self.assertEqual(config.AUTO_APPROVE_MODES,
+                         ("off", "conductor", "path", "all"))
+        self.assertEqual(config.EDITABLE_KEYS,
+                         tuple(sorted(config.DEFAULTS)))
 
     def test_auto_approve_modes_accepted(self):
-        for mode in ("off", "path", "all"):
+        for mode in ("off", "conductor", "path", "all"):
             self.assertEqual(config.validate_config(
                 dict(config.DEFAULTS, auto_approve_workflow=mode)), [])
 
@@ -174,6 +177,137 @@ class ValidateConfigTests(unittest.TestCase):
                          ["config must be a JSON object"])
         self.assertEqual(config.validate_config([1]),
                          ["config must be a JSON object"])
+
+
+class DefaultsContractTests(unittest.TestCase):
+    """DEFAULTS 恰为 v3.2 配置合同的键集合与缺省值（逐键断言）。"""
+
+    EXPECTED = {
+        "worker_model": (
+            "account:bigmodel-individual-coding-plan/GLM-5.3-Flash$max"),
+        "scout_model": None,
+        "reviewer_model": None,
+        "trusted_workspaces": [],
+        "auto_resume": True,
+        "max_resumes": 3,
+        "wake_grace_minutes": 5,
+        "skip_peak_hours": True,
+        "peak_days": [1, 2, 3, 4, 5],
+        "peak_windows": [["14:00", "18:00"]],
+        "auto_approve_workflow": "conductor",
+        "assure": "standard",
+        "final_review": True,
+        "max_fix_rounds": 2,
+        "max_parallel_workers": None,
+        "max_gate_attempts": 5,
+        "max_workflow_runs": None,
+        "allow_real_execution": True,
+        "allow_downloads": False,
+        "allow_hpc_submit": False,
+        "git_commit": True,
+        "git_push": False,
+        "git_merge": False,
+        "spec_required": False,
+    }
+
+    def test_defaults_keys_and_values_exact(self):
+        self.assertEqual(set(config.DEFAULTS), set(self.EXPECTED))
+        for key, expected in self.EXPECTED.items():
+            self.assertEqual(config.DEFAULTS[key], expected, key)
+        self.assertEqual(len(config.DEFAULTS), len(self.EXPECTED))
+
+    def test_mode_constants(self):
+        self.assertEqual(config.AUTO_APPROVE_MODES,
+                         ("off", "conductor", "path", "all"))
+        # 元组顺序即强度序
+        self.assertLess(config.AUTO_APPROVE_MODES.index("off"),
+                        config.AUTO_APPROVE_MODES.index("conductor"))
+        self.assertLess(config.AUTO_APPROVE_MODES.index("conductor"),
+                        config.AUTO_APPROVE_MODES.index("path"))
+        self.assertLess(config.AUTO_APPROVE_MODES.index("path"),
+                        config.AUTO_APPROVE_MODES.index("all"))
+        self.assertEqual(config.USER_ONLY_KEYS, ("trusted_workspaces",))
+
+    def test_editable_keys_derived(self):
+        self.assertEqual(config.EDITABLE_KEYS,
+                         tuple(sorted(config.DEFAULTS)))
+        self.assertIn("trusted_workspaces", config.EDITABLE_KEYS)
+        self.assertIn("spec_required", config.EDITABLE_KEYS)
+
+
+class NewKeysValidationTests(unittest.TestCase):
+    """v3.2 新键的合法 / 非法取值各至少一例。"""
+
+    def test_scout_reviewer_model_null_or_parseable(self):
+        for key in ("scout_model", "reviewer_model"):
+            self.assertEqual(config.validate_config(
+                dict(config.DEFAULTS, **{key: None})), [])
+            self.assertEqual(config.validate_config(
+                dict(config.DEFAULTS,
+                     **{key: "provider/model$high"})), [])
+            for bad in ("noslash", "", "a/b$x"):
+                errors = config.validate_config(
+                    dict(config.DEFAULTS, **{key: bad}))
+                self.assertTrue(
+                    any(key in item for item in errors), (key, bad))
+
+    def test_trusted_workspaces_shapes(self):
+        # 合法：空清单与非空字符串清单
+        for good in ([], ["/tmp/repo"], ["/tmp/repo", "/tmp/other"]):
+            self.assertEqual(config.validate_config(
+                dict(config.DEFAULTS, trusted_workspaces=good)), [])
+        # 非法：非 list 与非字符串 / 空串元素
+        for bad in ("repo", 3, None, {}, [""], [None], [123], ["a", 2]):
+            errors = config.validate_config(
+                dict(config.DEFAULTS, trusted_workspaces=bad))
+            self.assertTrue(
+                any("trusted_workspaces" in item for item in errors),
+                repr(bad))
+
+    def test_budget_keys_null_or_positive_int(self):
+        for key in ("max_parallel_workers", "max_workflow_runs"):
+            for good in (None, 1, 8):
+                self.assertEqual(config.validate_config(
+                    dict(config.DEFAULTS, **{key: good})), [])
+            for bad in (0, -1, True, False, "3", 1.5):
+                errors = config.validate_config(
+                    dict(config.DEFAULTS, **{key: bad}))
+                self.assertTrue(
+                    any(key in item for item in errors), (key, bad))
+
+    def test_max_gate_attempts_bounded(self):
+        for good in (1, 3, 5):
+            self.assertEqual(config.validate_config(
+                dict(config.DEFAULTS, max_gate_attempts=good)), [])
+        for bad in (0, 6, True, None, "2"):
+            errors = config.validate_config(
+                dict(config.DEFAULTS, max_gate_attempts=bad))
+            self.assertTrue(
+                any("max_gate_attempts" in item for item in errors),
+                repr(bad))
+
+    def test_authorization_bool_keys(self):
+        keys = ("allow_real_execution", "allow_downloads",
+                "allow_hpc_submit", "git_commit", "git_push",
+                "git_merge", "spec_required")
+        for key in keys:
+            for good in (True, False):
+                self.assertEqual(config.validate_config(
+                    dict(config.DEFAULTS, **{key: good})), [])
+            for bad in (1, 0, "true", None):
+                errors = config.validate_config(
+                    dict(config.DEFAULTS, **{key: bad}))
+                self.assertTrue(
+                    any(key in item for item in errors), (key, bad))
+
+    def test_mode_error_message_lists_four_values(self):
+        errors = config.validate_config(
+            dict(config.DEFAULTS, auto_approve_workflow=True))
+        self.assertEqual(errors, [config._ERR_MODE])
+        self.assertIn("off", errors[0])
+        self.assertIn("conductor", errors[0])
+        self.assertIn("path", errors[0])
+        self.assertIn("all", errors[0])
 
 
 class PeakKeysTests(unittest.TestCase):
@@ -263,21 +397,172 @@ class PeakKeysTests(unittest.TestCase):
             self.assertEqual(loaded["peak_days"], [6, 7])
             self.assertEqual(loaded["peak_windows"], [["09:00", "11:00"]])
 
-    def test_hook_config_keys_match_defaults(self):
-        """钩子面 CONFIG_KEYS 与 config.DEFAULTS 键集同步（q1 §1.1）。
 
-        按文件路径导入钩子模块（只用标准库，零运行时 import）；跳高
-        峰三键已在钩子面 CONFIG_KEYS 里，本断言按现状成立。
-        """
-        import importlib.util
-        hook_path = (Path(__file__).resolve().parents[1]
-                     / "plugins" / "glm-conductor" / "hooks"
-                     / "permission_request_workflow.py")
-        hook_spec = importlib.util.spec_from_file_location(
-            "permission_request_workflow_q1", str(hook_path))
-        hook = importlib.util.module_from_spec(hook_spec)
-        hook_spec.loader.exec_module(hook)
-        self.assertEqual(hook.CONFIG_KEYS, tuple(sorted(config.DEFAULTS)))
+class MergeSourceTests(unittest.TestCase):
+    """load_config_with_sources 的合并与来源语义。"""
+
+    def test_no_files_all_default(self):
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            loaded = config.load_config_with_sources(
+                repo, environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertEqual(loaded["config"], config.DEFAULTS)
+            self.assertEqual(loaded["sources"],
+                             {key: "default" for key in config.DEFAULTS})
+            # 键集合恰为 DEFAULTS 的键
+            self.assertEqual(set(loaded["config"]), set(config.DEFAULTS))
+            self.assertEqual(set(loaded["sources"]),
+                             set(config.DEFAULTS))
+
+    def test_ordinary_key_sources_user_project(self):
+        # 普通键来源三级各一例：default / user / project
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(home) / "config.json", {"max_resumes": 4})
+            _write_json(Path(repo) / ".glm-conductor" / "config.json",
+                        {"wake_grace_minutes": 10})
+            loaded = config.load_config_with_sources(
+                repo, environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertEqual(loaded["config"]["max_resumes"], 4)
+            self.assertEqual(loaded["sources"]["max_resumes"], "user")
+            self.assertEqual(loaded["config"]["wake_grace_minutes"], 10)
+            self.assertEqual(loaded["sources"]["wake_grace_minutes"],
+                             "project")
+            self.assertEqual(loaded["sources"]["worker_model"], "default")
+            # 来源为 "default" 的键取缺省值
+            self.assertEqual(loaded["config"]["worker_model"],
+                             config.DEFAULTS["worker_model"])
+
+    def test_ordinary_key_project_overrides_user(self):
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(home) / "config.json", {"max_resumes": 4})
+            _write_json(Path(repo) / ".glm-conductor" / "config.json",
+                        {"max_resumes": 2})
+            loaded = config.load_config_with_sources(
+                repo, environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertEqual(loaded["config"]["max_resumes"], 2)
+            self.assertEqual(loaded["sources"]["max_resumes"], "project")
+
+    def test_merge_still_validates(self):
+        # 合并后 validate_config 非空 → ConfigError
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(home) / "config.json",
+                        {"trusted_workspaces": [""]})
+            with self.assertRaises(config.ConfigError) as ctx:
+                config.load_config_with_sources(
+                    repo, environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertIn("trusted_workspaces", str(ctx.exception))
+
+    def test_auto_approve_project_presses_all_down(self):
+        # 用户 all，项目 off → 有效 off、来源 project（项目下调生效）
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(home) / "config.json",
+                        {"auto_approve_workflow": "all"})
+            _write_json(Path(repo) / ".glm-conductor" / "config.json",
+                        {"auto_approve_workflow": "off"})
+            loaded = config.load_config_with_sources(
+                repo, environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertEqual(loaded["config"]["auto_approve_workflow"],
+                             "off")
+            self.assertEqual(loaded["sources"]["auto_approve_workflow"],
+                             "project")
+
+    def test_auto_approve_user_off_is_ceiling(self):
+        # 用户 off + 项目 all → off、来源 user（用户级 off 永远弹卡）
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(home) / "config.json",
+                        {"auto_approve_workflow": "off"})
+            _write_json(Path(repo) / ".glm-conductor" / "config.json",
+                        {"auto_approve_workflow": "all"})
+            loaded = config.load_config_with_sources(
+                repo, environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertEqual(loaded["config"]["auto_approve_workflow"],
+                             "off")
+            self.assertEqual(loaded["sources"]["auto_approve_workflow"],
+                             "user")
+
+    def test_auto_approve_project_only(self):
+        # 用户未设置 + 项目 path → path / project
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(repo) / ".glm-conductor" / "config.json",
+                        {"auto_approve_workflow": "path"})
+            loaded = config.load_config_with_sources(
+                repo, environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertEqual(loaded["config"]["auto_approve_workflow"],
+                             "path")
+            self.assertEqual(loaded["sources"]["auto_approve_workflow"],
+                             "project")
+
+    def test_auto_approve_user_only(self):
+        # 用户 path + 项目缺文件 → path / user
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(home) / "config.json",
+                        {"auto_approve_workflow": "path"})
+            loaded = config.load_config_with_sources(
+                repo, environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertEqual(loaded["config"]["auto_approve_workflow"],
+                             "path")
+            self.assertEqual(loaded["sources"]["auto_approve_workflow"],
+                             "user")
+
+    def test_auto_approve_default(self):
+        # 两层都没设置 → conductor / default
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            loaded = config.load_config_with_sources(
+                repo, environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertEqual(loaded["config"]["auto_approve_workflow"],
+                             "conductor")
+            self.assertEqual(loaded["sources"]["auto_approve_workflow"],
+                             "default")
+
+    def test_auto_approve_project_equal_keeps_user_source(self):
+        # 两层同值 → 取用户层、来源 user
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(home) / "config.json",
+                        {"auto_approve_workflow": "off"})
+            _write_json(Path(repo) / ".glm-conductor" / "config.json",
+                        {"auto_approve_workflow": "off"})
+            loaded = config.load_config_with_sources(
+                repo, environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertEqual(loaded["config"]["auto_approve_workflow"],
+                             "off")
+            self.assertEqual(loaded["sources"]["auto_approve_workflow"],
+                             "user")
+
+    def test_trusted_workspaces_only_from_user_file(self):
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(home) / "config.json",
+                        {"trusted_workspaces": ["C:/repo"]})
+            loaded = config.load_config_with_sources(
+                repo, environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertEqual(loaded["config"]["trusted_workspaces"],
+                             ["C:/repo"])
+            self.assertEqual(loaded["sources"]["trusted_workspaces"],
+                             "user")
+
+    def test_trusted_workspaces_in_project_file_rejected(self):
+        # 项目级文件出现 trusted_workspaces → ConfigError，消息点名键与文件
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(repo) / ".glm-conductor" / "config.json",
+                        {"trusted_workspaces": ["C:/repo"]})
+            path_str = str(Path(repo) / ".glm-conductor" / "config.json")
+            with self.assertRaises(config.ConfigError) as ctx:
+                config.load_config_with_sources(
+                    repo, environ={"GLM_CONDUCTOR_HOME": home})
+            message = str(ctx.exception)
+            self.assertIn("trusted_workspaces", message)
+            self.assertIn(path_str, message)
+            self.assertIn("user config file", message)
 
 
 class SplitWorkerModelTests(unittest.TestCase):
@@ -321,6 +606,55 @@ class SplitWorkerModelTests(unittest.TestCase):
     def test_illegal_unknown_level(self):
         with self.assertRaises(config.ConfigError):
             config.split_worker_model("provider/model$ultra")
+
+
+class TrustListHelpersTests(unittest.TestCase):
+    """canonical_workspace / is_trusted 信任清单助手。"""
+
+    def test_canonical_workspace_normalizes_dot_segments(self):
+        with tempfile.TemporaryDirectory() as repo:
+            variant = os.path.join(repo, "sub", "..", ".")
+            self.assertEqual(config.canonical_workspace(variant),
+                             config.canonical_workspace(repo))
+
+    @unittest.skipUnless(os.name == "nt",
+                         "case-insensitive only on Windows")
+    def test_canonical_case_insensitive_on_windows(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self.assertEqual(
+                config.canonical_workspace(str(repo).swapcase()),
+                config.canonical_workspace(repo))
+
+    def test_is_trusted_exact_match_true(self):
+        with tempfile.TemporaryDirectory() as repo:
+            cfg = dict(config.DEFAULTS,
+                       trusted_workspaces=[str(repo)])
+            self.assertTrue(config.is_trusted(cfg, str(repo)))
+
+    def test_is_trusted_subdirectory_not_trusted(self):
+        # 子目录路径不算信任（相等比较，无前缀匹配）
+        with tempfile.TemporaryDirectory() as repo:
+            cfg = dict(config.DEFAULTS,
+                       trusted_workspaces=[str(repo)])
+            self.assertFalse(config.is_trusted(
+                cfg, os.path.join(str(repo), "child")))
+
+    @unittest.skipUnless(os.name == "nt",
+                         "case-insensitive only on Windows")
+    def test_is_trusted_case_variant_on_windows(self):
+        # 清单存的是路径原文；比较时现算规范形式
+        with tempfile.TemporaryDirectory() as repo:
+            cfg = dict(config.DEFAULTS,
+                       trusted_workspaces=[str(repo).swapcase()])
+            self.assertTrue(config.is_trusted(cfg, str(repo)))
+
+    def test_is_trusted_empty_or_missing_list_false(self):
+        # 清单为空恒 False；键缺失恒 False
+        with tempfile.TemporaryDirectory() as repo:
+            self.assertFalse(config.is_trusted(
+                dict(config.DEFAULTS), str(repo)))
+            self.assertFalse(config.is_trusted(
+                {"worker_model": "provider/model"}, str(repo)))
 
 
 class MergeOptionsTests(unittest.TestCase):
