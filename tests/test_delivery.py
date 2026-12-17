@@ -112,6 +112,19 @@ class GitRepoFixture(TempDirCase):
             raise AssertionError("fixture hash-object failed")
         return proc.stdout.decode("utf-8", errors="replace").strip()
 
+    def rev(self, spec):
+        """任意修订号的提交号（测试装置自取，不经被测模块）。"""
+        return run_git(self.repo, "rev-parse", spec).strip()
+
+    def _object_file_count(self):
+        """统计 .git/objects 下的文件数（只读性断言用；含松散对象与
+        信息文件）。"""
+        total = 0
+        objects_dir = os.path.join(str(self.repo), ".git", "objects")
+        for _dirpath, _dirnames, filenames in os.walk(objects_dir):
+            total += len(filenames)
+        return total
+
     def facts_of(self, observation):
         """按 (path, layer) 取 facts 里的记录。"""
         return dict(((fact["path"], fact["layer"]), fact)
@@ -341,6 +354,57 @@ class TestSymlink(GitRepoFixture):
         self.assertEqual(plain["type"], "file")
         self.assertIsNone(plain["target"])
 
+    def test_staged_symlink_deleted_in_worktree_reads_index_blob(self):
+        # 暂存 symlink 后工作区删除（AD）：观测不阻塞；index / worktree
+        # 层的 type=symlink、target 取自 index 侧对象号的 blob 内容；
+        # 观测前后 .git/objects 文件数不变（只读）
+        run_git(self.repo, "add", "link.txt")
+        stored = run_git(self.repo, "ls-files", "-s", "link.txt").strip()
+        if not stored.startswith("120000"):
+            self.skipTest("git does not record symlinks on this filesystem")
+        (self.repo / "link.txt").unlink()
+        before = self._object_file_count()
+        observation = delivery.observe(self.repo)
+        after = self._object_file_count()
+        self.assertEqual(before, after)
+        facts = self.facts_of(observation)
+        index_record = facts[("link.txt", "index")]
+        self.assertEqual(index_record["status"], "A")
+        self.assertEqual(index_record["index_mode"], "120000")
+        self.assertEqual(index_record["type"], "symlink")
+        self.assertEqual(index_record["target"], "base.txt")
+        worktree_record = facts[("link.txt", "worktree")]
+        self.assertEqual(worktree_record["status"], "D")
+        self.assertEqual(worktree_record["type"], "symlink")
+        self.assertEqual(worktree_record["target"], "base.txt")
+        self.assertIsNone(worktree_record["worktree_mode"])
+
+    def test_committed_symlink_deleted_in_worktree_reads_blob(self):
+        # 提交 symlink 后工作区删除，以提交前的提交为 base：committed
+        # 层 A 记录 type=symlink、target 取自当前 HEAD 侧对象号的 blob；
+        # worktree 层 D 记录 target 取自 index 侧对象号的 blob；观测
+        # 前后 .git/objects 文件数不变（只读）
+        run_git(self.repo, "add", "link.txt")
+        stored = run_git(self.repo, "ls-files", "-s", "link.txt").strip()
+        if not stored.startswith("120000"):
+            self.skipTest("git does not record symlinks on this filesystem")
+        run_git(self.repo, "commit", "-qm", "add link")
+        base = self.rev("HEAD~1")
+        (self.repo / "link.txt").unlink()
+        before = self._object_file_count()
+        observation = delivery.observe(self.repo, base_head=base)
+        after = self._object_file_count()
+        self.assertEqual(before, after)
+        facts = self.facts_of(observation)
+        committed = facts[("link.txt", "committed")]
+        self.assertEqual(committed["status"], "A")
+        self.assertEqual(committed["type"], "symlink")
+        self.assertEqual(committed["target"], "base.txt")
+        worktree = facts[("link.txt", "worktree")]
+        self.assertEqual(worktree["status"], "D")
+        self.assertEqual(worktree["type"], "symlink")
+        self.assertEqual(worktree["target"], "base.txt")
+
 
 # —— 8. detached HEAD → branch None；unborn 仓库 → head None ——
 
@@ -453,6 +517,21 @@ class TestConflictRaises(GitRepoFixture):
         self.assertIn("base.txt", str(ctx.exception))
 
 
+# —— 10b. 未跟踪嵌套仓库 → DeliveryError（点名路径） ——
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class TestUntrackedNestedRepo(GitRepoFixture):
+    """未跟踪嵌套 Git 仓库（status 报告带尾斜杠路径）→ DeliveryError。"""
+
+    def test_nested_repo_raises_with_path_named(self):
+        nested = self.repo / "nested"
+        nested.mkdir()
+        run_git(nested, "init")
+        with self.assertRaises(delivery.DeliveryError) as ctx:
+            delivery.observe(self.repo)
+        self.assertIn("nested/", str(ctx.exception))
+
+
 # —— 11. `.glm-conductor/` 下的路径一律不出现在 facts ——
 
 @unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
@@ -474,14 +553,6 @@ class TestBookkeepingExempt(GitRepoFixture):
 
 @unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
 class TestReadOnlyObservation(GitRepoFixture):
-
-    def _object_file_count(self):
-        """统计 .git/objects 下的文件数（含松散对象与信息文件）。"""
-        total = 0
-        objects_dir = os.path.join(str(self.repo), ".git", "objects")
-        for _dirpath, _dirnames, filenames in os.walk(objects_dir):
-            total += len(filenames)
-        return total
 
     def test_object_count_unchanged_by_observation(self):
         self.write("base.txt", b"changed\n")
@@ -522,6 +593,89 @@ class TestSharing(GitRepoFixture):
             self.assertGreater(fake.call_count, single)  # 关闭后重新发起
         self.assertFalse(delivery._STATUS_SHARING)
         self.assertEqual(delivery._SHARED_OBSERVATION, {})
+
+
+# —— 13. 观测共享缓存键含 base_head ——
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class TestSharingCacheKey(GitRepoFixture):
+    """缓存键 = (仓库根, base_head)：共享开启时无基线调用不得把已提交
+    的越界改动对 base 基线观测隐藏（反之亦然）。"""
+
+    def setUp(self):
+        GitRepoFixture.setUp(self)
+        self.base = self.head()
+        # base 之后提交 later.txt（committed 层唯一的净变化）
+        self.write("later.txt", b"committed after base\n")
+        run_git(self.repo, "add", "later.txt")
+        run_git(self.repo, "commit", "-qm", "after base")
+
+    def test_base_aware_call_after_baseless_sees_committed(self):
+        # 先无基线、后 base 基线：后者必须含 later.txt 的 committed 层事实
+        delivery.begin_status_sharing()
+        self.addCleanup(delivery.end_status_sharing)
+        baseless = delivery.observe(self.repo)
+        committed = [f for f in baseless["facts"]
+                     if f["layer"] == "committed"]
+        self.assertEqual(committed, [])
+        base_aware = delivery.observe(self.repo, base_head=self.base)
+        record = self.facts_of(base_aware)[("later.txt", "committed")]
+        self.assertEqual(record["status"], "A")
+
+    def test_baseless_call_after_base_aware_stays_baseless(self):
+        # 先 base 基线、后无基线：后者必须不含 committed 层事实
+        delivery.begin_status_sharing()
+        self.addCleanup(delivery.end_status_sharing)
+        base_aware = delivery.observe(self.repo, base_head=self.base)
+        committed = [f for f in base_aware["facts"]
+                     if f["layer"] == "committed"]
+        self.assertTrue(committed)
+        baseless = delivery.observe(self.repo)
+        committed = [f for f in baseless["facts"]
+                     if f["layer"] == "committed"]
+        self.assertEqual(committed, [])
+
+    def test_same_key_spawns_git_once(self):
+        with mock.patch.object(delivery.subprocess, "run",
+                               wraps=subprocess.run) as fake:
+            delivery.begin_status_sharing()
+            self.addCleanup(delivery.end_status_sharing)
+            delivery.observe(self.repo)
+            single = fake.call_count  # 首次观测的子进程数（缓存已填充）
+            delivery.observe(self.repo)  # 相同键：不新增 git 子进程
+            self.assertEqual(fake.call_count, single)
+
+    def test_different_base_head_key_spawns_new_git(self):
+        with mock.patch.object(delivery.subprocess, "run",
+                               wraps=subprocess.run) as fake:
+            delivery.begin_status_sharing()
+            self.addCleanup(delivery.end_status_sharing)
+            delivery.observe(self.repo)
+            single = fake.call_count  # 首次观测的子进程数
+            delivery.observe(self.repo, base_head=self.base)
+            self.assertGreater(fake.call_count, single)  # 不同键：新增
+
+
+# —— 14. 共享缓存的逐条事实也复制 ——
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class TestSharedFactIsolation(GitRepoFixture):
+    """_copy_observation 逐条复制事实 dict：修改返回值里的某条事实后，
+    共享开启时再次 observe 得到的记录不受影响。"""
+
+    def test_mutated_returned_fact_does_not_leak_into_cache(self):
+        self.write("a.txt", b"a\n")
+        delivery.begin_status_sharing()
+        self.addCleanup(delivery.end_status_sharing)
+        first = delivery.observe(self.repo)
+        self.assertTrue(first["facts"])
+        first["facts"][0]["path"] = "tampered-path"
+        first["facts"][0]["target"] = "tampered-target"
+        second = delivery.observe(self.repo)
+        self.assertNotIn("tampered-path",
+                         [f["path"] for f in second["facts"]])
+        self.assertNotIn("tampered-target",
+                         [f["target"] for f in second["facts"]])
 
 
 if __name__ == "__main__":

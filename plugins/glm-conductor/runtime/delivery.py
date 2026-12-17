@@ -21,10 +21,11 @@
     单调截止期钳制（预算耗尽不发起子进程、直接抛 DeliveryError）；
     全程只读——hash-object 不带 -w、无 stash、不写对象库。
 
-    守卫回合内的观测共享：begin_status_sharing() 开启后同一仓库根复用
-    同一次整段 observe 结果（同一观测瞬点，安全复用），回合结束
-    end_status_sharing() 清空缓存。预算与共享实现自 ownership 收敛到
-    这里（单一实现），ownership 原名再导出，现有消费者不受影响。
+    守卫回合内的观测共享：begin_status_sharing() 开启后「仓库根 +
+    base_head」相同的调用复用同一次整段 observe 结果（同一观测瞬点，
+    安全复用），回合结束 end_status_sharing() 清空缓存。预算与共享实
+    现自 ownership 收敛到这里（单一实现），ownership 原名再导出，现有
+    消费者不受影响。
 
 依赖：
     仅 Python 3 标准库（os / subprocess / stat / time / datetime），
@@ -62,7 +63,7 @@ class DeliveryError(Exception):
 
 _DEADLINE = None  # time.monotonic 绝对值或 None（未注册）
 _STATUS_SHARING = False  # 守卫回合内的观测共享开关
-_SHARED_OBSERVATION = {}  # normcase 绝对仓库根 -> 整次 observe 结果 dict
+_SHARED_OBSERVATION = {}  # (normcase 仓库根, base_head) -> 整次 observe 结果 dict
 
 
 def get_git_timeout() -> float:
@@ -112,11 +113,12 @@ def effective_git_timeout() -> float:
 def begin_status_sharing() -> None:
     """开启观测共享（Stop 完成守卫回合入口；幂等）。
 
-    开启后同一仓库根的首次 observe 发起真实 git 观测并缓存整段结果，
-    其后同根调用直接复用缓存（同一观测瞬点，安全复用——求值全程在同
-    一守卫回合内完成）；仅钩子进程开启，CLI / 直接调用方零影响。缓存
-    键只含仓库根，不含 base_head——同一守卫回合内的观测瞬点唯一，不
-    同基线请求复用同一份事实。
+    开启后「仓库根 + base_head」相同的首次 observe 发起真实 git 观测
+    并缓存整段结果，其后相同键调用直接复用缓存（同一观测瞬点，安全
+    复用——求值全程在同一守卫回合内完成）；仅钩子进程开启，CLI / 直
+    接调用方零影响。缓存键为规范仓库根 + base_head（None 与各对象号
+    各自成键）——无基线调用与各基线调用各观测一次，任一侧已提交的
+    越界改动都不会被另一侧的缓存隐藏。
     """
     global _STATUS_SHARING
     _STATUS_SHARING = True
@@ -183,18 +185,24 @@ def _decode(bytes_value) -> str:
 
 
 def _copy_observation(observation) -> dict:
-    """观测结果浅复制（facts 数组换新；调用方改动不污染共享缓存）。"""
+    """观测结果复制（facts 数组与每条事实 dict 都换新；调用方改动不
+    污染共享缓存。十二键的值都是标量，dict 浅复制足够）。"""
     return {
         "head": observation["head"],
         "branch": observation["branch"],
-        "facts": list(observation["facts"]),
+        "facts": [dict(fact) for fact in observation["facts"]],
         "observed_at": observation["observed_at"],
     }
 
 
-def _cache_key(repo_root) -> str:
-    """共享观测缓存键：normcase 后的规范化绝对仓库根。"""
-    return os.path.normcase(os.path.abspath(str(repo_root)))
+def _cache_key(repo_root, base_head) -> "tuple":
+    """共享观测缓存键：(normcase 后的规范化绝对仓库根, base_head)。
+
+    base_head 参与键（None 与各对象号各自成键）：无基线调用与各基线
+    调用各观测一次——否则先发生的无基线调用会把已提交的越界改动对
+    后续 base 基线观测隐藏（committed 层缺失）。
+    """
+    return (os.path.normcase(os.path.abspath(str(repo_root))), base_head)
 
 
 # —— porcelain v2 -z / diff --raw -z 解析 ——
@@ -219,8 +227,9 @@ def _parse_status_v2(text):
 
     返回 (changed, untracked)：changed 为路径列表（rename / copy 只收
     新路径；源路径由各层 diff --raw 侧记录为 orig_path）；untracked 为
-    未跟踪路径集合。未合并冲突条目（u 记录）与子模块标志含 M / U →
-    DeliveryError，消息点名路径。
+    未跟踪路径集合。未合并冲突条目（u 记录）、子模块标志含 M / U、
+    带尾斜杠的未跟踪路径（嵌套 Git 仓库）→ DeliveryError，消息点名
+    路径。
     """
     entries = text.split("\0")
     changed = []
@@ -270,6 +279,15 @@ def _parse_status_v2(text):
             if len(parts) != 2 or parts[1] == "":
                 raise DeliveryError(
                     "unsupported git status record: %r" % (entry,))
+            if parts[1].endswith("/"):
+                # 含 .git 的未跟踪目录（嵌套 Git 仓库）：hash-object 读
+                # 目录必败且只能报 git 原始错误——在此明确阻塞并给出处
+                # 置指引，不静默忽略
+                raise DeliveryError(
+                    "untracked nested git repository is not supported by"
+                    " delivery observation (path=%r); remove it, add it to"
+                    " .gitignore, or convert it to a submodule and retry"
+                    % (parts[1],))
             untracked.add(parts[1])
         elif entry.startswith("! "):
             # 被忽略条目（仅 --ignored 才出现；防御性跳过）
@@ -381,15 +399,82 @@ def _symlink_target(repo_root, path) -> str:
                 % (path, repo_root, exc)) from exc
 
 
-def _type_and_target(repo_root, path, index_mode, worktree_mode):
-    """type / target 判定：index 或 worktree 侧 mode 为 120000 →
-    symlink（target 记链接目标）；160000 → gitlink；其余 file
-    （target 为 None）。"""
+def _type_and_target(head_mode, index_mode, worktree_mode,
+                     head_oid, index_oid):
+    """type 判定与 symlink 目标来源选择（本函数不读文件系统、不发起
+    git 调用；实际取值延后，见 _observe_impl 的目标落值步骤）。
+
+    type：index 或 worktree 侧 mode 120000 → symlink；任一 160000 →
+    gitlink；否则 file（type 只由 index / worktree 侧决定，现状不变）。
+
+    target 来源按优先级取第一个可得者，随 (ftype, source) 返回：
+      - ("fs",)：worktree 侧是 symlink → 读工作区文件系统（不支持
+        symlink 的文件系统上回退读文件文本，见 _symlink_target）；
+      - ("blob", oid)：worktree 侧不是 symlink 时，index 侧是 symlink →
+        index 侧对象号的 blob 内容；否则 HEAD 侧是 symlink → HEAD 侧
+        对象号的 blob 内容（一次 cat-file --batch 批量取，只读）；
+      - None：两侧都不是 symlink（target 为 None）。
+    """
     if index_mode == "120000" or worktree_mode == "120000":
-        return "symlink", _symlink_target(repo_root, path)
+        if worktree_mode == "120000":
+            return "symlink", ("fs",)
+        return "symlink", ("blob", index_oid)
+    if head_mode == "120000":
+        # 仅 HEAD 侧是 symlink（type 仍按现状口径为 file）：target 取
+        # HEAD 侧对象号的 blob 内容
+        return "file", ("blob", head_oid)
     if index_mode == "160000" or worktree_mode == "160000":
         return "gitlink", None
     return "file", None
+
+
+def _fetch_blob_texts(repo_root, oids) -> dict:
+    """一次 git cat-file --batch 批量取对象内容（只读，无 -w）。
+
+    stdin 逐行喂对象号（去重保序，None 跳过），输出按 --batch 格式逐
+    条解析：<oid> SP <type> SP <size> NUL <content> LF。缺失 / 歧义对
+    象、类型非 blob、输出截断 → DeliveryError。返回 {请求对象号: 文本}。
+    """
+    ordered = []
+    seen = set()
+    for oid in oids:
+        if oid is not None and oid not in seen:
+            seen.add(oid)
+            ordered.append(oid)
+    if not ordered:
+        return {}
+    payload = "".join(oid + "\n" for oid in ordered).encode("utf-8")
+    stdout = _run_git(repo_root, ["cat-file", "--batch"],
+                      "cat-file --batch", input_bytes=payload)
+    results = {}
+    pos = 0
+    for oid in ordered:
+        newline = stdout.find(b"\n", pos)
+        if newline < 0:
+            raise DeliveryError(
+                "git cat-file --batch output truncated (repo=%s)"
+                % (repo_root,))
+        header = _decode(stdout[pos:newline])
+        fields = header.split(" ")
+        if len(fields) != 3 or fields[1] != "blob":
+            raise DeliveryError(
+                "git cat-file --batch: expected a blob object for %s,"
+                " got %r (repo=%s)" % (oid, header, repo_root))
+        try:
+            size = int(fields[2])
+        except ValueError as exc:
+            raise DeliveryError(
+                "unsupported git cat-file --batch record for %s (repo=%s)"
+                % (oid, repo_root)) from exc
+        start = newline + 1
+        end = start + size
+        if end > len(stdout) or stdout[end:end + 1] != b"\n":
+            raise DeliveryError(
+                "git cat-file --batch output truncated for %s (repo=%s)"
+                % (oid, repo_root))
+        results[oid] = _decode(stdout[start:end])
+        pos = end + 1
+    return results
 
 
 def _hash_paths(repo_root, paths) -> dict:
@@ -431,21 +516,21 @@ def observe(repo_root, base_head=None) -> dict:
     对象号用一次 hash-object --stdin-paths（无 -w）批量求真。
 
     错误（DeliveryError，明确阻塞不静默）：非 git 目录、未合并冲突、
-    子模块标志含 M / U（内容无法用对象号表达）、子模块指针移动的工
-    作区侧对象号不可得（hash-object 读目录失败）、git 失败 / 超时、
-    预算耗尽。
+    未跟踪嵌套 Git 仓库（带尾斜杠的未跟踪路径）、子模块标志含 M / U
+    （内容无法用对象号表达）、子模块指针移动的工作区侧对象号不可得
+    （hash-object 读目录失败）、git 失败 / 超时、预算耗尽。
 
-    观测共享：begin_status_sharing() 开启后同根复用整段缓存结果，键
-    为 normcase(abspath(root))，base_head 不参与缓存键。
+    观测共享：begin_status_sharing() 开启后「仓库根 + base_head」相同
+    的调用复用整段缓存结果，键为 (normcase(abspath(root)), base_head)。
     """
     if _STATUS_SHARING:
-        key = _cache_key(repo_root)
+        key = _cache_key(repo_root, base_head)
         cached = _SHARED_OBSERVATION.get(key)
         if cached is not None:
             return _copy_observation(cached)
     result = _observe_impl(repo_root, base_head)
     if _STATUS_SHARING:
-        _SHARED_OBSERVATION[_cache_key(repo_root)] = result
+        _SHARED_OBSERVATION[_cache_key(repo_root, base_head)] = result
         return _copy_observation(result)
     return result
 
@@ -465,6 +550,10 @@ def _observe_impl(repo_root, base_head):
         root, ["status", "--porcelain=v2", "-z", "--untracked-files=all"],
         "status --porcelain=v2")))
     facts = []
+    # symlink 目标来源待落值清单：(fact dict, source)。blob 类来源延后
+    # 到目标落值步骤用一次 cat-file --batch 批量取（一次观测最多一次
+    # 这样的调用，没有需要取的对象号时不发起）
+    pending = []
     # 步骤 3：committed 层（仅当 base_head 给出、head 非 None 且两者不同）
     if base_head is not None and head is not None and base_head != head:
         raw = _decode(_run_git(
@@ -474,13 +563,18 @@ def _observe_impl(repo_root, base_head):
             "diff --raw (committed layer)"))
         for (src_mode, dst_mode, src_oid, dst_oid, status, path,
                 orig_path) in _parse_raw_diff(raw, "committed"):
+            head_mode = _normal_mode(src_mode)
+            head_oid = _normal_oid(src_oid)
             index_mode = _normal_mode(dst_mode)
             index_oid = _normal_oid(dst_oid)
-            ftype, target = _type_and_target(root, path, index_mode, None)
-            facts.append(_fact(
+            ftype, source = _type_and_target(
+                head_mode, index_mode, None, head_oid, index_oid)
+            fact = _fact(
                 path, "committed", status, orig_path,
-                _normal_mode(src_mode), _normal_oid(src_oid),
-                index_mode, index_oid, None, None, ftype, target))
+                head_mode, head_oid, index_mode, index_oid,
+                None, None, ftype, None)
+            facts.append(fact)
+            pending.append((fact, source))
     # 步骤 4：index 层（HEAD → index；unborn 仓库与空树比较）
     cached_args = ["diff", "--cached", "--raw", "-z", "--full-index",
                    "--no-abbrev", "--find-renames"]
@@ -494,11 +588,14 @@ def _observe_impl(repo_root, base_head):
         head_oid = _normal_oid(src_oid)
         index_mode = _normal_mode(dst_mode)
         index_oid = _normal_oid(dst_oid)
-        ftype, target = _type_and_target(root, path, index_mode, None)
-        facts.append(_fact(
+        ftype, source = _type_and_target(
+            head_mode, index_mode, None, head_oid, index_oid)
+        fact = _fact(
             path, "index", status, orig_path,
             head_mode, head_oid, index_mode, index_oid,
-            None, None, ftype, target))
+            None, None, ftype, None)
+        facts.append(fact)
+        pending.append((fact, source))
     # 步骤 5：worktree 层（index → 工作区）；全零工作区侧对象号先收集，
     # 稍后用一次 hash-object --stdin-paths 批量求真（D 条目与符号链接
     # 除外：前者的工作区侧不适用，后者对象号恒 None、target 记链接目标；
@@ -521,10 +618,11 @@ def _observe_impl(repo_root, base_head):
             worktree_oid = None
         elif worktree_oid is None:
             hash_paths.append(path)
-        ftype, target = _type_and_target(root, path, index_mode, worktree_mode)
+        ftype, source = _type_and_target(
+            None, index_mode, worktree_mode, None, index_oid)
         prepared_worktree.append((path, status, orig_path, index_mode,
                                   index_oid, worktree_mode, worktree_oid,
-                                  ftype, target))
+                                  ftype, source))
     # 步骤 6：untracked 层（lstat 定 mode / type；常规文件进 hash 批）
     prepared_untracked = []
     for path in sorted(untracked):
@@ -554,7 +652,7 @@ def _observe_impl(repo_root, base_head):
     # 一次批量 hash-object（不带 -w）覆盖 worktree + untracked 两层
     oids = _hash_paths(root, hash_paths)
     for (path, status, orig_path, index_mode, index_oid, worktree_mode,
-            worktree_oid, ftype, target) in prepared_worktree:
+            worktree_oid, ftype, source) in prepared_worktree:
         if worktree_mode is not None and worktree_mode != "120000" \
                 and worktree_oid is None:
             if path not in oids:
@@ -562,10 +660,12 @@ def _observe_impl(repo_root, base_head):
                     "git hash-object returned no oid for %r (repo=%s)"
                     % (path, root))
             worktree_oid = oids[path]
-        facts.append(_fact(
+        fact = _fact(
             path, "worktree", status, orig_path,
             None, None, index_mode, index_oid,
-            worktree_mode, worktree_oid, ftype, target))
+            worktree_mode, worktree_oid, ftype, None)
+        facts.append(fact)
+        pending.append((fact, source))
     for (path, mode, ftype, target) in prepared_untracked:
         if ftype == "file":
             if path not in oids:
@@ -578,6 +678,22 @@ def _observe_impl(repo_root, base_head):
         facts.append(_fact(
             path, "untracked", "?", None,
             None, None, None, None, mode, oid, ftype, target))
+    # 目标落值：blob 类来源一次 cat-file --batch 批量取（只读，无 -w），
+    # fs 类来源读工作区文件系统；source None 的记录 target 保持 None
+    blob_oids = [source[1] for _fact, source in pending
+                 if source is not None and source[0] == "blob"]
+    blobs = _fetch_blob_texts(root, blob_oids)
+    for fact, source in pending:
+        if source is None:
+            continue
+        if source[0] == "fs":
+            fact["target"] = _symlink_target(root, fact["path"])
+        else:
+            if source[1] not in blobs:
+                raise DeliveryError(
+                    "git cat-file returned no blob for %r (repo=%s)"
+                    % (source[1], root))
+            fact["target"] = blobs[source[1]]
     # facts 按 (path, layer) 排序；observed_at 为 UTC ISO8601 毫秒
     # `.glm-conductor` 目录自身及其下路径一律不出现在 facts（编排器
     # 自身账本，不属于用户仓库改动；与 git_touched_files 豁免同口径）

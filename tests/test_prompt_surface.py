@@ -43,7 +43,8 @@ LINE_LIMITS = (
     ("agents/conductor-scout.md", 80),
 )
 
-# CLI 调用写法扫描面:三个技能文件 + run.md(规格 §8 第 4 条)
+# CLI 调用写法扫描面:三个技能文件 + commands/run.md + commands/glm-conductor.md
+# (v3.2 的入口;run.md / status.md 待 B12 删除)
 CLI_SCAN_FILES = (
     "skills/conductor/SKILL.md",
     "skills/conductor/references/contracts.md",
