@@ -28,7 +28,30 @@ ACTION_RESUME_CANDIDATE = "resume_candidate"
 ACTION_WAITING_USER = "waiting_user"
 ACTION_BUDGET_EXHAUSTED = "budget_exhausted"
 
-# 单次后台睡眠的上限：超过它（例如只剩 weekly 窗口的 reset）不武装
+# 续跑再武装的拒绝原因码（单一出处）：arm_instruction 的 none 原因
+# 与 plan_wake 的 peak_unresolved 标记共用这套词汇
+ARM_REASONS = (
+    "terminal",
+    "waiting_user",
+    "manual",
+    "budget_zero",
+    "budget_exhausted",
+    "no_reset_at",
+    "reset_too_far",
+    "peak_window_unresolved",
+)
+(REASON_TERMINAL, REASON_WAITING_USER, REASON_MANUAL, REASON_BUDGET_ZERO,
+ REASON_BUDGET_EXHAUSTED, REASON_NO_RESET_AT, REASON_RESET_TOO_FAR,
+ REASON_PEAK_WINDOW_UNRESOLVED) = ARM_REASONS
+
+# plan_wake 判定「无法推出高峰」时的标记键：恰一键
+# {PEAK_UNRESOLVED_KEY: True}；arm_instruction 据此转译为
+# REASON_PEAK_WINDOW_UNRESOLVED
+PEAK_UNRESOLVED_KEY = "peak_unresolved"
+
+# 到额度重置的距离上限（高峰推迟不计入）：超过它（例如只剩 weekly
+# 窗口的 reset）不武装；推迟后的睡眠另有 MAX_WAKE_DELAY_WITH_PEAK_
+# SECONDS 这个绝对上限
 MAX_WAKE_DELAY_SECONDS = 21600  # 6 小时
 
 # 高峰推迟可以把单次后台睡眠拉长到六小时以上（六小时上限按「到重置
@@ -122,22 +145,28 @@ def peak_end(moment, peak_days, peak_windows):
 
 def shift_out_of_peak(moment, peak_days, peak_windows,
                       grace_minutes) -> "tuple":
-    """把 moment 推出高峰窗口 → (新 moment, skipped)。
+    """把 moment 推出高峰窗口 → (新 moment, skipped, unresolved)。
 
     循环至多 len(peak_windows) + 1 次：end = peak_end(...)，为 None
     即停；否则 moment = end + grace_minutes 分钟、skipped = True
     （相邻窗口被连续跳过——窗口切换经同一循环吸收；上限取窗口数
-    + 1，恰够把落在最坏相邻窗口链上的唤醒一路推出所有窗口）。
-    moment 恒为 aware datetime。
+    + 1，恰够把落在最坏相邻窗口链上的唤醒一路推出所有窗口）。循环
+    走完后若 peak_end(...) 仍非 None（窗口之间只隔一个宽限分钟数、
+    或 peak_days 覆盖全周时会发生）→ 无法推出高峰：unresolved 为
+    True，moment 是仍落在窗口内的时刻，调用方不得当作可武装时刻
+    使用。moment 恒为 aware datetime。
     """
     skipped = False
+    unresolved = False
     for _ in range(len(peak_windows) + 1):
         end = peak_end(moment, peak_days, peak_windows)
         if end is None:
-            return moment, skipped
+            return moment, skipped, unresolved
         moment = end + timedelta(minutes=grace_minutes)
         skipped = True
-    return moment, skipped
+    if peak_end(moment, peak_days, peak_windows) is not None:
+        unresolved = True
+    return moment, skipped, unresolved
 
 
 def plan_wake(now, reset_at, grace_minutes, peak=None) -> "dict | None":
@@ -155,7 +184,10 @@ def plan_wake(now, reset_at, grace_minutes, peak=None) -> "dict | None":
     分钟，返回 dict 增加 "skipped_peak"（bool）与
     "reset_delay_seconds"（推迟前的唤醒时刻到 now 的秒数，整秒上
     取整、至少 1——六小时上限按这个「到重置的距离」判定，推迟
-    不计入）。
+    不计入）。推迟循环耗尽后时刻仍落在某个高峰窗口内（窗口之间
+    只隔一个宽限分钟数、或 peak_days 覆盖全周的病态配置）→ 无法
+    推出高峰：返回恰一键 {"peak_unresolved": True}（仍不返回
+    None——None 已经表示「没有可规划的唤醒」）。
     """
     if not isinstance(now, datetime):
         raise ValueError(
@@ -176,9 +208,11 @@ def plan_wake(now, reset_at, grace_minutes, peak=None) -> "dict | None":
     skipped_peak = False
     if peak_on:
         pre_shift_wake_at = wake_at
-        wake_at, skipped_peak = shift_out_of_peak(
+        wake_at, skipped_peak, peak_unresolved = shift_out_of_peak(
             wake_at, peak.get("peak_days"), peak.get("peak_windows"),
             grace_minutes)
+        if peak_unresolved:
+            return {PEAK_UNRESOLVED_KEY: True}
     seconds = (wake_at - now).total_seconds()
     delay_seconds = max(int(math.ceil(seconds)), 1)
     result = {
@@ -257,11 +291,14 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root,
       5. count >= max → "budget_exhausted"；
       6. plan_wake(now, reset_at, grace_minutes, peak=peak) 为 None →
          "no_reset_at"；
-      7. reset_delay = planned.get("reset_delay_seconds",
+      7. planned 带 peak_unresolved 标记（推迟循环耗尽后时刻仍落在
+         某个高峰窗口内——窗口之间只隔一个宽限分钟数、或 peak_days
+         覆盖全周的病态配置）→ "peak_window_unresolved"；
+      8. reset_delay = planned.get("reset_delay_seconds",
          planned["delay_seconds"])；reset_delay > MAX_WAKE_DELAY_
          SECONDS → "reset_too_far"（六小时上限按「到重置的距离」判
          定——高峰推迟不计入）；
-      8. planned["delay_seconds"] > MAX_WAKE_DELAY_WITH_PEAK_SECONDS
+      9. planned["delay_seconds"] > MAX_WAKE_DELAY_WITH_PEAK_SECONDS
          → 同样 "reset_too_far"（推迟后的睡眠另设三十小时绝对上限，
          只在病态的窗口配置下触发）。
     否则返回后台睡眠载体对象（action="background"）：
@@ -283,23 +320,25 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root,
         count = resume_block.get("count", 0)
         max_resumes = resume_block.get("max", 0)
     if status in TERMINAL_STATUSES:
-        return {"action": "none", "reason": "terminal"}
+        return {"action": "none", "reason": REASON_TERMINAL}
     if status == "waiting_user":
-        return {"action": "none", "reason": "waiting_user"}
+        return {"action": "none", "reason": REASON_WAITING_USER}
     if mode != "auto":
-        return {"action": "none", "reason": "manual"}
+        return {"action": "none", "reason": REASON_MANUAL}
     if max_resumes <= 0:
-        return {"action": "none", "reason": "budget_zero"}
+        return {"action": "none", "reason": REASON_BUDGET_ZERO}
     if count >= max_resumes:
-        return {"action": "none", "reason": "budget_exhausted"}
+        return {"action": "none", "reason": REASON_BUDGET_EXHAUSTED}
     planned = plan_wake(now, reset_at, grace_minutes, peak=peak)
     if planned is None:
-        return {"action": "none", "reason": "no_reset_at"}
+        return {"action": "none", "reason": REASON_NO_RESET_AT}
+    if planned.get(PEAK_UNRESOLVED_KEY):
+        return {"action": "none", "reason": REASON_PEAK_WINDOW_UNRESOLVED}
     reset_delay = planned.get("reset_delay_seconds", planned["delay_seconds"])
     if reset_delay > MAX_WAKE_DELAY_SECONDS:
-        return {"action": "none", "reason": "reset_too_far"}
+        return {"action": "none", "reason": REASON_RESET_TOO_FAR}
     if planned["delay_seconds"] > MAX_WAKE_DELAY_WITH_PEAK_SECONDS:
-        return {"action": "none", "reason": "reset_too_far"}
+        return {"action": "none", "reason": REASON_RESET_TOO_FAR}
     delay_seconds = planned["delay_seconds"]
     wake_at = planned["wake_at"]
     message = wake_message(task_id, repo_root, cli_path)

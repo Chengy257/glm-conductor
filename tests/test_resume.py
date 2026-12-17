@@ -21,6 +21,7 @@ from runtime.resume import (  # noqa: E402
     ACTION_NOOP,
     ACTION_RESUME_CANDIDATE,
     ACTION_WAITING_USER,
+    ARM_REASONS,
     WAKE_MESSAGE_TEMPLATE,
     arm_instruction,
     decide,
@@ -43,6 +44,14 @@ PEAK_ON = {"skip_peak_hours": True, "peak_days": PEAK_DAYS,
            "peak_windows": PEAK_WINDOWS}
 PEAK_OFF = {"skip_peak_hours": False, "peak_days": PEAK_DAYS,
             "peak_windows": PEAK_WINDOWS}
+
+# 病态相邻窗口 + 全周高峰：两窗口之间只隔 5 分钟宽限、一周七天全为
+# 高峰，推迟循环耗尽后时刻仍落在窗口内——无法推出高峰的契约输入
+PATHOLOGICAL_PEAK = {
+    "skip_peak_hours": True,
+    "peak_days": [1, 2, 3, 4, 5, 6, 7],
+    "peak_windows": [["00:00", "13:55"], ["14:00", "23:59"]],
+}
 
 
 class ParseIsoUtcTests(unittest.TestCase):
@@ -174,34 +183,51 @@ class PeakEndTests(unittest.TestCase):
 
 
 class ShiftOutOfPeakTests(unittest.TestCase):
-    """shift_out_of_peak 推迟 + skipped 标记 / 相邻窗口连续跳过。"""
+    """shift_out_of_peak 推迟 + skipped 标记 / 相邻窗口连续跳过 /
+    无法推出高峰的 unresolved 标记。"""
 
     def test_shifts_to_window_end_plus_grace(self):
         # 星期二 15:00 UTC+8 → 18:05 UTC+8（窗口结束 + 5 分钟宽限）
-        shifted, skipped = shift_out_of_peak(
+        shifted, skipped, unresolved = shift_out_of_peak(
             datetime(2026, 9, 1, 7, 0, tzinfo=timezone.utc),
             PEAK_DAYS, PEAK_WINDOWS, 5)
         self.assertTrue(skipped)
+        self.assertFalse(unresolved)
         self.assertEqual(shifted,
                          datetime(2026, 9, 1, 10, 5, tzinfo=timezone.utc))
 
     def test_outside_peak_unchanged(self):
         moment = datetime(2026, 9, 1, 11, 0, tzinfo=timezone.utc)
-        shifted, skipped = shift_out_of_peak(
+        shifted, skipped, unresolved = shift_out_of_peak(
             moment, PEAK_DAYS, PEAK_WINDOWS, 5)
         self.assertFalse(skipped)
+        self.assertFalse(unresolved)
         self.assertEqual(shifted, moment)
 
     def test_adjacent_windows_skipped_consecutively(self):
         # 13:30 UTC+8 落在第一窗口 → 15:05 落在相邻第二窗口 → 18:05
         # 出窗；两次推迟经同一循环连续吸收，skipped 仍为 True
-        shifted, skipped = shift_out_of_peak(
+        shifted, skipped, unresolved = shift_out_of_peak(
             datetime(2026, 9, 1, 5, 30, tzinfo=timezone.utc),
             PEAK_DAYS,
             [["13:00", "15:00"], ["15:00", "18:00"]], 5)
         self.assertTrue(skipped)
+        self.assertFalse(unresolved)
         self.assertEqual(shifted,
                          datetime(2026, 9, 1, 10, 5, tzinfo=timezone.utc))
+
+    def test_unresolved_when_windows_chain_cannot_exit(self):
+        # 病态相邻窗口（两窗口间只隔 5 分钟宽限）+ 全周高峰：正午
+        # （12:00 UTC+8）经三次推迟仍在窗口内 → (时刻, True, True)，
+        # 调用方据此识别为未解决
+        shifted, skipped, unresolved = shift_out_of_peak(
+            datetime(2026, 9, 1, 4, 0, tzinfo=timezone.utc),
+            PATHOLOGICAL_PEAK["peak_days"],
+            PATHOLOGICAL_PEAK["peak_windows"], 5)
+        self.assertTrue(skipped)
+        self.assertTrue(unresolved)
+        self.assertEqual(shifted,
+                         datetime(2026, 9, 2, 6, 0, tzinfo=timezone.utc))
 
 
 class PlanWakePeakTests(unittest.TestCase):
@@ -242,6 +268,14 @@ class PlanWakePeakTests(unittest.TestCase):
             "wake_at": "2026-09-01T10:10:30.000Z",
             "skipped_peak": False,
             "reset_delay_seconds": 630})
+
+    def test_unresolvable_windows_return_peak_unresolved(self):
+        # 病态相邻窗口 + 全周高峰：推迟循环耗尽后仍落在窗口内 →
+        # 恰一键 {"peak_unresolved": True}（仍不返回 None）
+        result = plan_wake(datetime(2026, 9, 1, 3, 30, tzinfo=timezone.utc),
+                           "2026-09-01T03:55:00Z", 5,
+                           peak=PATHOLOGICAL_PEAK)
+        self.assertEqual(result, {"peak_unresolved": True})
 
     def test_expired_reset_still_none(self):
         self.assertIsNone(
@@ -464,32 +498,76 @@ class ArmInstructionPeakTests(unittest.TestCase):
         self.assertEqual(result,
                          {"action": "none", "reason": "reset_too_far"})
 
-    def test_reset_too_far_absolute_cap_pathological_windows(self):
-        # 病态窗口：[["00:00", "23:59"]]、七天全高峰 → 推迟循环把唤醒
-        # 推到两天后的 00:04（UTC+8），最终延迟 30 小时 4 分（108240 s）
-        # > 三十小时绝对上限 → reset_too_far（推迟前距离仅 360 s，
-        # 六小时闸放行——证明绝对上限独立生效）
-        pathological = {
+    def test_reset_too_far_absolute_cap_after_resolved_shift(self):
+        # 三十小时绝对上限独立生效：单窗口 [22:00, 23:50]（全周高峰）
+        # + 宽限 15 分钟——推迟后的唤醒落在次日 00:05（窗口外，推迟
+        # 成功），delay 111870 s > 108000，而推迟前距离仅 21570 s（六
+        # 小时闸放行）→ 仍报 reset_too_far
+        absolute_cap_peak = {
             "skip_peak_hours": True,
             "peak_days": [1, 2, 3, 4, 5, 6, 7],
-            "peak_windows": [["00:00", "23:59"]],
+            "peak_windows": [["22:00", "23:50"]],
         }
         result = arm_instruction(**_arm({
-            "reset_at": "2026-09-01T10:01:00Z",
-            "peak": pathological,
+            "now": datetime(2026, 8, 31, 9, 0, 30, tzinfo=timezone.utc),
+            "reset_at": "2026-09-01T14:45:00Z",
+            "grace_minutes": 15,
+            "peak": absolute_cap_peak,
         }))
         self.assertEqual(result,
                          {"action": "none", "reason": "reset_too_far"})
+
+    def test_peak_window_unresolved_declines_arm(self):
+        # 病态相邻窗口 + 全周高峰：推迟循环耗尽后仍落在窗口内 →
+        # 不武装，报 peak_window_unresolved；即便推迟前的「到重置的
+        # 距离」也超六小时（reset_too_far 的条件同时成立），仍报
+        # peak_window_unresolved——该判定排在 reset_too_far 两步之前
+        result = arm_instruction(**_arm({
+            "now": datetime(2026, 8, 31, 21, 55, tzinfo=timezone.utc),
+            "reset_at": "2026-09-01T03:55:00Z",
+            "peak": PATHOLOGICAL_PEAK,
+        }))
+        self.assertEqual(result,
+                         {"action": "none",
+                          "reason": "peak_window_unresolved"})
+
+    def test_all_decline_reasons_belong_to_arm_reasons(self):
+        # 全部拒绝路径的 reason 都属于 ARM_REASONS（原因码单一出处）
+        cases = [
+            ({"status": "completed"}, PEAK_ON),
+            ({"status": "waiting_user"}, PEAK_ON),
+            ({"resume_block": None}, PEAK_ON),
+            ({"resume_block": {"mode": "auto", "count": 0, "max": 0}},
+             PEAK_ON),
+            ({"resume_block": {"mode": "auto", "count": 3, "max": 3}},
+             PEAK_ON),
+            ({"reset_at": None}, PEAK_ON),
+            ({"reset_at": "2026-09-01T16:06:00Z"}, PEAK_ON),
+        ]
+        for overrides, peak in cases:
+            result = arm_instruction(**_arm(dict(overrides, peak=peak)))
+            self.assertEqual(result["action"], "none")
+            self.assertIn(result["reason"], ARM_REASONS)
+        # 第 8 条拒绝路径：病态窗口 → peak_window_unresolved
+        result = arm_instruction(**_arm({
+            "now": datetime(2026, 9, 1, 3, 30, tzinfo=timezone.utc),
+            "reset_at": "2026-09-01T03:55:00Z",
+            "peak": PATHOLOGICAL_PEAK,
+        }))
+        self.assertEqual(result["action"], "none")
+        self.assertEqual(result["reason"], "peak_window_unresolved")
+        self.assertIn("peak_window_unresolved", ARM_REASONS)
 
     def test_nine_adjacent_windows_all_skipped(self):
         # 首尾相接的 9 个窗口被连续跳过：循环上限 len(windows) + 1
         # 恰够吸收整条链，结果落在所有窗口之外（18:05 UTC+8 = 10:05Z）
         windows = [["%02d:00" % hour, "%02d:00" % (hour + 2)]
                    for hour in range(0, 18, 2)]
-        shifted, skipped = shift_out_of_peak(
+        shifted, skipped, unresolved = shift_out_of_peak(
             datetime(2026, 8, 31, 16, 30, tzinfo=timezone.utc),
             [1, 2, 3, 4, 5, 6, 7], windows, 5)
         self.assertTrue(skipped)
+        self.assertFalse(unresolved)
         self.assertEqual(shifted,
                          datetime(2026, 9, 1, 10, 5, tzinfo=timezone.utc))
 
