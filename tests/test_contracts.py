@@ -79,6 +79,9 @@ AGENT_REF_RE = re.compile(r"(?<!/)glm-conductor:([A-Za-z0-9_][A-Za-z0-9_-]*)")
 # glm-reviewer 不得含 model 键（跟随会话模型——v3 P1-E §5.2）
 REVIEWER_NO_MODEL = "glm-reviewer"
 
+# 版本号口径：X.Y.Z（CHANGELOG 标题与 README 徽章同款）
+VERSION_NUMBER_RE = re.compile(r"\d+\.\d+\.\d+")
+
 
 def _parse_frontmatter(text):
     """读 .md 文件的 `--- ... ---` frontmatter → dict（无 frontmatter
@@ -122,6 +125,37 @@ class ManifestContractTest(unittest.TestCase):
         entry = self.marketplace["plugins"][0]
         self.assertEqual(entry["version"], self.plugin["version"])
         self.assertEqual(self.plugin["name"], "glm-conductor")
+        # 双清单版本必须同时等于 CHANGELOG.md 第一个 `## ` 标题中的
+        # 版本号和 README.md 第一个版本徽章 version-<X.Y.Z> 的版本号
+        # （终审修复第二轮·块 D）
+        self.assertEqual(
+            entry["version"], self._changelog_first_heading_version(),
+            "清单版本应与 CHANGELOG.md 第一个 `## ` 标题的版本一致")
+        self.assertEqual(
+            entry["version"], self._readme_version_badge(),
+            "清单版本应与 README.md 第一个版本徽章 version-<X.Y.Z> 一致")
+
+    def _changelog_first_heading_version(self):
+        """CHANGELOG.md 第一个 `## ` 标题中的版本号。"""
+        with io.open(str(REPO_ROOT / "CHANGELOG.md"),
+                     encoding="utf-8") as fh:
+            for line in fh:
+                if not line.startswith("## "):
+                    continue
+                match = VERSION_NUMBER_RE.search(line)
+                if match is None:
+                    self.fail("CHANGELOG.md 第一个 `## ` 标题缺少版本号：%r"
+                              % line)
+                return match.group(0)
+        self.fail("CHANGELOG.md 没有 `## ` 标题")
+
+    def _readme_version_badge(self):
+        """README.md 第一个版本徽章 version-<X.Y.Z> 的版本号。"""
+        with io.open(str(REPO_ROOT / "README.md"), encoding="utf-8") as fh:
+            match = re.search(r"version-(\d+\.\d+\.\d+)", fh.read())
+        if match is None:
+            self.fail("README.md 没有 version-<X.Y.Z> 版本徽章")
+        return match.group(1)
 
 
 class HooksJsonContractTest(unittest.TestCase):

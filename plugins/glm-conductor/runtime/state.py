@@ -93,8 +93,9 @@ TERMINAL_STATUSES = ("completed", "cancelled", "failed")
 ASSURE_LEVELS = ("standard", "strict")
 # 任务级 validation.status 词汇
 VALIDATION_STATUSES = ("passed", "failed")
-# 任务级 review.verdict 词汇
-REVIEW_VERDICTS = ("ship", "fix-first", "rethink")
+# 任务级 review.verdict 词汇（pending = 终审进行中——主会话已派出审
+# 查者、正等待其裁决；Stop 完成守卫凭它放行回合）
+REVIEW_VERDICTS = ("ship", "fix-first", "rethink", "pending")
 # workflow_runs 条目 kind 词汇（implement 实施 / fix 修复）
 RUN_KINDS = ("implement", "fix")
 # resume.mode 词汇（manual 缺省 / auto 显式授权自动唤醒恢复）
@@ -321,7 +322,7 @@ def _validate_review(review) -> "list[str]":
     """校验任务级 review 记录（v3：恰五键闭合形状）。
 
     恰含五键：reviewer（None 或非空 str）/ verdict（None 或 ∈
-    ship/fix-first/rethink）/ change_id（None 或非空 str）/
+    ship/fix-first/rethink/pending）/ change_id（None 或非空 str）/
     findings（None 或非空 str）/ round（None 或 int >= 0，bool 不算）。
     """
     if not isinstance(review, dict):

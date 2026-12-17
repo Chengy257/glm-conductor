@@ -381,8 +381,11 @@ def _cmd_start(args):
 def _cmd_compile(args):
     """compile <blocks.json> --task <task_id> [--out <path>]：把块文件
     的块（仅本批）编译为确定性 TS 源（只生成源码，绝不自动执行）。
-    先在内存里校验合并与编译，全部成功才提交合并落盘并写出脚本
-    （失败零落盘，R1 §4）。"""
+    先在内存里校验合并与编译，全部成功才先写出脚本文件、再提交合并
+    落盘（写文件失败 → 退出码 1、任务零改动；校验 / 编译失败 → 退
+    出码 2、零落盘，R1 §4）。缺省输出路径带批次号（.glm-conductor/
+    workflow-<task_id>-<k>.ts，k = 任务 workflow_runs 长度 + 1）——
+    上一批还在跑的脚本文件不会被新一批覆盖。"""
     positions, flags, _multi = _parse_args(
         "compile", args,
         value_flags=("--task", "--out", "--repo"),
@@ -448,21 +451,25 @@ def _cmd_compile(args):
             ownership.OwnershipError) as exc:
         raise ValueError(messages.CLI_COMPILE_REJECTED % exc) from exc
 
-    # 6) 全部成功才提交：merged 落盘（锁内对新鲜盘面重放同一合并），
-    #    然后写出脚本文件（R1 §4 步骤 6）
+    # 6) 全部成功才写盘：先写出脚本文件（写失败 → 退出码 1，任务
+    #    零改动），再提交合并（锁内对新鲜盘面重放同一合并）——S1 §6
+    if flags.get("--out"):
+        raw_out = flags["--out"]
+    else:
+        # 缺省输出路径带批次号 k = 任务 workflow_runs 长度 + 1（第几
+        # 批）：上一批还在跑的脚本文件不会被新一批覆盖
+        batch_number = len(st.get("workflow_runs") or []) + 1
+        raw_out = str(pathlib.Path(repo) / ".glm-conductor"
+                      / ("workflow-%s-%d.ts" % (task_id, batch_number)))
+    out_path = pathlib.Path(os.path.abspath(raw_out)).resolve()
+    out_path.write_bytes(source.encode("utf-8"))
+
     def _mutate(current):
         current["blocks"] = _merge_blocks(current.get("blocks") or [],
                                           batch)
         return current
 
     state.update_task_state(repo, task_id, _mutate)
-    if flags.get("--out"):
-        raw_out = flags["--out"]
-    else:
-        raw_out = str(pathlib.Path(repo) / ".glm-conductor"
-                      / ("workflow-%s.ts" % task_id))
-    out_path = pathlib.Path(os.path.abspath(raw_out)).resolve()
-    out_path.write_bytes(source.encode("utf-8"))
 
     # 7) 输出摘要（out 恒为绝对路径、正斜杠形式——与续跑载体里的
     #    路径同一做法，R1 §4）
@@ -550,7 +557,11 @@ def _cmd_validate(args):
 
 def _cmd_review(args):
     """review <task_id> <reviewer> <verdict> [--findings <s>]：任务级
-    终审记录（max_fix_rounds 取自仓库配置）。"""
+    终审记录（max_fix_rounds 取自仓库配置）。
+
+    verdict "pending"（终审进行中登记）不允许 --findings；修复轮上
+    限停泊把 active 任务迁入 waiting_user——停泊且计时中的载体在挂
+    时错误输出附带停计时器的 stop 指令（S1 §4）。"""
     positions, flags, _multi = _parse_args(
         "review", args,
         value_flags=("--findings", "--repo"),
@@ -559,11 +570,39 @@ def _cmd_review(args):
         raise _UsageError(messages.CLI_USAGE_REVIEW)
     task_id, reviewer, verdict = positions
     repo = _resolve_repo(flags.get("--repo"))
+    # verdict "pending"（终审进行中登记）不允许 --findings（发现归最
+    # 终裁决；S1 §4）
+    if verdict == "pending" and flags.get("--findings") is not None:
+        raise ValueError(messages.CLI_REVIEW_PENDING_FINDINGS)
     cfg = config.load_config(repo)
     from runtime import task
-    st = task.record_review(repo, task_id, reviewer, verdict,
-                            findings=flags.get("--findings"),
-                            max_fix_rounds=cfg["max_fix_rounds"])
+    # 上限停泊前的载体快照：wake_state == "armed" 时读取 carrier_id。
+    # record_review 的上限停泊把 active 任务迁入 waiting_user——停泊
+    # 发生且计时中的载体在挂时，错误输出附带停计时器的 stop 指令
+    carrier_id = None
+    was_active = False
+    st_pre = state.load_state(repo, task_id)
+    if isinstance(st_pre, dict):
+        was_active = st_pre.get("status") == "active"
+        block_pre = st_pre.get("resume")
+        if isinstance(block_pre, dict) \
+                and block_pre.get("wake_state") == "armed":
+            carrier_id = block_pre.get("carrier_id")
+    try:
+        st = task.record_review(repo, task_id, reviewer, verdict,
+                                findings=flags.get("--findings"),
+                                max_fix_rounds=cfg["max_fix_rounds"])
+    except ValueError as exc:
+        # 停泊命中（active → waiting_user）且计时中的载体在挂 →
+        # 错误输出附带 stop 指令（无计时中的载体不带 wake 键）
+        st_post = state.load_state(repo, task_id)
+        if (carrier_id is not None and was_active
+                and isinstance(st_post, dict)
+                and st_post.get("status") == "waiting_user"):
+            _emit({"error": str(exc),
+                   "wake": {"action": "stop", "carrier_id": carrier_id}})
+            return 2
+        raise
     _emit({"task_id": task_id, "review": st.get("review"),
            "fix_rounds": st.get("fix_rounds")})
     return 0
@@ -572,6 +611,10 @@ def _cmd_review(args):
 def _cmd_finish(args):
     """finish <task_id> <complete|fail|cancel> [--note <s>]：终态收尾
     （任务 resume.wake_state == "armed" 时输出 stop 指令）。
+
+    complete 经 runtime.completion.evaluate 完成判定：只在完成检查全
+    部通过时成功（allow → 就地完成任务；pass / block → 退出码 2、任
+    务状态不变）；fail / cancel 不变。
 
     --note 为规格签名中的可选旗标；规格未定义其领域消费点（task 层
     的 complete / fail / cancel 不收 note），故接受但不再转发。"""
@@ -584,8 +627,42 @@ def _cmd_finish(args):
     task_id, raw_outcome = positions
     repo = _resolve_repo(flags.get("--repo"))
     from runtime import task
+
+    def _wake_of(st):
+        block = st.get("resume") if isinstance(st.get("resume"), dict) \
+            else {}
+        if block.get("wake_state") == "armed":
+            return {"action": "stop", "carrier_id": block.get("carrier_id")}
+        return {"action": "none"}
+
+    if raw_outcome == "complete":
+        # 完成判定（S1 §5）：allow = 任务已被判定模块就地完成；
+        # pass / block → 退出码 2，任务状态不变
+        from runtime import completion
+        record = completion.evaluate(repo, task_id)
+        if record.get("decision") != completion.DECISION_ALLOW:
+            reason = record.get("reason")
+            if not isinstance(reason, str) or reason == "":
+                # pass 放行（实施中 / 终审进行中）没有 block 理由——
+                # 从 detail 推导一条可操作的英文说明
+                detail = record.get("detail") if isinstance(
+                    record.get("detail"), dict) else {}
+                if detail.get("review_pending"):
+                    reason = (
+                        "the final review is in flight (verdict"
+                        " pending); wait for its result and record it"
+                        " with `review %s <reviewer> <verdict>`"
+                        % task_id)
+                else:
+                    reason = (
+                        "the implementation run is in flight; wait for"
+                        " it to report, then validate")
+            raise ValueError(messages.CLI_FINISH_NOT_READY % reason)
+        st = state.load_state(repo, task_id)
+        _emit({"task_id": task_id, "status": st.get("status"),
+               "wake": _wake_of(st)})
+        return 0
     finishers = {
-        "complete": task.complete,
         "fail": task.fail,
         "cancel": task.cancel,
     }
@@ -593,12 +670,8 @@ def _cmd_finish(args):
     if finisher is None:
         raise ValueError(messages.CLI_FINISH_OUTCOME_INVALID % (raw_outcome,))
     st = finisher(repo, task_id)
-    block = st.get("resume") if isinstance(st.get("resume"), dict) else {}
-    if block.get("wake_state") == "armed":
-        wake = {"action": "stop", "carrier_id": block.get("carrier_id")}
-    else:
-        wake = {"action": "none"}
-    _emit({"task_id": task_id, "status": st.get("status"), "wake": wake})
+    _emit({"task_id": task_id, "status": st.get("status"),
+           "wake": _wake_of(st)})
     return 0
 
 
@@ -671,10 +744,13 @@ def _cmd_status(args):
 
 def _cmd_wake(args):
     """wake <task_id> [--resume | --wait | --armed <id> --wake-at <iso>]：
-    四种互斥形态——只读判定（无标志）/ 置 waiting_user（--wait；计时
-    中的载体一并清理并输出 stop 指令，R1 §3）/ 统一继续入口（--resume；
-    waiting_user 的「继续」不消耗自动预算，配置先于一切写盘，R1 §1）/
-    武装回执登记（--armed + --wake-at）。"""
+    四种互斥形态——只读判定（无标志；不改动任务状态，但会刷新额度
+    窗口缓存——resolve_window 写 .glm-conductor/quota-cache.json）/
+    置 waiting_user（--wait；计时中的载体一并清理并输出 stop 指令，
+    R1 §3）/ 统一继续入口（--resume；waiting_user 的「继续」不消耗
+    自动预算、配置先于一切写盘，active 的 auto 任务预算用完时停泊进
+    waiting_user 并给出停计时器的 stop 指令，R1 §1 / S1 §3）/ 武装
+    回执登记（--armed + --wake-at）。"""
     positions, flags, _multi = _parse_args(
         "wake", args,
         value_flags=("--armed", "--wake-at", "--repo"),
@@ -741,6 +817,28 @@ def _cmd_wake(args):
         if status == "waiting_user":
             # 2) 用户的「继续」不消耗自动预算：只转回 active，不计数
             st = task.set_status(repo, task_id, "active")
+        elif mode == "auto" and count >= mx:
+            # 3) active 的 auto 任务预算用完 ≠ 已停下等用户：停泊进
+            #    waiting_user（task.set_status 事务内清掉计时中的载
+            #    体）；停泊前 wake_state == "armed" → 附带停计时器的
+            #    stop 指令；本分支不调用 arm_instruction（S1 §3）
+            carrier_id = None
+            if block.get("wake_state") == "armed":
+                carrier_id = block.get("carrier_id")
+            st = task.set_status(repo, task_id, "waiting_user")
+            payload = {
+                "task_id": task_id,
+                "action": "budget_exhausted",
+                "status": st.get("status"),
+                "count": count,
+                "max": mx,
+                "rearm": {"action": "none", "reason": "budget_exhausted"},
+            }
+            if carrier_id is not None:
+                payload["wake"] = {
+                    "action": "stop", "carrier_id": carrier_id}
+            _emit(payload)
+            return 0
         elif mode == "auto" and count < mx:
             # 3) 唤醒回合里的自动续跑才计数
             st = task.record_wake_resumed(repo, task_id)
@@ -767,11 +865,12 @@ def _cmd_wake(args):
         })
         return 0
 
-    # 形态 1：无标志（只读判定，不写盘）。rearm 键供应用重启后丢失
-    # 后台睡眠的新会话重新武装载体：mode == "auto" 且 count < max 时
-    # 是 arm_instruction 的结果（reset_at 经 resolve_window 获取，其
-    # 余参数同 --resume），否则 none / manual 或 none / budget_
-    # exhausted；判定本身仍然不写盘。
+    # 形态 1：无标志（只读判定：不改动任务状态；会刷新额度窗口缓存
+    # ——它调用 resolve_window，后者会写 .glm-conductor/quota-cache.
+    # json）。rearm 键供应用重启后丢失后台睡眠的新会话重新武装载体：
+    # mode == "auto" 且 count < max 时是 arm_instruction 的结果
+    # （reset_at 经 resolve_window 获取，其余参数同 --resume），否则
+    # none / manual 或 none / budget_exhausted。
     st = state.load_state(repo, task_id)
     if st is None:
         raise ValueError(messages.CLI_TASK_MISSING % (task_id, repo))

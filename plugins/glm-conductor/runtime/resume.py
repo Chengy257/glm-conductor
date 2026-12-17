@@ -24,6 +24,7 @@ TERMINAL_STATUSES = ("completed", "cancelled", "failed")
 ACTION_NOOP = "noop"
 ACTION_RESUME_CANDIDATE = "resume_candidate"
 ACTION_WAITING_USER = "waiting_user"
+ACTION_BUDGET_EXHAUSTED = "budget_exhausted"
 
 # 单次后台睡眠的上限：超过它（例如只剩 weekly 窗口的 reset）不武装
 MAX_WAKE_DELAY_SECONDS = 21600  # 6 小时
@@ -131,7 +132,9 @@ def decide(status, resume_block) -> str:
       3. resume_block["mode"] != "auto"（resume_block 为 None 或非
          dict 时按 mode="manual"）→ ACTION_NOOP；
       4. count（缺省 0）< max（缺省 0）→ ACTION_RESUME_CANDIDATE；
-      5. 否则 → ACTION_WAITING_USER。
+      5. 否则（auto 且预算用完的活动任务）→ ACTION_BUDGET_EXHAUSTED
+         （进行中但预算用完 ≠ 已停下等用户——wake 链路据此把任务停
+         泊进 waiting_user 并给出停计时器的 stop 指令，S1 §3）。
     """
     mode = "manual"
     count = 0
@@ -148,7 +151,7 @@ def decide(status, resume_block) -> str:
         return ACTION_NOOP
     if count < max_resumes:
         return ACTION_RESUME_CANDIDATE
-    return ACTION_WAITING_USER
+    return ACTION_BUDGET_EXHAUSTED
 
 
 def arm_instruction(task_id, goal, status, resume_block, repo_root,

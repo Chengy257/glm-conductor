@@ -67,7 +67,7 @@ plugins/glm-conductor/
 | `fix_rounds` | fix rounds consumed so far |
 | `workflow_runs[]` | `{run_id, kind, resumed_from, recorded_at}` per launch |
 | `validation` | `{status, change_id, summary, commands, recorded_at}` |
-| `review` | `{reviewer, verdict, change_id, findings, round}` |
+| `review` | `{reviewer, verdict, change_id, findings, round}`; the verdict is `pending` while the reviewer runs, then `ship`, `fix-first` or `rethink` |
 | `resume` | `{mode, max, count, carrier_id, wake_at, armed_at, wake_state}` |
 | `worker_model` | the model the workflow runs on |
 
@@ -96,19 +96,19 @@ For every task with `status == "active"`, in this order; the first failure block
 3. **Ownership.** Every changed path must fall inside the union of the blocks' ownership.
 4. **No run.** At least one workflow run must be recorded: a task whose implementation never went through a workflow is blocked.
 5. **Acceptance.** `validation.status == "passed"` and its `change_id` equals the one computed now.
-6. **Final review.** When `final_review` is on: `review.verdict == "ship"` with a fresh `change_id`.
+6. **Final review.** When `final_review` is on: `review.verdict == "ship"` with a fresh `change_id` passes; a fresh `pending` verdict is allowed through without completing the task, because the reviewer is still running.
 
 All pass: `task.complete` runs and the turn is allowed.
 
 ## Ordering rules in the task layer
 
 - `record_review` requires a validation record, and requires that no run was launched after it: the final review can only happen after all implementation.
-- `fix-first` increments `fix_rounds`; a `fix-first` past `max_fix_rounds` is rejected and the task is parked in `waiting_user` for the user. `rethink` resets the counter.
+- `fix-first` increments `fix_rounds`; a `fix-first` past `max_fix_rounds` is rejected and the task is parked in `waiting_user` for the user. `rethink` resets the counter. `pending` records that the reviewer was dispatched: it is not a verdict, never completes the task, and lets the guard pass the turn.
 - Terminal tasks are frozen: no run, validation, review or resume is recorded on them.
 
 ## Resume carrier
 
-The host allows one automation per session for its whole lifetime, so a chain of scheduled wakes cannot work. The carrier is a background command. `conductor start` returns `{"action": "background", "delay_seconds", "wake_at", "command": "sleep N; echo '<wake line>'"}`; the main session runs the command in the background and records the background task id with `conductor wake --armed`. A quota stop ends the turn; the host-side process keeps counting; its exit wakes the session. `wake <task>` decides from the task state and the budget; `--resume` counts and returns the next command. The limit: an application restart kills the process. The session-start hook then lists the task, and the main session re-arms from the read-only decision's `rearm`. A timer that fires while the task is in `waiting_user`, or during a turn that was not interrupted, leads to no resume: `wake` answers `waiting_user`, and the main session replies with one line.
+The host allows one automation per session for its whole lifetime, so a chain of scheduled wakes cannot work. The carrier is a background command. `conductor start` returns `{"action": "background", "delay_seconds", "wake_at", "command": "sleep N; echo '<wake line>'"}`; the main session runs the command in the background and records the background task id with `conductor wake --armed`. A quota stop ends the turn; the host-side process keeps counting; its exit wakes the session. `wake <task>` decides from the task state and the budget; `--resume` counts and returns the next command. The limit: an application restart kills the process. The session-start hook then lists the task, and the main session re-arms from the read-only decision's `rearm`. A timer that fires while the task is in `waiting_user` leads to no resume: `wake` answers `waiting_user` and the main session replies with one line. One that fires during a turn that was not interrupted is answered `resume_candidate`; the main session replies with one line because nothing was interrupted.
 
 ## Workflow script
 

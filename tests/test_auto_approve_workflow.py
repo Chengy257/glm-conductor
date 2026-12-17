@@ -2,12 +2,13 @@
 # -*- coding: utf-8 -*-
 """hooks/permission_request_workflow.py v3 配置驱动免确认——全判定链回归。
 
-v3 裁定测试面（P1-H）：免确认由仓库配置键 auto_approve_workflow 驱动
-（all / path / off，缺省 all；布尔兼容 true→all、false→off；非法值视为
-该来源未提供，继续向下一个来源查找；配置文件存在但无法读取——JSON
-损坏或顶层非 JSON 对象——弃权 config_unreadable，绝不落回下一来源或
-缺省，与 CLI 对同一文件报 ConfigError 同口径），不再依赖任何任务账本
-状态——账本里不存在任何任务时放行用例依然成立（本块要修的核心问题）。
+v3 裁定测试面（P1-H，S2 收紧口径）：免确认由仓库配置键
+auto_approve_workflow 驱动（合法取值恰为字符串 "all"/"path"/"off"
+，区分大小写，缺省 all；任一配置文件存在但无法解析 / 顶层非 JSON 对
+象 / 取值不合法——含布尔——弃权 config_unreadable，绝不落回另一来源
+或缺省，与 CLI 对同一文件报 ConfigError 同口径），不再依赖任何任务账
+本状态——账本里不存在任何任务时放行用例依然成立（本块要修的核心问题
+）。
 
 harness 照旧例：子进程直调 permission_request_workflow.py + tempfile
 仓库 + tempfile home，通过 ZCODE_PROJECT_DIR 与 GLM_CONDUCTOR_HOME 注入
@@ -56,8 +57,8 @@ class HookCase(unittest.TestCase):
     # —— 配置 fixture（项目级 / 用户级 / 原始损坏文件） ——
 
     def write_project_config(self, value):
-        """写 <repo>/.glm-conductor/config.json，值原样落盘（可写布尔、
-        合法字符串、非法值——归一语义是钩子的被测行为）。"""
+        """写 <repo>/.glm-conductor/config.json，值原样落盘（可写布尔
+        、非法字符串等——取值合法性判别是钩子的被测行为）。"""
         cfg_dir = os.path.join(self.repo, ".glm-conductor")
         if not os.path.isdir(cfg_dir):
             os.makedirs(cfg_dir)
@@ -265,9 +266,9 @@ class ProjectPathModeTest(HookCase):
 
 
 class ConfigPrecedenceTest(HookCase):
-    """配置来源解析：项目优先于用户；合法文件缺键 / 键值非法视为该
-    来源未提供，落到下一来源或缺省；配置文件存在但无法读取（JSON
-    损坏 / 顶层非对象）→ 弃权 config_unreadable，绝不落回。"""
+    """配置来源解析：两个文件都读取（先项目后用户），任何一个存在但
+    有问题（无法解析 / 顶层非对象 / 取值不合法，含布尔）→ 弃权
+    config_unreadable，绝不落回；都合法时项目提供键优先于用户。"""
 
     def test_project_all_wins_over_user_path(self):
         # 项目 "all" + 用户 "path" → 项目优先：内联放行（mode=all）
@@ -329,16 +330,37 @@ class ConfigPrecedenceTest(HookCase):
             "config_unreadable",
             detail_parts=(os.path.join(self.home, "config.json"),))
 
-    def test_project_invalid_string_value_falls_through(self):
-        # 项目值 "maybe" 非法 → 视为未提供，落到用户配置 "off"
+    def test_project_invalid_string_value_abstains(self):
+        # 项目值 "maybe" 非法 → 弃权 config_unreadable（绝不落到用户
+        # 配置的 "off"，也绝不落缺省）
         self.write_project_config("maybe")
         self.write_user_config("off")
         self.assert_abstain(
-            self.run_hook(self.event_path(self.in_path())), "disabled")
+            self.run_hook(self.event_path(self.in_path())),
+            "config_unreadable")
 
-    def test_project_invalid_int_value_falls_to_default(self):
-        # 项目值 3 非法 + 用户配置缺失 → 视为未提供，落到缺省 "all"
+    def test_project_invalid_int_value_abstains(self):
+        # 项目值 3 非法 → 弃权 config_unreadable（绝不落缺省 "all"）
         self.write_project_config(3)
+        self.assert_abstain(
+            self.run_hook(self.event_inline()), "config_unreadable")
+
+    def test_project_key_set_user_corrupt_abstains(self):
+        # 项目文件设了键、用户文件损坏 → 两个文件都读取，弃权
+        # config_unreadable（绝不"项目值已足够就跳过用户文件"）
+        self.write_project_config("all")
+        with open(os.path.join(self.home, "config.json"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("{ not json")
+        self.assert_abstain(
+            self.run_hook(self.event_path(self.in_path())),
+            "config_unreadable")
+
+    def test_project_key_set_user_valid_uses_project_value(self):
+        # 项目文件设了键、用户文件合法 → 用项目值（"all" 胜过用户的
+        # "off"——用户文件读取成功但不参与取值）
+        self.write_project_config("all")
+        self.write_user_config("off")
         self.assert_allow(self.run_hook(self.event_inline()),
                           "all", "inline")
 
@@ -350,28 +372,31 @@ class ConfigPrecedenceTest(HookCase):
             self.run_hook(self.event_path(self.in_path())), "disabled")
 
 
-class BoolCompatTest(HookCase):
-    """布尔兼容：true 等同 "all"，false 等同 "off"（项目级与用户级）。"""
+class BoolValueInvalidTest(HookCase):
+    """布尔不是模式：true / false 一律取值不合法 → 弃权 config_unreadable
+    （项目级与用户级同口径，绝不映射成 all / off）。"""
 
-    def test_project_true_behaves_like_all(self):
+    def test_project_true_abstains(self):
         self.write_project_config(True)
-        self.assert_allow(self.run_hook(self.event_inline()),
-                          "all", "inline")
+        self.assert_abstain(
+            self.run_hook(self.event_inline()), "config_unreadable")
 
-    def test_project_false_behaves_like_off(self):
+    def test_project_false_abstains(self):
         self.write_project_config(False)
         self.assert_abstain(
-            self.run_hook(self.event_path(self.in_path())), "disabled")
+            self.run_hook(self.event_path(self.in_path())),
+            "config_unreadable")
 
-    def test_user_true_applies_when_project_silent(self):
+    def test_user_true_abstains_when_project_silent(self):
         self.write_user_config(True)
-        self.assert_allow(self.run_hook(self.event_inline()),
-                          "all", "inline")
+        self.assert_abstain(
+            self.run_hook(self.event_inline()), "config_unreadable")
 
-    def test_user_false_applies_when_project_silent(self):
+    def test_user_false_abstains_when_project_silent(self):
         self.write_user_config(False)
         self.assert_abstain(
-            self.run_hook(self.event_path(self.in_path())), "disabled")
+            self.run_hook(self.event_path(self.in_path())),
+            "config_unreadable")
 
 
 class PathBoundaryTest(HookCase):

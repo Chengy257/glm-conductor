@@ -52,7 +52,7 @@ Tell the worker what to do when the spec conflicts with the code: describe the c
 
 ## Final review protocol (`glm-reviewer`)
 
-Dispatch it once per task, after the last block landed and acceptance passed. Hand over:
+Dispatch it once per task, after the last block landed and acceptance passed. Record the verdict as `pending` before you dispatch (it lets the turn end while the review runs) and record the real verdict when it is back. Hand over:
 
 - the user's goal;
 - the blocks with their ownership, and the base revision to diff against;

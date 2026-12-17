@@ -8,7 +8,7 @@
 
 - **Why a background sleep**: the host allows one automation per session for its whole lifetime, so a chain of scheduled wakes cannot work. A background command is a host-side process: a quota stop ends your turn, the sleep keeps counting, and its exit wakes you with the wake line on stdout.
 - **Arm**: whenever `wake.action` or `rearm.action` is `background`, run its `command` with Bash in background mode and record the returned background task id: `<cli> wake <task_id> --armed <id> --wake-at <wake_at>`. Arm before the work that may be interrupted.
-- **Budget**: `max_resumes` (default 3) counts automatic resumes. A manual continue never counts. Past the budget no further timer is armed; the task keeps its state and continues when the user returns.
+- **Budget**: `max_resumes` (default 3) counts automatic resumes. A manual continue never counts. Past the budget no further timer is armed, and the next automatic resume parks the task in `waiting_user`; a continue the user asks for brings it back.
 - **After completion**: a timer that was still running wakes the session once more; `wake` answers `noop`, so reply with one line.
 - **No timer**: `reset_too_far` (more than six hours to the next reset) or `no_reset_at` (the quota window could not be read) means nothing was armed; the task resumes when the user returns.
 
@@ -19,6 +19,7 @@ A background task exits with a line starting `[glm-conductor wake] task <task_id
 | Last run of the task | What was interrupted | Action |
 |---|---|---|
 | the task is in `waiting_user` | nothing: the user has not answered yet | reply one line, no `--resume` |
+| the task is active and `wake` answers `budget_exhausted` | the automatic budget is spent | `wake <task_id> --wait`, tell the user; their continue is `--resume` |
 | none | your analysis or spec writing | `wake <task_id> --resume`, continue |
 | `running` or `pending` | nothing: you are waiting for its notification | reply one line, no `--resume` |
 | paused by a usage cap | nothing: the host resumes the workflow by itself after the reset | reply one line, no `--resume`; never resume it before the reset |
@@ -41,9 +42,13 @@ The sleep is gone. The session-start hook lists unfinished tasks with a `next_ac
 
 The acceptance and review records are bound to the repository state, including HEAD. Commit before `validate`, or after the task is complete. A commit in between makes the records stale, and the guard blocks the turn.
 
+## Final review in flight
+
+Record `<cli> review <task_id> <reviewer> pending` before you dispatch the reviewer: the guard then lets the turn end while the review runs. Record the verdict when it is back. A `pending` record never completes the task.
+
 ## What the Stop guard does
 
-When you end a turn, the guard evaluates every `active` task: writer guard (another task holds the repository write reservation, or runs were launched without one), in-flight pass (the last run is newer than the acceptance record: allowed, the workflow is still running; out-of-scope paths are only warned about), ownership (a changed path outside the blocks), acceptance (passed and still fresh), final review (`ship` and fresh, when `final_review` is on). All pass: the task is completed for you. Any failure: the turn is blocked with one reason; fix the cause and end the turn again.
+When you end a turn, the guard evaluates every `active` task: writer guard (another task holds the repository write reservation, or runs were launched without one), in-flight pass (the last run is newer than the acceptance record: allowed, the workflow is still running; out-of-scope paths are only warned about), ownership (a changed path outside the blocks), at least one workflow run recorded, acceptance (passed and still fresh), final review (`ship` and fresh when `final_review` is on; a `pending` review is allowed through without completing). All pass: the task is completed for you. Any failure: the turn is blocked with one reason; fix the cause and end the turn again.
 
 Any change to an owned file after acceptance makes the record stale: accept again, and review again when the task has a final review. `ENFORCEMENT DEGRADED` on stderr means the guard could not evaluate: tell the user the guard is degraded and do not treat that turn as completion.
 

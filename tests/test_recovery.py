@@ -391,15 +391,39 @@ class TestRender(TempRepoCase):
         self.assertIn("Hint: Finish the block spec, then `compile` "
                       "and `launch`.", text)
 
-    def test_validate_hint_substitutes_task_id(self):
+    def test_validate_hint_failed_status_goes_back_to_implementation(self):
+        # S1 §7：验收失败 → 回实施面提示（逐字模板，<task_id> 已替换）
         self.start("rec-hint-2b")
         self.launch_at("rec-hint-2b", "run-1", T0)
         self.validate_at("rec-hint-2b", "failed", T1)
         text = recovery.render_resume_context(
             recovery.build_recovery_summary(self.repo))
         self.assertIn("Next action: validate", text)
+        self.assertIn(
+            "Hint: Validation failed: write fix blocks and go back to "
+            "implementation, or re-run the verification and validate "
+            "rec-hint-2b passed.", text)
+
+    def test_validate_hint_without_record_keeps_existing_text(self):
+        # 未记录（validation.status 为 None）→ 保持现有原文
+        self.start("rec-hint-2c")
+        self.launch_at("rec-hint-2c", "run-1", T0)
+
+        def mutate(current):
+            current["validation"] = {
+                "status": None,
+                "change_id": None,
+                "summary": None,
+                "commands": None,
+                "recorded_at": T1,
+            }
+            return current
+        state.update_task_state(self.repo, "rec-hint-2c", mutate)
+        text = recovery.render_resume_context(
+            recovery.build_recovery_summary(self.repo))
+        self.assertIn("Next action: validate", text)
         self.assertIn("Hint: Inspect the full diff, re-run verification, "
-                      "then `validate rec-hint-2b passed`.", text)
+                      "then `validate rec-hint-2c passed`.", text)
 
     def test_wait_hint_substitutes_task_id(self):
         # R1 §7：wait 提示逐字契约（<task_id> 已替换）
@@ -434,6 +458,21 @@ class TestRender(TempRepoCase):
         self.assertIn("Hint: Dispatch `glm-reviewer` once for the final "
                       "review, then `review rec-rev-4d <reviewer> "
                       "<verdict>`.", text)
+
+    def test_final_review_hint_pending_in_flight(self):
+        # S1 §7：终审进行中（review.verdict == "pending"）→ 终审进行中
+        # 提示（逐字模板，<task_id> 已替换；<reviewer> <verdict> 字面保留）
+        self.start("rec-rev-5e")
+        self.launch_at("rec-rev-5e", "run-1", T0)
+        self.validate_at("rec-rev-5e", "passed", T1)
+        self.review_at("rec-rev-5e", "pending", 0)
+        text = recovery.render_resume_context(
+            recovery.build_recovery_summary(self.repo))
+        self.assertIn("Next action: final_review", text)
+        self.assertIn(
+            "Hint: The final review is in flight: wait for its result, "
+            "then record it with review rec-rev-5e <reviewer> <verdict>.",
+            text)
 
     def test_finish_hint_substitutes_task_id(self):
         self.start("rec-fin-5e")

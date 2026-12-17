@@ -12,16 +12,21 @@
 
     v3 裁定：免确认默认开启，由仓库配置键 auto_approve_workflow 决定，
     不依赖任何任务账本状态；path 型、内联 script、saved 三种提交按模式
-    放行。配置文件存在但无法读取（JSON 损坏 / 顶层非 JSON 对象）时
-    弃权交还宿主确认卡（与 CLI 对同一文件报 ConfigError 同口径），
-    绝不静默落回默认值；文件不存在仍按缺省处理。
+    放行。任一配置文件存在但（无法解析 / 顶层非 JSON 对象 /
+    auto_approve_workflow 取值不合法，含布尔）时弃权交还宿主确认卡
+    （与 CLI 对同一文件报 ConfigError 同口径），绝不静默落回默认值或
+    另一个来源；文件不存在仍按缺省处理。
 
 配置键 auto_approve_workflow（语义与 runtime/config.py 同步，读取自足）：
       "all"  → 放行全部 CreateWorkflow 提交（path / inline / saved）；
       "path" → 只放行 path 型，且脚本必须位于被检查仓库根之内；
       "off"  → 一律弃权（交还宿主确认卡）。
-    缺省 "all"；布尔兼容 true→"all"、false→"off"；其它任何值视为该
-    来源未提供，继续查下一个来源。来源依序：
+    合法取值恰为字符串 "all"、"path"、"off"（区分大小写）；缺省
+    "all"。两个配置文件都读取（先项目后用户）：任一文件存在但无法解
+    析 / 顶层不是对象 / auto_approve_workflow 取值不合法（含布尔）→
+    弃权（config_unreadable），绝不落到另一个来源或默认值；之后取值
+    ：项目文件提供键 → 用它，否则用户文件提供键 → 用它，否则缺省。
+    文件不存在 → 视为未提供。来源依序：
       1. <root>/.glm-conductor/config.json
       2. $GLM_CONDUCTOR_HOME/config.json（env 非空时）或
          ~/.glm-conductor/config.json
@@ -30,9 +35,10 @@
       1. stdin 非法 JSON / 非 dict → bad_payload；
       2. hookEventName != "PermissionRequest" → bad_event；
       3. toolName != "CreateWorkflow" → bad_tool；
-      4. 配置解析（项目 → 用户，文件缺失视为未提供）：
-         mode == "off" → disabled；任一来源的配置文件存在但无法读取
-         → config_unreadable；
+      4. 配置解析（项目与用户两个文件都读取，先项目后用户；文件缺失
+         视为未提供）：mode == "off" → disabled；任一文件存在但
+         （无法解析 / 顶层非对象 / auto_approve_workflow 取值不合法
+         ，含布尔）→ config_unreadable（绝不落到另一来源或缺省）；
       5. toolInput 非 dict → bad_tool_input；
       6. 提交类型判定：toolInput.path 非空 str → path 型；否则
          toolInput.saved 是 dict → saved 型；否则 → 内联型（script）；
@@ -83,12 +89,13 @@ ALLOW_LINE_TEMPLATE = (
     "repo_root=%s repo_root_source=%s\n")
 
 # 配置来源弃权原因码（判定链第 4 步）：配置文件存在但无法读取（JSON
-# 损坏 / 顶层非 JSON 对象 / IO 故障）——与 CLI（runtime/config.py 对
-# 同一文件抛 ConfigError）同口径：绝不落回默认值（那会把损坏配置静默
-# 放大成 "all"），改为弃权交还宿主确认卡
+# 损坏 / 顶层非 JSON 对象 / IO 故障 / auto_approve_workflow 取值不
+# 合法，含布尔）——与 CLI（runtime/config.py 对同一文件抛 ConfigError
+# ）同口径：绝不落回默认值或另一个来源（那会把损坏配置静默放大成
+# "all"），改为弃权交还宿主确认卡
 CONFIG_UNREADABLE_REASON = "config_unreadable"
 
-# 配置键与合法取值（缺省 all；布尔兼容见 _normalize_mode）
+# 配置键与合法取值（恰三值字符串，区分大小写；缺省 all）
 CONFIG_KEY = "auto_approve_workflow"
 VALID_MODES = ("all", "path", "off")
 
@@ -105,7 +112,8 @@ ALLOW_MESSAGE_TEMPLATE = (
 
 
 class ConfigUnreadableError(Exception):
-    """配置文件存在但无法读取（JSON 损坏 / 顶层非 JSON 对象 / IO 故障）。
+    """配置文件存在但无法读取（JSON 损坏 / 顶层非 JSON 对象 / IO 故障
+    / auto_approve_workflow 取值不合法，含布尔）。
 
     与 CLI 口径一致（runtime/config.py 对同一文件抛 ConfigError）：
     钩子侧不猜默认值，弃权交还宿主确认卡。
@@ -128,11 +136,12 @@ def repo_root():
     return os.getcwd(), "cwd"
 
 
-def _read_config_value(path):
-    """读单个配置文件：可读、合法 JSON 对象且含键 → 返回原始值；文件
-    缺失 / 合法对象但缺键 → None（视为该来源未提供）；文件存在但无法
-    读取（JSON 损坏 / 顶层非 JSON 对象 / IO 故障）→ 抛
-    ConfigUnreadableError（消息含路径与底层原因）——与 CLI 同口径。"""
+def _read_config_mode(path):
+    """读单个配置文件：合法 JSON 对象且 auto_approve_workflow 取值合
+    法 → 返回该模式字符串；文件缺失 / 合法对象但缺键 → None（视为该
+    来源未提供）；文件存在但无法解析 / 顶层非 JSON 对象 / 取值不合法
+    （含布尔）→ 抛 ConfigUnreadableError（消息含路径与底层原因）——
+    与 CLI 同口径。"""
     if not os.path.exists(path):
         return None
     try:
@@ -147,19 +156,12 @@ def _read_config_value(path):
             "object)" % (path,))
     if CONFIG_KEY not in data:
         return None
-    return data[CONFIG_KEY]
-
-
-def _normalize_mode(value):
-    """配置值归一："all"/"path"/"off" 原样；True→"all"、False→"off"；
-    其它任何值 → None（视为该来源未提供该键）。bool 判定须在 str 之前。"""
-    if value is True:
-        return "all"
-    if value is False:
-        return "off"
-    if isinstance(value, str) and value in VALID_MODES:
-        return value
-    return None
+    value = data[CONFIG_KEY]
+    if not isinstance(value, str) or value not in VALID_MODES:
+        raise ConfigUnreadableError(
+            "config file %s cannot be read (auto_approve_workflow must "
+            "be one of all, path, off; got %r)" % (path, value))
+    return value
 
 
 def _user_config_path():
@@ -173,17 +175,20 @@ def _user_config_path():
 
 
 def _resolve_mode(root) -> "str":
-    """依序取第一个提供合法值的配置来源；全部未提供 → 缺省 "all"。
+    """两个配置文件都读取（先项目后用户），之后取值：项目文件提供键
+    → 用它，否则用户文件提供键 → 用它，否则缺省 "all"。
 
-    任一来源的配置文件存在但无法读取 → ConfigUnreadableError 原样
-    上抛（main 以 config_unreadable 弃权，绝不落回下一来源或缺省）。
+    任一文件存在但无法解析 / 顶层非对象 / 取值不合法（含布尔）→
+    ConfigUnreadableError 原样上抛（main 以 config_unreadable 弃权，
+    绝不落到另一个来源或缺省值）。
     """
-    for path in (
-            os.path.join(root, ".glm-conductor", "config.json"),
-            _user_config_path()):
-        mode = _normalize_mode(_read_config_value(path))
-        if mode is not None:
-            return mode
+    project_mode = _read_config_mode(
+        os.path.join(root, ".glm-conductor", "config.json"))
+    user_mode = _read_config_mode(_user_config_path())
+    if project_mode is not None:
+        return project_mode
+    if user_mode is not None:
+        return user_mode
     return "all"
 
 
@@ -247,8 +252,9 @@ def main():
             "bad_tool", "toolName=%r" % (payload.get("toolName"),))
 
     # (4) 配置模式（root 在此首次需要：项目配置相对被检查仓库根）；
-    #     配置文件存在但无法读取 → 弃权 config_unreadable（与 CLI 对
-    #     同一文件报 ConfigError 同口径，绝不静默落回默认值）
+    #     两个配置文件都读取，任一文件存在但（无法解析 / 顶层非对象
+    #     / 取值不合法，含布尔）→ 弃权 config_unreadable（与 CLI 对
+    #     同一文件报 ConfigError 同口径，绝不落到另一来源或缺省）
     root, root_source = repo_root()
     try:
         mode = _resolve_mode(root)

@@ -183,6 +183,18 @@ def _ensure_transition_allowed(st, new_status, op) -> None:
             % (op, old_status, new_status, old_status, targets))
 
 
+def _ensure_has_workflow_run(st, task_id, op) -> None:
+    """零 run 拦截：任务还没有任何实施 run → ValueError。
+
+    record_validation / record_review 共用：验收与终审是对实施 run
+    结果的记账，实施必须先交给工作流（compile、CreateWorkflow、
+    launch）——「主会话不实施」在任务层由这一步获得机械保证。
+    """
+    runs = st.get("workflow_runs")
+    if not isinstance(runs, list) or not runs:
+        raise ValueError(messages.TASK_NO_WORKFLOW_RUN % (op, task_id))
+
+
 # —— 相关路径派生与相关改动文件集（完成守卫共用的同一派生） ——
 
 def ownership_scopes(task_state) -> "list[str]":
@@ -430,6 +442,10 @@ def record_validation(repo_root, task_id, status, summary=None,
 
     - status ∈ state.VALIDATION_STATUSES（passed / failed），词汇外
       拒绝；终态任务冻结（_ensure_not_terminal）；
+    - 零 run 拦截：workflow_runs 为空 → 拒绝（实施必须先交给工作流
+      ——compile、CreateWorkflow、launch；零 run 检查排在全部既有
+      预检之后、change_id 现算之前，既有测试断言的拒绝消息不变；
+      锁内复核里排在终态复核之后）；
     - change_id 经 compute_change_id 现算现存（git 观察在状态锁外执
       行，记录块在 state.update_task_state 事务内对锁内新鲜 state 应
       用，终态冻结锁内复核）；
@@ -457,6 +473,8 @@ def record_validation(repo_root, task_id, status, summary=None,
                     messages.TASK_RECORD_VALIDATION_COMMAND_ITEM_EMPTY)
     st = _load_task_state(repo_root, task_id)
     _ensure_not_terminal(st, "record_validation")
+    # 零 run 拦截（锁外预检，排在全部既有预检之后、change_id 现算之前）
+    _ensure_has_workflow_run(st, task_id, "record_validation")
     # git 观察（change_id 现算）在状态锁外执行（慢 I/O 绝不入锁），
     # 记录块在锁内事务中对新鲜 state 应用
     change_id_value = _compute_change_id(st, repo_root)
@@ -470,6 +488,8 @@ def record_validation(repo_root, task_id, status, summary=None,
 
     def _mutate(current):
         _ensure_not_terminal(current, "record_validation")
+        # 零 run 拦截锁内复核：排在终态复核之后
+        _ensure_has_workflow_run(current, task_id, "record_validation")
         current["validation"] = validation_record
         return current
 
@@ -497,17 +517,24 @@ def _park_for_fix_round_cap(repo_root, task_id, st) -> dict:
 
 def record_review(repo_root, task_id, reviewer, verdict, findings=None,
                   max_fix_rounds=2) -> dict:
-    """记录任务级终审裁决（ship / fix-first / rethink），返回更新后的状态。
+    """记录任务级终审裁决（ship / fix-first / rethink / pending），返回更新后的状态。
 
     - reviewer：非空 str；verdict ∈ state.REVIEW_VERDICTS；findings：
       可选非空 str 或 None；max_fix_rounds：int（bool 不算）且 >= 0，
       否则 ValueError；终态任务冻结；
+    - verdict "pending"（终审进行中登记）：findings 给出 → ValueError
+      （发现归最终裁决）；记录块 findings 恒 None、round 取当前
+      fix_rounds；**不改变** fix_rounds；随后的 ship / fix-first /
+      rethink 再调用会覆盖这条记录；修复轮上限只对 fix-first 生效
+      （pending 不触上限、不停泊）；
     - 顺序闸一（先验证后评审）：validation 完整记录（status /
       change_id / recorded_at 齐备），否则拒绝；
     - 顺序闸二（终审只能在全部实施之后）：workflow_runs 非空时最大
       recorded_at 不得晚于 validation.recorded_at（datetime 比较），
       否则拒绝——最后一次验收之后又启动过实施 run 时，必须先完成全
       部实施并重新 validate；
+    - 零 run 拦截：workflow_runs 为空 → 拒绝（检查排在全部既有预检
+      之后、change_id 现算之前；锁内复核排在终态与顺序闸复核之后）；
     - 裁决对 fix_rounds 影响：fix-first 加一（fix_rounds + 1 超过
       max_fix_rounds → 不记录本次评审，先把活动任务停泊进 waiting_user
       （一次状态事务；已是 waiting_user 不重复迁移），再抛 ValueError
@@ -530,6 +557,8 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
                                  or findings == ""):
         raise ValueError(
             messages.TASK_RECORD_REVIEW_FINDINGS_INVALID % (findings,))
+    if verdict == "pending" and findings is not None:
+        raise ValueError(messages.TASK_REVIEW_PENDING_FINDINGS_INVALID)
     if isinstance(max_fix_rounds, bool) or not isinstance(
             max_fix_rounds, int) or max_fix_rounds < 0:
         raise ValueError(
@@ -549,6 +578,8 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
         _park_for_fix_round_cap(repo_root, task_id, st)
         raise ValueError(
             messages.TASK_REVIEW_FIX_ROUND_CAP_PARKED % (max_fix_rounds,))
+    # 零 run 拦截（锁外预检，排在全部既有预检之后、change_id 现算之前）
+    _ensure_has_workflow_run(st, task_id, "record_review")
     # git 观察（change_id 现算）在状态锁外执行，记录块锁内应用
     change_id_value = _compute_change_id(st, repo_root)
     review_holder = {"round": None}
@@ -557,6 +588,8 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
         _ensure_not_terminal(current, "record_review")
         _require_validation_record(current, task_id)
         _ensure_review_after_last_run(current, task_id)
+        # 零 run 拦截锁内复核（排在终态与顺序闸复核之后）
+        _ensure_has_workflow_run(current, task_id, "record_review")
         current_fix_rounds = current.get("fix_rounds")
         if verdict == "fix-first" \
                 and current_fix_rounds + 1 > max_fix_rounds:
@@ -575,6 +608,8 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
             current["fix_rounds"] = current_fix_rounds + 1
         elif verdict == "rethink":
             current["fix_rounds"] = 0
+        # pending：不动 fix_rounds（记录块 round 取裁决前已有的
+        # fix_rounds；随后的 ship / fix-first / rethink 会覆盖此记录）
         return current
 
     new_state = state.update_task_state(repo_root, task_id, _mutate)

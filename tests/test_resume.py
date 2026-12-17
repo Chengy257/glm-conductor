@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 from runtime.resume import (  # noqa: E402
+    ACTION_BUDGET_EXHAUSTED,
     ACTION_NOOP,
     ACTION_RESUME_CANDIDATE,
     ACTION_WAITING_USER,
@@ -119,15 +120,17 @@ class DecideTests(unittest.TestCase):
             decide("running", {"mode": "auto", "count": 1, "max": 3}),
             ACTION_RESUME_CANDIDATE)
 
-    def test_auto_budget_exhausted_gives_waiting_user(self):
+    def test_auto_budget_exhausted_gives_budget_exhausted(self):
+        # S1 §3：active 的 auto 任务预算用完 ≠ 已停下等用户——
+        # budget_exhausted（wake --resume 据此停泊进 waiting_user）
         self.assertEqual(
             decide("running", {"mode": "auto", "count": 3, "max": 3}),
-            ACTION_WAITING_USER)
+            ACTION_BUDGET_EXHAUSTED)
 
     def test_auto_missing_count_max_defaults_zero(self):
-        # count / max 缺省 0：0 < 0 不成立 → waiting_user
+        # count / max 缺省 0：0 < 0 不成立 → budget_exhausted
         self.assertEqual(
-            decide("running", {"mode": "auto"}), ACTION_WAITING_USER)
+            decide("running", {"mode": "auto"}), ACTION_BUDGET_EXHAUSTED)
 
 
 def _arm(kwargs):

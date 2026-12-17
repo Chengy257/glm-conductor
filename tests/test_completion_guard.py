@@ -14,13 +14,16 @@
       detail.no_run，验收已记录也拦）、validation（failed / 编辑后
       change_id 过期）、终审（final_review=True 无 ship / fix-first /
       ship 但过期）——检查按序首败即返（顺序锚定）；
-    - 实施中放行（in-flight allow，先于所有权检查——v3 P1-C2 §7.2）：
-      已 launch 且未验收 → 即使带越界文件仍 allow、detail.in_flight
-      为 True，任务仍 active、守卫仍由本任务持有（未被完成、未被释
-      放），越界路径在 stderr 一行英文警告（只提示，不拦截）；已
-      launch、验收已过、终审未做 → block review（实施中放行不得越
-      过验收后的终审门）；钩子壳对实施中放行输出一行 stderr 提示、
-      不输出 block JSON；
+    - 实施中放行（in-flight pass，先于所有权检查——v3 P1-C2 §7.2）：
+      已 launch 且未验收 → 即使带越界文件仍 pass 放行、detail.in_
+      flight 为 True、detail.out_of_scope 带越界清单，任务仍 active、
+      守卫仍由本任务持有（未被完成、未被释放），越界路径由 Stop 外
+      壳在 stderr 一行英文警告（只提示，不拦截）；已 launch、验收已
+      过、终审未做 → block review（放行不得越过验收后的终审门）；钩
+      子壳对 pass（实施中 / 终审进行中）各输出一行 stderr 提示、不
+      输出 block JSON；
+    - 终审进行中：pending 评审（change_id 与现算一致）→ pass 放行，
+      任务不动、守卫不释放（S2 新增分支）；
     - 全过（含实施 run 记账）→ allow + task.complete（completed +
       守卫释放 + journal task_finished 事件）；final_review=False →
       无评审也 allow；零 run 的任务永不满足完成（无 run 拦截）；
@@ -38,14 +41,12 @@ init，unborn 基线，绝不提交、绝不触碰仓库内 .glm-conductor/ 真�
 标准库（unittest + subprocess + tempfile），零第三方依赖。
 """
 
-import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
@@ -220,16 +221,19 @@ class TestGuardCheck(CompletionGuardCase):
         self.assertIsNone(writer_guard.inspect(self.bound_root()))
 
     def test_no_runs_blocks_even_with_fresh_validation(self):
-        """零 run 记账 → 无 run 拦截：验收已通过也不放行（原「零 run
-        可以通过」用例改为断言 block）。"""
+        """零 run 记账 → 无 run 拦截；任务层对零 run 任务的验收记账
+        拒绝（S1 §2），守卫仍然拦截。"""
         self.gate_ready(final_review=False)
         result = self.evaluate()
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "validation")
         self.assertEqual(result["detail"], {"no_run": True})
         self.assertIn("no workflow run", result["reason"])
-        # 验证通过也照拦——"主会话不实施"没有任何机械豁免
-        task.record_validation(self.repo, self.tid, "passed")
+        # 任务层拒绝零 run 任务的验收记账（消息含 workflow run）
+        with self.assertRaises(ValueError) as cm:
+            task.record_validation(self.repo, self.tid, "passed")
+        self.assertIn("workflow run", str(cm.exception))
+        # 再评估一次：守卫仍然拦截（block / validation / no_run）
         result = self.evaluate()
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "validation")
@@ -257,6 +261,7 @@ class TestOwnershipCheck(CompletionGuardCase):
     def test_out_of_scope_edit_is_ownership_block_not_stale(self):
         """scope 外改动属 ownership 失败面：即使记录仍新鲜也先拦查 2。"""
         self.gate_ready(final_review=False)
+        self.launch("run-1")
         task.record_validation(self.repo, self.tid, "passed")
         self.write_file("stray.txt", "越界改动\n")
         result = self.evaluate()
@@ -383,6 +388,41 @@ class TestFinalReviewCheck(CompletionGuardCase):
         self.assertEqual(result["check"], "review")
         self.assertIn("fix-first", result["reason"])
 
+    def test_final_review_pending_allows_turn_end(self):
+        """pending 且 change_id 新鲜 → pass 放行不完成（终审进行中）。
+
+        pending 记录按规格 §3 用 state.update_task_state 直接写入
+        （record_review 的 pending 记账形状归 S1）。
+        """
+        self.gate_ready(final_review=True)
+        self.launch("run-1")
+        task.record_validation(self.repo, self.tid, "passed")
+        current = state.load_state(
+            self.repo, self.tid)["validation"]["change_id"]
+
+        def _mutate(current_state):
+            current_state["review"] = {
+                "reviewer": "glm-reviewer",
+                "verdict": "pending",
+                "change_id": current,
+                "findings": None,
+                "round": 0,
+            }
+            return current_state
+
+        state.update_task_state(self.repo, self.tid, _mutate)
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "pass")
+        self.assertIsNone(result["check"])
+        self.assertIsNone(result["reason"])
+        self.assertEqual(
+            result["detail"],
+            {"review_pending": True, "reviewer": "glm-reviewer"})
+        # 放行不完成：任务仍 active、守卫仍由本任务持有
+        self.assertEqual(self.load()["status"], "active")
+        self.assertEqual(
+            writer_guard.inspect(self.bound_root())["task_id"], self.tid)
+
     def test_final_review_ship_stale_blocks(self):
         """ship 评审后相关文件又有变化（重验不重审）→ 评审过期阻断。"""
         self.gate_ready(final_review=True)
@@ -424,36 +464,44 @@ class TestFinalReviewCheck(CompletionGuardCase):
 class TestInFlightAllow(CompletionGuardCase):
 
     def test_launched_task_allows_turn_end(self):
-        """已 launch 且未验收 → 即使带越界文件仍 allow（实施中放行
-        先于所有权检查——v3 P1-C2 §7.2）、in_flight=True、状态与守卫
-        均不动。"""
+        """已 launch 且未验收 → 即使带越界文件仍 pass 放行（实施中放行
+        先于所有权检查——v3 P1-C2 §7.2）、in_flight=True、越界清单进
+        detail、状态与守卫均不动。"""
         self.gate_ready(final_review=False)
         self.launch("run-1")
-        # 越界文件（scope 外改动）：放行不被它拦截，仅 stderr 警告
+        # 越界文件（scope 外改动）：放行不被它拦截，清单进 detail
+        #（警告归 Stop 外壳的 stderr）
         self.write_file("stray.txt")
         result = self.evaluate()
-        self.assertEqual(result["decision"], "allow")
+        self.assertEqual(result["decision"], "pass")
+        self.assertIsNone(result["check"])
+        self.assertIsNone(result["reason"])
         self.assertEqual(
-            result, {"decision": "allow", "check": None, "reason": None,
-                     "detail": {"in_flight": True, "last_run_id": "run-1"}})
+            result["detail"], {"in_flight": True, "last_run_id": "run-1",
+                               "out_of_scope": ["stray.txt"]})
         self.assertEqual(self.load()["status"], "active")
         # 写者守卫仍由本任务持有（未被完成、未被释放）
         self.assertEqual(
             writer_guard.inspect(self.bound_root())["task_id"], self.tid)
 
     def test_inflight_out_of_scope_warns_on_stderr(self):
-        """实施中放行时越界路径在 stderr 一行英文警告（只提示，不拦截）。"""
+        """实施中放行时越界路径在 stderr 一行英文警告（只提示，不拦截）。
+
+        S2 起判定模块自身零 stderr（越界清单走返回 detail）——警告由
+        Stop 外壳打印，本用例驱动钩子子进程验收该职责。
+        """
         self.gate_ready(final_review=False)
         self.launch("run-1")
         self.write_file("stray.txt")
-        err = io.StringIO()
-        with redirect_stderr(err):
-            result = self.evaluate()
-        self.assertEqual(result["decision"], "allow")
-        stderr_text = err.getvalue()
+        proc = run_gate("{}", self.repo)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        stderr_text = proc.stderr
         self.assertIn("out-of-scope", stderr_text)
         self.assertIn("stray.txt", stderr_text)
         self.assertIn(self.tid, stderr_text)
+        self.assertNotIn("ENFORCEMENT DEGRADED", stderr_text)
+        self.assertEqual(self.load()["status"], "active")
 
     def test_inflight_does_not_bypass_post_validation_review_gate(self):
         """已 launch、验收已过、终审未做 → block review（放行不越过终审门）。"""
@@ -469,15 +517,16 @@ class TestInFlightAllow(CompletionGuardCase):
             writer_guard.inspect(self.bound_root())["task_id"], self.tid)
 
     def test_relaunched_after_validation_allows_again(self):
-        """验收后又 launch 新 run → 实施中放行重新生效（allow + in_flight）。"""
+        """验收后又 launch 新 run → 实施中放行重新生效（pass + in_flight）。"""
         self.gate_ready(final_review=True)
         self.launch("run-1")
         task.record_validation(self.repo, self.tid, "passed")
         self.launch("run-2")
         result = self.evaluate()
-        self.assertEqual(result["decision"], "allow")
+        self.assertEqual(result["decision"], "pass")
         self.assertEqual(
-            result["detail"], {"in_flight": True, "last_run_id": "run-2"})
+            result["detail"], {"in_flight": True, "last_run_id": "run-2",
+                               "out_of_scope": []})
         self.assertEqual(self.load()["status"], "active")
 
 

@@ -295,6 +295,21 @@ class TestValidateState(TempRepoTest):
             state.validate_state(make_state(review=dict(good, round=None))),
             [])
 
+    def test_review_verdict_pending_is_valid(self):
+        """pending 是合法裁决（S2：终审进行中放行依赖该词汇）。"""
+        self.assertIn("pending", state.REVIEW_VERDICTS)
+        pending = {"reviewer": "glm-reviewer", "verdict": "pending",
+                   "change_id": "sha256:" + "0" * 16, "findings": None,
+                   "round": 0}
+        self.assertEqual(
+            state.validate_state(make_state(review=pending)), [])
+        # 词汇之外的词仍报错
+        errors = state.validate_state(make_state(review=dict(
+            pending, verdict="needs-work")))
+        self.assertTrue(
+            any("review.verdict" in error for error in errors),
+            repr(errors))
+
     def test_resume_block(self):
         good = {"mode": "auto", "max": 2, "count": 1, "carrier_id": "c",
                 "wake_at": "w", "armed_at": "t", "wake_state": "armed"}

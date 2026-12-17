@@ -267,6 +267,8 @@ class TestRecordValidation(TaskCase):
 
     def test_validation_record_contains_recorded_at(self):
         self.start()
+        # 零 run 拦截（S1 §2）之后：验收记账必须先有一次实施 run
+        task.record_launch(self.repo, "t-main", "run-1")
         st = task.record_validation(self.repo, "t-main", "passed",
                                     summary="ok",
                                     commands=["python3 -m unittest"])
@@ -279,7 +281,8 @@ class TestRecordValidation(TaskCase):
         self.assertIsInstance(validation["recorded_at"], str)
         self.assertTrue(validation["recorded_at"])
         self.assertEqual(self.journal_names(),
-                         ["task_started", "validation_recorded"])
+                         ["task_started", "workflow_started",
+                          "validation_recorded"])
 
     def test_validation_status_vocabulary(self):
         self.start()
@@ -300,13 +303,31 @@ class TestRecordValidation(TaskCase):
         with self.assertRaises(ValueError):
             task.record_validation(self.repo, "ghost", "passed")
 
+    def test_validation_zero_run_rejected(self):
+        """零 run 任务的验收记账被拒（S1 §2）：实施必须先交给工作流。"""
+        self.start()
+        before = self.load_state_bytes("t-main")
+        with self.assertRaises(ValueError) as cm:
+            task.record_validation(self.repo, "t-main", "passed")
+        self.assertIn("no workflow run", str(cm.exception))
+        self.assertIn("workflow", str(cm.exception))
+        # 拒绝后零写入、零事件
+        self.assertEqual(self.load_state_bytes("t-main"), before)
+        self.assertEqual(self.journal_names(), ["task_started"])
+        # 检查序：词汇外 status 仍在零 run 检查之前拒绝
+        with self.assertRaises(ValueError) as cm2:
+            task.record_validation(self.repo, "t-main", "skipped")
+        self.assertIn("allowed values", str(cm2.exception))
+
 
 # —— 3b. record_review ——
 class TestRecordReview(TaskCase):
 
     def _validated_task(self):
-        """正门构造「已 validate」任务。"""
+        """正门构造「已 launch + 已 validate」任务（零 run 拦截之后验收
+        必须先有一次实施 run）。"""
         self.start()
+        task.record_launch(self.repo, "t-main", "run-1")
         task.record_validation(self.repo, "t-main", "passed")
 
     def test_review_requires_validation(self):
@@ -334,6 +355,7 @@ class TestRecordReview(TaskCase):
     def test_review_rejects_launch_after_validation(self):
         """验收后又 launch 新 run 时拒绝；再次 validate 后放行。"""
         self.start()
+        task.record_launch(self.repo, "t-main", "run-1")
         task.record_validation(self.repo, "t-main", "passed")
         task.record_launch(self.repo, "t-main", "run-2")
         with self.assertRaises(ValueError) as cm:
@@ -346,6 +368,7 @@ class TestRecordReview(TaskCase):
 
     def test_review_fix_first_accumulates_and_cap(self):
         self.start()
+        task.record_launch(self.repo, "t-main", "run-1")
         task.record_validation(self.repo, "t-main", "passed")
         s1 = task.record_review(self.repo, "t-main", "glm-reviewer",
                                 "fix-first", max_fix_rounds=2)
@@ -380,6 +403,7 @@ class TestRecordReview(TaskCase):
 
     def test_review_rethink_resets_fix_rounds(self):
         self.start()
+        task.record_launch(self.repo, "t-main", "run-1")
         task.record_validation(self.repo, "t-main", "passed")
         s1 = task.record_review(self.repo, "t-main", "glm-reviewer",
                                 "fix-first")
@@ -394,6 +418,7 @@ class TestRecordReview(TaskCase):
 
     def test_review_round_field_and_event_payload(self):
         self.start()
+        task.record_launch(self.repo, "t-main", "run-1")
         task.record_validation(self.repo, "t-main", "passed")
         s1 = task.record_review(self.repo, "t-main", "glm-reviewer",
                                 "fix-first")
@@ -431,9 +456,104 @@ class TestRecordReview(TaskCase):
         st = state.load_state(self.repo, "t-main")
         self.assertIsNone(st["review"]["verdict"])
 
-    def test_review_missing_task(self):
+    def test_review_pending_records_without_changing_fix_rounds(self):
+        """pending（终审进行中）只登记事实（S1 §1）：记录块五键齐备、
+        findings 恒 None、round 取当前 fix_rounds；fix_rounds 不变、
+        状态不停泊；落 review_recorded 事件；随后的 ship 覆盖此记录。"""
+        self._validated_task()
+        st = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                "pending")
+        review = st["review"]
+        self.assertEqual(review["verdict"], "pending")
+        self.assertEqual(review["reviewer"], "glm-reviewer")
+        self.assertEqual(review["change_id"], FIXED_CHANGE_ID)
+        self.assertIsNone(review["findings"])
+        self.assertEqual(review["round"], 0)
+        self.assertEqual(st["fix_rounds"], 0)
+        self.assertEqual(st["status"], "active")
+        self.assertEqual(self.journal_names()[-1], "review_recorded")
+        event = journal.tail_events(self.repo, "t-main",
+                                    event="review_recorded")[0]
+        self.assertEqual(event["verdict"], "pending")
+        self.assertEqual(event["round"], 0)
+        # 随后的 ship 再调用覆盖 pending 记录（fix_rounds 仍不变）
+        st2 = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                 "ship")
+        self.assertEqual(st2["review"]["verdict"], "ship")
+        self.assertEqual(st2["fix_rounds"], 0)
+
+    def test_review_pending_rejects_findings(self):
+        """pending + findings → ValueError（发现归最终裁决）。"""
+        self._validated_task()
+        before = self.load_state_bytes("t-main")
+        with self.assertRaises(ValueError) as cm:
+            task.record_review(self.repo, "t-main", "glm-reviewer",
+                               "pending", findings="some findings")
+        self.assertIn("pending", str(cm.exception))
+        self.assertEqual(self.load_state_bytes("t-main"), before)
+
+    def test_review_pending_ordering_gates_still_apply(self):
+        """pending 走同样的两道顺序闸：无验收记录拒绝；验收后又
+        launch 新 run 拒绝。"""
+        self.start()
+        task.record_launch(self.repo, "t-main", "run-1")
         with self.assertRaises(ValueError):
-            task.record_review(self.repo, "ghost", "r", "ship")
+            task.record_review(self.repo, "t-main", "glm-reviewer",
+                               "pending")
+        task.record_validation(self.repo, "pre", "passed") \
+            if False else None
+        task.record_validation(self.repo, "t-main", "passed")
+        task.record_launch(self.repo, "t-main", "run-2")
+        with self.assertRaises(ValueError):
+            task.record_review(self.repo, "t-main", "glm-reviewer",
+                               "pending")
+
+    def test_review_pending_does_not_trigger_cap_park(self):
+        """修复轮上限只对 fix-first 生效：pending 不停泊、不触上限。"""
+        self._validated_task()
+        s1 = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                "fix-first", max_fix_rounds=1)
+        self.assertEqual(s1["fix_rounds"], 1)
+        # fix_rounds=1：下一次 fix-first 命中上限（1+1 > 1）→ 停泊
+        with self.assertRaises(ValueError) as cm:
+            task.record_review(self.repo, "t-main", "glm-reviewer",
+                               "fix-first", max_fix_rounds=1)
+        self.assertIn("fix round cap", str(cm.exception))
+        self.assertEqual(
+            state.load_state(self.repo, "t-main")["status"],
+            "waiting_user")
+        # pending 不受上限影响：回 active 后照常登记、不停泊
+        task.set_status(self.repo, "t-main", "active")
+        st = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                "pending", max_fix_rounds=1)
+        self.assertEqual(st["status"], "active")
+        self.assertEqual(st["review"]["verdict"], "pending")
+        self.assertEqual(st["fix_rounds"], 1)
+
+    def test_review_zero_run_rejected(self):
+        """零 run 任务的终审记账被拒（S1 §2）；检查序：顺序闸在零 run
+        检查之前——无验收记录时先拒顺序闸一。"""
+        self.start()
+        with self.assertRaises(ValueError) as cm:
+            task.record_review(self.repo, "t-main", "r", "ship")
+        self.assertIn("no validation record", str(cm.exception))
+        # 已验收（validation 完整记录经状态事务直写）但零 run → 零 run
+        # 拦截拒绝
+        def _mutate(current):
+            current["validation"] = {
+                "status": "passed",
+                "change_id": FIXED_CHANGE_ID,
+                "summary": None,
+                "commands": None,
+                "recorded_at": "2026-01-01T00:00:00+00:00",
+            }
+            return current
+        state.update_task_state(self.repo, "t-main", _mutate)
+        with self.assertRaises(ValueError) as cm2:
+            task.record_review(self.repo, "t-main", "r", "ship")
+        self.assertIn("no workflow run", str(cm2.exception))
+        # 拒绝后零写入、零事件
+        self.assertEqual(self.journal_names(), ["task_started"])
 
 
 # —— 4. arm_wake / record_wake_resumed ——

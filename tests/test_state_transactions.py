@@ -183,6 +183,9 @@ class TestConcurrentIndependentWriters(TransactionCase):
         fix_rounds）全部落盘互不覆盖。"""
         tid = "txn-barrier"
         self.make_task(tid, resume={"mode": "auto", "max": 5})
+        # 零 run 拦截（S1 §2）之后：validate 写者不再依赖与 launch
+        # 写者的先后——先记一次 run-0，竞争的 launch 写者仍用 run-1
+        task.record_launch(self.repo, tid, "run-0")
         barrier = threading.Barrier(4)
         errors = {}
 
@@ -216,8 +219,9 @@ class TestConcurrentIndependentWriters(TransactionCase):
             self.start_and_join(threads)
         self.assertEqual(errors, {})
         final = state.load_state(self.repo, tid)
-        self.assertEqual(len(final["workflow_runs"]), 1)
-        self.assertEqual(final["workflow_runs"][0]["run_id"], "run-1")
+        self.assertEqual(len(final["workflow_runs"]), 2)
+        self.assertEqual(final["workflow_runs"][0]["run_id"], "run-0")
+        self.assertEqual(final["workflow_runs"][1]["run_id"], "run-1")
         block = final["resume"]
         self.assertEqual(block["carrier_id"], "auto-txn-001")
         self.assertEqual(block["wake_state"], "armed")
@@ -279,6 +283,8 @@ class TestCompleteVersusValidation(TransactionCase):
         零 journal 事件、状态保持 completed。"""
         tid = "txn-complete-val"
         self.make_task(tid)
+        # 零 run 拦截（S1 §2）之后：验收记账必须先有一次实施 run
+        task.record_launch(self.repo, tid, "run-0")
         at_change_id = threading.Event()
         release_change_id = threading.Event()
 
@@ -335,6 +341,8 @@ class TestCompleteVersusValidation(TransactionCase):
         for round_index in range(8):
             tid = "txn-race-cv-%d" % round_index
             self.make_task(tid)
+            # 零 run 拦截（S1 §2）之后：验收记账必须先有一次实施 run
+            task.record_launch(self.repo, tid, "run-0")
             barrier = threading.Barrier(2)
             outcomes = {}
 

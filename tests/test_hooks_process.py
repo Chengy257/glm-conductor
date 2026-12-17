@@ -17,6 +17,8 @@ stop_gate 覆盖（stdin 给 {}）：
       decision == "block"（无 run 拦截）；
     - 任务 active、已 launch 未验收 → 退出码 0，stdout 空，stderr 含
       实施中放行提示（in-flight allow）；
+    - 任务 active、终审进行中（pending 评审且 change_id 新鲜）→ 退出
+      码 0，stdout 空，stderr 含 "final review in flight" 提示（S2）；
     - 任务 waiting_user → 退出码 0，stdout 空（有意停止点放行）；
     - 验收通过且新鲜、final_review 为 False → 退出码 0，stdout 空，
       盘上任务状态变为 completed、仓库写锁已释放；
@@ -30,7 +32,9 @@ permission_request_workflow 覆盖（项目配置写入临时仓库的
     - off：path 型 → stdout 空；
     - all：仓库外的 path 型 → stdout 空；
     - 配置文件内容为 "{ not json" → stdout 空，stderr 提示配置无法读取
-      （config_unreadable）。
+      （config_unreadable）；
+    - 配置值 "Off"（大小写不匹配）与 true（布尔不是模式）→ stdout
+      空，stderr 报 config_unreadable（S2：合法取值恰为小写字符串）。
 
 所有情形退出码都是 0。全部离线：git fixture 在 tempfile 内（仅
 git init，unborn 基线，绝不提交、绝不触碰仓库内真实账本），零网络
@@ -180,6 +184,43 @@ class StopGateProcessCase(TempRepoCase):
         self.assertIn(
             stop_gate.IN_FLIGHT_NOTE_TEMPLATE % (self.tid, "run-1"),
             proc.stderr)
+        self.assertEqual(self.load()["status"], "active")
+        self.assertEqual(
+            writer_guard.inspect(self.bound_root())["task_id"], self.tid)
+
+    def test_pending_review_task_allows_with_stderr_note(self):
+        """终审进行中（pending 评审且 change_id 新鲜）→ 退出码 0，
+        stdout 空，stderr 一行 "final review in flight" 提示（含任务
+        id 与审查者名），任务不完成、守卫不释放。
+
+        pending 记录按规格 §3 用 state.update_task_state 直接写入
+        （record_review 的 pending 记账形状归 S1）。
+        """
+        self.init_git()
+        self.write_file("src/build.py")
+        self.make_task(final_review=True)
+        self.launch("run-1")
+        task.record_validation(self.repo, self.tid, "passed")
+        current = self.load()["validation"]["change_id"]
+
+        def _mutate(current_state):
+            current_state["review"] = {
+                "reviewer": "glm-reviewer",
+                "verdict": "pending",
+                "change_id": current,
+                "findings": None,
+                "round": 0,
+            }
+            return current_state
+
+        state.update_task_state(self.repo, self.tid, _mutate)
+        proc = self.run_gate("{}")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("final review in flight", proc.stderr)
+        self.assertIn("glm-reviewer", proc.stderr)
+        self.assertIn(self.tid, proc.stderr)
+        self.assertNotIn("ENFORCEMENT DEGRADED", proc.stderr)
         self.assertEqual(self.load()["status"], "active")
         self.assertEqual(
             writer_guard.inspect(self.bound_root())["task_id"], self.tid)
@@ -339,6 +380,26 @@ class PermissionHookProcessCase(TempRepoCase):
         """配置文件内容为 "{ not json" → stdout 空，stderr 提示配置无法
         读取（config_unreadable）。"""
         self.write_raw_project_config("{ not json")
+        proc = self.run_hook(self.event_path(self.in_path()))
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("config_unreadable", proc.stderr)
+        self.assertIn("cannot be read", proc.stderr)
+
+    def test_wrong_case_off_value_abstains(self):
+        """配置为 {"auto_approve_workflow": "Off"} → stdout 空（弃权，
+        stderr 报 config_unreadable——合法取值恰为小写字符串）。"""
+        self.write_project_config("Off")
+        proc = self.run_hook(self.event_path(self.in_path()))
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("config_unreadable", proc.stderr)
+        self.assertIn("cannot be read", proc.stderr)
+
+    def test_boolean_true_config_abstains(self):
+        """配置为 {"auto_approve_workflow": true} → stdout 空（弃权，
+        stderr 报 config_unreadable——布尔不是模式）。"""
+        self.write_project_config(True)
         proc = self.run_hook(self.event_path(self.in_path()))
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, "")

@@ -110,7 +110,7 @@ Defaults live in the plugin. Override them per user (`~/.glm-conductor/config.js
 | `launch <task> <run_id>` | Take the repository write reservation and record the run |
 | `validate <task> <passed\|failed>` | Record your acceptance, bound to the exact change |
 | `review <task> <reviewer> <verdict>` | Record the final verdict: `ship`, `fix-first` or `rethink` |
-| `finish <task> <complete\|fail\|cancel>` | End the task, release the reservation, stop the timer |
+| `finish <task> <complete\|fail\|cancel>` | End the task, release the reservation, stop the timer; `complete` succeeds only when the completion checks pass |
 | `status [<task>]` | Tasks, write reservation, effective configuration |
 | `wake <task> [--resume\|--wait\|--armed <id> --wake-at <iso>]` | Resume decision and accounting |
 | `config <get\|set\|list> [--user]` | Read or change the defaults |

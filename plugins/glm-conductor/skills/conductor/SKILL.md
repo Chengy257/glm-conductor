@@ -49,7 +49,7 @@ Create a task for anything that delivers a change to the repository. Do not crea
 
 ## [3] Implement
 
-- `<cli> compile <blocks.json> --task <task_id>` merges the blocks into the task and writes a workflow script for the blocks in that file only (default `.glm-conductor/workflow-<task_id>.ts`); blocks that landed in an earlier batch are not run again. Show the output's `gates` to the user before submitting.
+- `<cli> compile <blocks.json> --task <task_id>` merges the blocks into the task and writes a workflow script for the blocks in that file only (default `.glm-conductor/workflow-<task_id>-<k>.ts`, `k` the batch number); blocks that landed in an earlier batch are not run again. Show the output's `gates` to the user before submitting.
 - Load the `dynamic-workflows` skill, then `CreateWorkflow(path=<script>, subagent_model=<the task's worker_model>)`. Submit by `path` only.
 - As soon as the run id exists: `<cli> launch <task_id> <run_id>` (add `--kind fix` for a fix round). Then end the turn; the host wakes you with the completion notification.
 - A block that returns `partial` or `blocked` is a spec problem: find the cause, refine that block's spec, hand it to a new workflow. Do not compare blocks with each other and do not call a reviewer here.
@@ -62,9 +62,9 @@ Create a task for anything that delivers a change to the repository. Do not crea
 
 ## [5] Review: once, after all implementation
 
-- Only when every block has landed and [4] passed, dispatch `glm-reviewer` with the input listed in `references/contracts.md`.
+- Only when every block has landed and [4] passed, record `<cli> review <task_id> glm-reviewer pending` (the guard then lets the turn end while the review runs), then dispatch `glm-reviewer` with the input listed in `references/contracts.md`.
 - `<cli> review <task_id> glm-reviewer <ship|fix-first|rethink> --findings "<findings>"`.
-- `fix-first`: write fix blocks, go back to [3], accept again, then dispatch a **new** `glm-reviewer`. At most `max_fix_rounds` rounds (default 2); when the CLI refuses with the round cap it also parks the task in `waiting_user`: tell the user, and go back to [1] on their go-ahead. `rethink`: go back to [1]. Never report completion on `fix-first` or `rethink`.
+- `fix-first`: write fix blocks, go back to [3], accept again, then dispatch a **new** `glm-reviewer`. At most `max_fix_rounds` rounds (default 2); when the CLI refuses with the round cap it also parks the task in `waiting_user`: stop the timer its `wake` names, tell the user, and on their go-ahead run `<cli> wake <task_id> --resume` before going back to [1]. `rethink`: go back to [1]. Never report completion on `fix-first` or `rethink`.
 
 ## [6] Close
 
@@ -72,7 +72,7 @@ With fresh acceptance and a `ship` review (or `--no-review`), the Stop guard com
 
 ## Waiting and resuming
 
-- The resume timer is a background `sleep`; when it exits, the host wakes you with a line starting `[glm-conductor wake] task <task_id>`. Run `<cli> wake <task_id>` and follow the wake-turn table in `references/runbook.md` before adding `--resume`. On `waiting_user` reply with one line and wait: a continue the user asks for never counts against the budget.
+- The resume timer is a background `sleep`; when it exits, the host wakes you with a line starting `[glm-conductor wake] task <task_id>`. Run `<cli> wake <task_id>` and follow the wake-turn table in `references/runbook.md` before adding `--resume`. On `waiting_user` reply with one line and wait: a continue the user asks for never counts against the budget. On `budget_exhausted` (the task is active and the automatic budget is spent) run `<cli> wake <task_id> --wait`, then tell the user.
 - You need the user, or they asked to pause: `<cli> wake <task_id> --wait`, then end the turn. They say continue: `<cli> wake <task_id> --resume`.
 - Recovery after a restart, guard behaviour and troubleshooting: `references/runbook.md`.
 

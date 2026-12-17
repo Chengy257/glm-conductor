@@ -1,5 +1,5 @@
 {
-  "description": "GLM Conductor hooks: SessionStart resume-context injection, Stop completion guard, and PermissionRequest CreateWorkflow task-level auto-approve.",
+  "description": "GLM Conductor hooks: SessionStart resume-context injection, Stop completion guard, and PermissionRequest repository-configured auto-approve for CreateWorkflow.",
   "hooks": {
     "SessionStart": [
       {

@@ -307,13 +307,14 @@ class TestCompile(CliCase):
         self.assertEqual(p["stages"], 3)
         self.assertEqual(p["blocks"], ["impl-a", "impl-b", "impl-c"])
         self.assertEqual(p["gates"], [])
-        # out 恒为绝对路径、正斜杠形式（R1 §4）
+        # out 恒为绝对路径、正斜杠形式（R1 §4）；缺省名带批次号
+        # workflow-<task_id>-<k>.ts，k = workflow_runs 长度 + 1（S1 §6）
         self.assertTrue(os.path.isabs(p["out"]))
         self.assertNotIn("\\", p["out"])
-        self.assertTrue(p["out"].endswith("workflow-t-1.ts"))
+        self.assertTrue(p["out"].endswith("workflow-t-1-1.ts"))
         self.assertTrue(os.path.isfile(
             os.path.join(self.repo, ".glm-conductor",
-                         "workflow-t-1.ts")))
+                         "workflow-t-1-1.ts")))
 
     def test_compile_same_id_replaces(self):
         self.blocks_file()
@@ -362,7 +363,7 @@ class TestCompile(CliCase):
             [n["id"] for n in state.load_state(self.repo, "t-1")["blocks"]],
             ["impl-a", "impl-b", "impl-c"])
         # 生成的脚本只含本批块：不出现旧块的 agent 声明
-        script = (Path(self.repo) / ".glm-conductor" / "workflow-t-1.ts"
+        script = (Path(self.repo) / ".glm-conductor" / "workflow-t-1-1.ts"
                   ).read_text(encoding="utf-8")
         self.assertNotIn('agent("node-impl-a"', script)
         self.assertNotIn('agent("node-impl-b"', script)
@@ -434,7 +435,7 @@ class TestCompile(CliCase):
         self.assertEqual(self.state_bytes("t-1"), before)
         self.assertFalse(os.path.isfile(
             os.path.join(self.repo, ".glm-conductor",
-                         "workflow-t-1.ts")))
+                         "workflow-t-1-1.ts")))
 
     def test_compile_bad_file(self):
         with open(os.path.join(self.repo, "bad.json"), "w",
@@ -449,6 +450,61 @@ class TestCompile(CliCase):
         code, p = self.run_cli(
             "compile", "blocks.json", "--repo", self.repo)
         self.assertEqual(code, 2)
+
+    def test_compile_out_dir_missing_exit_1_task_untouched(self):
+        """写文件失败（--out 目录不存在）→ 退出码 1 且任务未被改动
+        （脚本文件在合并提交之前写出——S1 §6）。"""
+        self.blocks_file()
+        with patch_window():
+            self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+                         "--repo", self.repo)
+        before = self.state_bytes("t-1")
+        code, p = self.run_cli(
+            "compile", "blocks.json", "--task", "t-1",
+            "--out", str(Path(self.repo) / "no-such-dir" / "wf.ts"),
+            "--repo", self.repo)
+        self.assertEqual(code, 1)
+        self.assertIn("error", p)
+        self.assertEqual(self.state_bytes("t-1"), before)
+        self.assertEqual(
+            [node["id"] for node in
+             state.load_state(self.repo, "t-1")["blocks"]],
+            ["impl-a", "impl-b"])
+        self.assertFalse(os.path.isfile(
+            os.path.join(self.repo, "no-such-dir", "wf.ts")))
+
+    def readonly_compile_with_bad_out(self):
+        return self.run_cli(
+            "compile", "blocks.json", "--task", "t-1",
+            "--out", str(Path(self.repo) / "no-such-dir" / "wf.ts"),
+            "--repo", self.repo)
+
+    def test_compile_default_out_batch_number(self):
+        """缺省输出路径带批次号 k = workflow_runs 长度 + 1（S1 §6）：
+        两批块的脚本文件互不覆盖。"""
+        self.blocks_file()
+        with patch_window():
+            self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+                         "--repo", self.repo)
+        code, p = self.run_cli(
+            "compile", "blocks.json", "--task", "t-1", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertTrue(p["out"].endswith("workflow-t-1-1.ts"))
+        first = (Path(self.repo) / ".glm-conductor" / "workflow-t-1-1.ts"
+                 ).read_text(encoding="utf-8")
+        # 第二批（launch 一次后 k=2）：写入 workflow-t-1-2.ts，第一批
+        # 的脚本文件保持原样
+        self.run_cli("launch", "t-1", "run-1", "--repo", self.repo)
+        self.write_json("second.json", {"nodes": [
+            {"id": "impl-c", "objective": "C", "depends_on": ["impl-a"],
+             "ownership": ["src/c/**"]}]})
+        code, p = self.run_cli(
+            "compile", "second.json", "--task", "t-1", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertTrue(p["out"].endswith("workflow-t-1-2.ts"))
+        self.assertEqual(
+            (Path(self.repo) / ".glm-conductor" / "workflow-t-1-1.ts"
+             ).read_text(encoding="utf-8"), first)
 
 
 class TestLaunch(CliCase):
@@ -504,6 +560,8 @@ class TestValidate(CliCase):
         self.blocks_file()
         self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
                      "--repo", self.repo)
+        # 零 run 拦截（S1 §2）之后：验收记账必须先有一次实施 run
+        self.run_cli("launch", "t-1", "run-1", "--repo", self.repo)
         code, p = self.run_cli(
             "validate", "t-1", "passed", "--summary", "ok",
             "--commands", "echo one", "--commands", "echo two",
@@ -531,14 +589,26 @@ class TestValidate(CliCase):
                                "--repo", self.repo)
         self.assertEqual(code, 2)
 
+    def test_validate_zero_run_rejected(self):
+        """零 run 任务的 validate → 退出码 2（S1 §2）。"""
+        self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+                     "--repo", self.repo)
+        code, p = self.run_cli("validate", "t-1", "passed",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("workflow run", p["error"])
+
 
 class TestReview(CliCase):
 
     def _prepared(self):
-        """start + validate 的正门夹具（review 顺序闸需要）。"""
+        """start + launch + validate 的正门夹具（零 run 拦截与 review
+        顺序闸需要，S1 §2）。"""
         self.blocks_file()
         self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
                      "--repo", self.repo)
+        self.run_cli("launch", "t-1", "run-1", "--repo", self.repo)
         self.run_cli("validate", "t-1", "passed", "--repo", self.repo)
 
     def test_review_success(self):
@@ -592,17 +662,92 @@ class TestReview(CliCase):
         self.assertEqual(code, 2)
         self.assertIn("verdict", p["error"])
 
+    def test_review_pending_records_and_rejects_findings(self):
+        """review pending（终审进行中登记，S1 §4）：记录块 findings 为
+        None、fix_rounds 不变；--findings → 退出码 2。"""
+        self._prepared()
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "pending",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["review"]["verdict"], "pending")
+        self.assertEqual(p["review"]["reviewer"], "glm-reviewer")
+        self.assertIsNone(p["review"]["findings"])
+        self.assertEqual(p["fix_rounds"], 0)
+        # 不允许带 --findings
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "pending",
+                               "--findings", "some findings",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("pending", p["error"])
+        self.assertIn("--findings", p["error"])
+
+    def test_review_zero_run_rejected(self):
+        """零 run 任务的 review → 退出码 2（先拒顺序闸一：无验收记录）。"""
+        self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+                     "--repo", self.repo)
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "ship",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+
+    def test_review_cap_park_reports_stop_for_armed_timer(self):
+        """上限停泊（S1 §4）：停泊且计时中的载体在挂 → 错误输出附带
+        停计时器的 stop 指令，退出码 2。"""
+        self._prepared()
+        # 预算内手动武装一个计时中的载体（wake_state == "armed"）
+        self.run_cli("wake", "t-1", "--armed", "bg-task-77",
+                     "--wake-at", "2026-09-01T11:05:00Z",
+                     "--repo", self.repo)
+        self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
+                     "--repo", self.repo)
+        self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
+                     "--repo", self.repo)
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("fix round cap (2) reached", p["error"])
+        self.assertIn("parked in waiting_user", p["error"])
+        self.assertEqual(p["wake"],
+                         {"action": "stop", "carrier_id": "bg-task-77"})
+        st = state.load_state(self.repo, "t-1")
+        self.assertEqual(st["status"], "waiting_user")
+        self.assertEqual(st["fix_rounds"], 2)
+        # 盘上载体已清（armed → none，carrier_id 保留）
+        self.assertEqual(st["resume"]["wake_state"], "none")
+        self.assertEqual(st["resume"]["carrier_id"], "bg-task-77")
+
 
 class TestFinish(CliCase):
 
+    def owned_blocks_file(self):
+        """blocks 文件落进 ownership 范围（src/a/**）：完成判定会拦
+        越界改动——blocks.json 放仓库根会被判越界。"""
+        return str(self.write_json(Path("src/a") / "blocks.json",
+                                   {"nodes": NODES}))
+
     def test_finish_three_outcomes(self):
-        self.blocks_file()
-        for outcome, status in (("complete", "completed"),
-                                ("fail", "failed"),
+        blocks = self.owned_blocks_file()
+        # complete：只在完成检查全过时成功——先 launch、validate，任务
+        # 以 --no-review 创建（无终审义务），然后 finish complete 成功
+        self.run_cli("start", "t-complete", "goal", "--blocks", blocks,
+                     "--no-review", "--repo", self.repo)
+        self.run_cli("launch", "t-complete", "run-1", "--repo", self.repo)
+        self.run_cli("validate", "t-complete", "passed",
+                     "--repo", self.repo)
+        code, p = self.run_cli("finish", "t-complete", "complete",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["status"], "completed")
+        self.assertEqual(p["wake"], {"action": "none"})
+        self.assertEqual(
+            state.load_state(self.repo, "t-complete")["status"],
+            "completed")
+        # fail / cancel 不变（零 run 任务直接收尾）
+        for outcome, status in (("fail", "failed"),
                                 ("cancel", "cancelled")):
             task_id = "t-" + outcome
-            self.run_cli("start", task_id, "goal", "--blocks",
-                         "blocks.json", "--repo", self.repo)
+            self.run_cli("start", task_id, "goal", "--blocks", blocks,
+                         "--repo", self.repo)
             code, p = self.run_cli("finish", task_id, outcome,
                                    "--repo", self.repo)
             self.assertEqual(code, 0, p)
@@ -611,10 +756,51 @@ class TestFinish(CliCase):
             self.assertEqual(
                 state.load_state(self.repo, task_id)["status"], status)
 
-    def test_finish_armed_outputs_stop_instruction(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+    def test_finish_complete_not_ready_blocks(self):
+        """finish complete 的完成判定（S1 §5）：零 run / 未验收 /
+        无裁决 → 退出码 2 且任务状态不变。"""
+        blocks = self.owned_blocks_file()
+        # 零 run：判定在无 run 拦截处 block
+        self.run_cli("start", "t-zerorun", "goal", "--blocks", blocks,
                      "--repo", self.repo)
+        before = self.state_bytes("t-zerorun")
+        code, p = self.run_cli("finish", "t-zerorun", "complete",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("task is not ready to complete", p["error"])
+        self.assertIn("no workflow run", p["error"])
+        self.assertEqual(self.state_bytes("t-zerorun"), before)
+        # 已 launch 未验收：实施中放行（pass）→ 退出码 2、状态不变
+        self.run_cli("start", "t-noval", "goal", "--blocks", blocks,
+                     "--no-review", "--repo", self.repo)
+        self.run_cli("launch", "t-noval", "run-1", "--repo", self.repo)
+        code, p = self.run_cli("finish", "t-noval", "complete",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("task is not ready to complete", p["error"])
+        self.assertEqual(
+            state.load_state(self.repo, "t-noval")["status"], "active")
+        # 验收已过、final_review 任务无裁决：判定在终审缺失处 block
+        self.run_cli("start", "t-noreview", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("launch", "t-noreview", "run-1", "--repo", self.repo)
+        self.run_cli("validate", "t-noreview", "passed",
+                     "--repo", self.repo)
+        code, p = self.run_cli("finish", "t-noreview", "complete",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("task is not ready to complete", p["error"])
+        self.assertEqual(
+            state.load_state(self.repo, "t-noreview")["status"], "active")
+
+    def test_finish_armed_outputs_stop_instruction(self):
+        # 完成判定通过的任务 finish complete：退出码 0 + 停泊中的计时
+        # 器 → stop 指令（armed → stop，沿用现状规则）
+        blocks = self.owned_blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--no-review", "--repo", self.repo)
+        self.run_cli("launch", "t-1", "run-1", "--repo", self.repo)
+        self.run_cli("validate", "t-1", "passed", "--repo", self.repo)
         self.run_cli("wake", "t-1", "--armed", "bg-task-77",
                      "--wake-at", "2026-09-01T11:05:00Z",
                      "--repo", self.repo)
@@ -709,7 +895,9 @@ class TestStatus(CliCase):
 
 class TestWake(CliCase):
 
-    def test_wake_readonly_decision_no_disk_write(self):
+    def test_wake_readonly_decision_leaves_task_state_unchanged(self):
+        # 只读判定：不改动任务状态（任务 state.json 字节不变）；会刷新
+        # 额度窗口缓存（resolve_window 写 quota-cache.json，不在断言面）
         self.blocks_file()
         self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
                      "--repo", self.repo)
@@ -744,7 +932,7 @@ class TestWake(CliCase):
         before = self.state_bytes("t-1")
         code, p = self.run_cli("wake", "t-1", "--repo", self.repo)
         self.assertEqual(code, 0)
-        self.assertEqual(p["action"], "waiting_user")
+        self.assertEqual(p["action"], "budget_exhausted")
         self.assertEqual(p["rearm"], {"action": "none",
                                       "reason": "budget_exhausted"})
         self.assertEqual(self.state_bytes("t-1"), before)
@@ -804,18 +992,53 @@ class TestWake(CliCase):
         self.assertIn("wake t-1 --repo", p["rearm"]["message"])
 
     def test_wake_resume_budget_exhausted(self):
+        # S1 §3：前三次 --resume 照常计数；第四次（active 的 auto 任务
+        # 预算用完）停泊进 waiting_user、count 仍为 3、退出码 0
+        self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+                     "--repo", self.repo)
+        for expected_count in (1, 2, 3):
+            code, p = self.run_cli("wake", "t-1", "--resume",
+                                   "--repo", self.repo)
+            self.assertEqual(code, 0)
+            self.assertEqual(p["action"], "resume")
+            self.assertEqual(p["count"], expected_count)
+            self.assertEqual(p["status"], "active")
+        code, p = self.run_cli("wake", "t-1", "--resume",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertEqual(p["action"], "budget_exhausted")
+        self.assertEqual(p["status"], "waiting_user")
+        self.assertEqual(p["count"], 3)
+        self.assertEqual(p["max"], 3)
+        self.assertEqual(p["rearm"],
+                         {"action": "none", "reason": "budget_exhausted"})
+        self.assertNotIn("wake", p)
+        self.assertEqual(
+            state.load_state(self.repo, "t-1")["status"], "waiting_user")
+
+    def test_wake_resume_budget_exhausted_armed_reports_stop(self):
+        # 停泊前 wake_state == "armed" → 输出附带停计时器的 stop 指令
+        # （计时中的载体在挂：三次 --resume 后重新武装，第四次停泊）
         self.blocks_file()
         self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
                      "--repo", self.repo)
         self.run_cli("wake", "t-1", "--resume", "--repo", self.repo)
         self.run_cli("wake", "t-1", "--resume", "--repo", self.repo)
         self.run_cli("wake", "t-1", "--resume", "--repo", self.repo)
+        self.run_cli("wake", "t-1", "--armed", "bg-task-77",
+                     "--wake-at", "2026-09-01T11:05:00Z",
+                     "--repo", self.repo)
         code, p = self.run_cli("wake", "t-1", "--resume",
                                "--repo", self.repo)
         self.assertEqual(code, 0)
-        self.assertEqual(p["count"], 3)
-        self.assertEqual(p["rearm"], {"action": "none",
-                                      "reason": "budget_exhausted"})
+        self.assertEqual(p["action"], "budget_exhausted")
+        self.assertEqual(p["status"], "waiting_user")
+        self.assertEqual(p["wake"],
+                         {"action": "stop", "carrier_id": "bg-task-77"})
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["resume"]["wake_state"], "none")
+        self.assertEqual(loaded["resume"]["carrier_id"], "bg-task-77")
 
     def test_wake_resume_waiting_user_back_to_active(self):
         # R1 §1：waiting_user 任务的「继续」不消耗自动预算——count 不
@@ -869,7 +1092,7 @@ class TestWake(CliCase):
         self.blocks_file()
         self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
                      "--repo", self.repo)
-        self.run_cli("finish", "t-1", "complete", "--repo", self.repo)
+        self.run_cli("finish", "t-1", "fail", "--repo", self.repo)
         code, p = self.run_cli("wake", "t-1", "--resume",
                                "--repo", self.repo)
         self.assertEqual(code, 2)

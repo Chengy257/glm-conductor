@@ -39,7 +39,8 @@ CLI_USAGE = (
     "  review <task_id> <reviewer> <verdict> [--findings <s>]"
     " [--repo <path>]\n"
     "  finish <task_id> <complete|fail|cancel> [--note <s>]"
-    " [--repo <path>]\n"
+    " [--repo <path>]"
+    " (complete succeeds only when every completion check passes)\n"
     "  status [<task_id>] [--repo <path>]\n"
     "  wake <task_id> [--resume | --wait |"
     " --armed <carrier_id> --wake-at <iso>] [--repo <path>]\n"
@@ -101,11 +102,20 @@ CLI_USAGE_VALIDATE = (
 CLI_USAGE_REVIEW = (
     "review requires <task_id> <reviewer> <verdict>"
     " and accepts only --findings <s> and --repo <path> as"
-    " optional arguments.")
+    " optional arguments."
+    " verdict \"pending\" takes no --findings.")
+CLI_REVIEW_PENDING_FINDINGS = (
+    "review: verdict \"pending\" takes no --findings; record them"
+    " later with the final verdict (ship / fix-first / rethink).")
 CLI_USAGE_FINISH = (
     "finish requires <task_id> <complete|fail|cancel>"
     " and accepts only --note <s> and --repo <path> as optional"
-    " arguments.")
+    " arguments."
+    " complete succeeds only when every completion check passes.")
+CLI_FINISH_OUTCOME_INVALID = (
+    "finish: outcome %r is not in the allowed values"
+    " (complete, fail, cancel).")
+CLI_FINISH_NOT_READY = "task is not ready to complete: %s"
 CLI_FINISH_OUTCOME_INVALID = (
     "finish: outcome %r is not in the allowed values"
     " (complete, fail, cancel).")
@@ -218,6 +228,13 @@ TASK_LAUNCH_GUARD_CONFLICT = (
 
 # —— 任务级验证 / 审查 ——
 
+# 零 run 拦截（record_validation / record_review 共用；op = 入口名）：
+# 任务还没有任何实施 run——实施必须交给工作流（compile、
+# CreateWorkflow、launch），主会话不得自施验收 / 终审
+TASK_NO_WORKFLOW_RUN = (
+    "%s: task %s has no workflow run yet; implementation must be "
+    "delegated to a workflow first (compile, CreateWorkflow, then "
+    "`launch <task_id> <run_id>`)")
 TASK_REVIEW_NO_VALIDATION = (
     "record_review: task %s has no validation record yet; "
     "refusing to record the review "
@@ -263,6 +280,10 @@ TASK_RECORD_REVIEW_VERDICT_INVALID = (
 TASK_RECORD_REVIEW_FINDINGS_INVALID = (
     "record_review: findings must be a non-empty string or None, "
     "got %r")
+# pending（终审进行中）只登记事实、不带发现：findings 归最终裁决
+TASK_REVIEW_PENDING_FINDINGS_INVALID = (
+    "record_review: a pending verdict records no findings; pass "
+    "them later with the final verdict (ship / fix-first / rethink)")
 
 # —— 状态推进（set_status；终态只能经 complete / fail / cancel） ——
 

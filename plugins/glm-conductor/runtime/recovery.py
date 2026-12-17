@@ -104,6 +104,18 @@ ACTION_HINT_TEMPLATES = {
         "Run `finish <task_id> complete`.",
 }
 
+# validate 提示的验收状态分叉（validation.status == "failed" 时的
+# 逐字模板；未记录 → 保持 NEXT_ACTION_VALIDATE 的现有原文）
+ACTION_HINT_VALIDATE_FAILED_TEMPLATE = (
+    "Validation failed: write fix blocks and go back to implementation,"
+    " or re-run the verification and validate <task_id> passed.")
+
+# 终审进行中（review.verdict == "pending"）的逐字模板；其它情况保持
+# NEXT_ACTION_FINAL_REVIEW 的现有提示
+ACTION_HINT_FINAL_REVIEW_PENDING_TEMPLATE = (
+    "The final review is in flight: wait for its result, then record"
+    " it with review <task_id> <reviewer> <verdict>.")
+
 # 字段缺失 / 形状异常时的占位值（恢复层照实呈现不猜测）
 FALLBACK_NO_GOAL = "(no goal)"
 FALLBACK_UNKNOWN = "unknown"
@@ -293,7 +305,9 @@ def _render_task(entry):
 
     段序冻结：空行 / Task / Goal / Status / Next action / Hint。Next
     action 恒为 NEXT_ACTIONS 词汇逐字（测试锚定）；Hint 为对应操作
-    提示（<task_id> 已替换为实际任务 id）。
+    提示（<task_id> 已替换为实际任务 id），validate 按验收状态分叉
+    （failed → 回实施面提示）、final_review 按裁决分叉（pending →
+    终审进行中提示），其余动作保持现有提示（S1 §7）。
     """
     task_id = entry.get("task_id")
     task_id = task_id if isinstance(task_id, str) and task_id \
@@ -314,6 +328,17 @@ def _render_task(entry):
         NEXT_ACTION_LINE_TEMPLATE % action,
     ]
     hint = _action_hint(action, task_id)
+    # validate 按验收状态分叉：failed → 回实施面提示（未记录保持
+    # 现有原文）；final_review 按裁决分叉：pending → 终审进行中提示
+    # （其它裁决保持现有提示）——S1 §7
+    if action == NEXT_ACTION_VALIDATE \
+            and entry.get("validation_status") == "failed":
+        hint = ACTION_HINT_VALIDATE_FAILED_TEMPLATE.replace(
+            "<task_id>", task_id)
+    elif action == NEXT_ACTION_FINAL_REVIEW \
+            and entry.get("review_verdict") == "pending":
+        hint = ACTION_HINT_FINAL_REVIEW_PENDING_TEMPLATE.replace(
+            "<task_id>", task_id)
     if hint is not None:
         lines.append(HINT_LINE_TEMPLATE % hint)
     return lines

@@ -110,7 +110,7 @@ GLM Conductor 是一个 ZCode 插件：主会话（强模型）只做分析、�
 | `launch <task> <run_id>` | 取仓库写锁并登记这次运行 |
 | `validate <task> <passed\|failed>` | 记录你的验收，绑定到那份改动 |
 | `review <task> <reviewer> <verdict>` | 记录终审裁决：`ship`、`fix-first` 或 `rethink` |
-| `finish <task> <complete\|fail\|cancel>` | 结束任务、释放写锁、停掉计时器 |
+| `finish <task> <complete\|fail\|cancel>` | 结束任务、释放写锁、停掉计时器；`complete` 仅在完成检查全部通过时成功 |
 | `status [<task>]` | 任务、写锁、生效配置 |
 | `wake <task> [--resume\|--wait\|--armed <id> --wake-at <iso>]` | 续跑判定与记账 |
 | `config <get\|set\|list> [--user]` | 读取或修改默认值 |
