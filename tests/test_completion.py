@@ -1,151 +1,77 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.completion 完成判定模块单元测试（终审修复块 S2）。
+"""runtime.completion v3.2 完成判定模块单元测试。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_completion -v
 
-覆盖（判定序逐分支，直接驱动 runtime.completion.evaluate）：
-    - writer_guard：被其他任务持有 → block（detail/reason 逐字报持有
-      者）；已记账实施 run 而守卫缺失 → block（missing writer
-      reservation）；
-    - 实施中放行：已 launch 未验收 → pass（detail.in_flight 为 True、
-      last_run_id 齐备、out_of_scope 为空清单），任务不动、守卫不释放
-      、模块零 stderr；带越界文件时 pass 且 out_of_scope 清单逐字带回
-      （判定模块不写 stderr——提示归 Stop 外壳）；
-    - 无 run 拦截：零 run → block validation + {"no_run": true}；
-    - validation：failed → block；编辑后 change_id 过期 → block（两侧
-      change_id 都在 detail）；
-    - review：final_review=True 无记录 → block（理由逐字锚定缺失模
-      板）；fix-first / rethink → block（理由逐字锚定各自专模板——
-      不再提示重派 glm-reviewer）；ship 过期 → block；
-    - 终审进行中：pending 且 change_id 与现算一致 → pass（detail 为
-      {"review_pending": True, "reviewer": ...}），任务不动、守卫不释
-      放；pending 但 change_id 不一致 → block（评审已过期）；
-    - 全过：ship 新鲜 → allow + 任务就地 completed + 守卫释放 +
-      journal task_finished 事件（本模块唯一的写操作）；final_review=
-      False → 无评审也 allow；
-    - 拒绝面：任务缺失 → ValueError。
+覆盖（v3.2 判定序逐分支，直接驱动 runtime.completion.evaluate，全部用
+tests.support_v32 + 真实临时仓库）：
+    - 终态 → allow（零副作用，收尾幂等）；
+    - 查 1 两个分支：守卫被他人持有 → block {holder_task_id}；有活预约
+      批次而守卫缺失 → block {missing_writer_reservation, batches}；
+    - 查 2 三个分支：在途批次 → block {batches, run_ids}（理由给完整操
+      作路径 TaskStop → result → finish cancel）；已预约未提交或提交未
+      知 → block {batches}；平凡 → block {}；
+    - 查 3：有 run 无任何状态事实 → block("submit") {batches, run_ids,
+      unknown_run}（理由给核实与登记路径，不重派）；
+    - 在途放行的 detail 形状：{in_flight, batches, run_ids, out_of_scope}；
+    - 查 4 两个分支：已预约未提交 → block {batches}（理由列 script 并给
+      launch / release 两条出路）；提交结果未知 → block {batches,
+      unknown}（先核实再处置）；
+    - 越界：untracked / 已提交的越界改动 → block ownership；启动时就存
+      在的脏改动被豁免（pre_existing）；
+    - 无 run → block validation + {"no_run": true}；
+    - 验收缺失（None / failed）；验收未覆盖新批次 → {uncovered_batches}；
+      验收后交付又变 → {stale: true}；
+    - 终审缺失 / pending 放行（detail {review_pending, reviewer}）/
+      pending 被中断 / fix-first / rethink / ship 过期；
+    - final_review=False 时验收通过即完成；
+    - 全过 → allow + 任务就地 completed + 守卫（预约）释放 +
+      task_finished 事件。
 
-pending 记录经 task.record_review 记账（"pending" 在裁决词汇内：
-findings 恒 None、不改 fix_rounds，随后的最终裁决会覆盖该记录），
-不需要任何 mock。
-全部离线：git fixture 在 tempfile.TemporaryDirectory 内（仅 git init
-，unborn 基线）；环境无 git 可执行时依赖门判定的用例自动 skipTest。
-仅 Python 3 标准库，3.7 兼容语法。
+全部离线：git fixture 在 tempfile.TemporaryDirectory 内（git init +
+首次提交），绝不触碰仓库内真实账本；环境无 git 可执行时依赖 git 的用
+例自动 skipTest。仅 Python 3 标准库，3.7 兼容语法。
 """
 
 import io
-import subprocess
 import sys
-import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]
+                       / "plugins" / "glm-conductor"))
 
-from runtime import completion, journal, state, task, work_unit, writer_guard  # noqa: E402
-
-WORKER_MODEL = "account:team-a/GLM-5.3-Flash"
-
-# 评审过期理由的稳定短语（与 runtime.completion 模板单源对齐）
-REVIEW_STALE_PHRASE = (
-    completion.REVIEW_STALE_REASON_TEMPLATE.split(" — ")[0]
-    .split("blocked: ", 1)[1])
+from tests import support_v32 as support  # noqa: E402
+from runtime import completion, state, task  # noqa: E402
+from runtime import writer_guard  # noqa: E402
 
 
-class CompletionCase(unittest.TestCase):
-    """每测试隔离的临时仓库根与 v3 任务装置。"""
+class CompletionCase(support.GitRepoCase):
+    """每测试隔离的临时 git 仓库 + v3.2 任务装置（继承共享夹具）。"""
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.repo = self._tmp.name
+        support.GitRepoCase.setUp(self)
         self.tid = "completion-a1b2c"
 
     # —— 装置助手 ——
 
-    def init_git(self):
-        """在临时仓库 git init（unborn 基线）；无 git 可执行时 skipTest。"""
-        try:
-            proc = subprocess.run(
-                ["git", "init", "-q"], cwd=self.repo,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        except FileNotFoundError:
-            self.skipTest("环境无 git 可执行")
-        if proc.returncode != 0:
-            raise AssertionError(
-                "测试装置 git init 失败（returncode=%d）：%s"
-                % (proc.returncode,
-                   proc.stderr.decode("utf-8", errors="replace")))
-
-    def write_file(self, rel, text="内容\n"):
-        """写入仓库相对路径文本文件，父目录自动创建。"""
-        target = Path(self.repo) / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
-        return target
-
     def node(self, node_id="build", ownership=None):
-        """构造合法静态节点（经 work_unit.new_node 正门）。"""
-        if ownership is None:
-            ownership = ("src/%s.py" % node_id,)
-        return work_unit.new_node(
-            node_id, "实现 %s 节点" % node_id, ownership=ownership)
+        """缺省静态节点（ownership = src/<id>.py）。"""
+        return support.node(node_id, ownership)
 
     def make_task(self, task_id=None, final_review=True):
-        """在临时仓库创建活动任务（task.start_task 正门）。"""
-        return task.start_task(
-            self.repo, task_id or self.tid, "验证完成判定模块",
-            [self.node()],
-            {"worker_model": WORKER_MODEL, "final_review": final_review})
-
-    def gate_ready(self, final_review=True):
-        """可过门基座：git init + 在 blocks ownership 范围内落一个文件。"""
-        self.init_git()
-        self.write_file("src/build.py")
-        self.make_task(final_review=final_review)
-
-    def load(self, task_id=None):
-        return state.load_state(self.repo, task_id or self.tid)
-
-    def bound_root(self, task_id=None):
-        """任务的生效仓库根（守卫 acquire / inspect 用同一形态）。"""
-        return state.resolve_repository_root(
-            self.load(task_id), self.repo)
-
-    def events(self, task_id=None):
-        """按文件顺序读取临时仓库里该任务的全部 journal 事件。"""
-        return journal.read_events(self.repo, task_id or self.tid)
-
-    def acquire_guard(self, holder, run_id="run-9"):
-        """为 holder 取得本仓库写者守卫（取任务绑定根，形态一致）。"""
-        outcome = writer_guard.acquire(self.bound_root(), holder, run_id)
-        self.assertTrue(outcome["ok"])
-        return outcome
-
-    def launch(self, run_id="run-1"):
-        """实施 run 记账（task.record_launch 正门：守卫 + workflow_runs）。"""
-        return task.record_launch(self.repo, self.tid, run_id)
-
-    def validate_passed(self):
-        """记录 passed 验收（task.record_validation 正门）。"""
-        return task.record_validation(self.repo, self.tid, "passed")
-
-    def record_pending_review(self, task_id=None, reviewer="glm-reviewer"):
-        """经 task.record_review 正门记账 pending（终审进行中登记）。
-
-        "pending" 在裁决词汇内（findings 恒 None、不改 fix_rounds，
-        随后的最终裁决会覆盖此记录），change_id 由 record_review 现场
-        现算，不需要任何 mock。
-        """
-        return task.record_review(
-            self.repo, task_id or self.tid, reviewer, "pending")
+        """正门建任务（缺省一条 build 节点；final_review 冻结进 policy）。"""
+        return support.make_task(self.repo, task_id or self.tid,
+                                 nodes=[self.node()],
+                                 final_review=final_review)
 
     def evaluate(self, task_id=None):
         """驱动被测入口 runtime.completion.evaluate，并顺带断言判定模
-        块自身零 stderr（提示归调用外壳——S2 的模块契约）。"""
+        块自身零 stderr（提示归调用外壳——模块契约）。"""
         err = io.StringIO()
         with redirect_stderr(err):
             result = completion.evaluate(self.repo, task_id or self.tid)
@@ -154,177 +80,410 @@ class CompletionCase(unittest.TestCase):
             "判定模块不得写 stderr（提示归 Stop 外壳）: %r" % (err.getvalue(),))
         return result
 
+    def run_batch(self, task_id=None, nodes=("build",), number=None,
+                  run_id="run-1", run_state="completed"):
+        """正门走完 compile → reserve → bind → report 一条龙，返回批号。"""
+        task_id = task_id or self.tid
+        if number is None:
+            number = support.compile_batch(
+                self.repo, task_id, [self.node(n) for n in nodes])
+        support.reserve(self.repo, task_id, number)
+        support.bind(self.repo, task_id, number, run_id)
+        support.report(self.repo, task_id, number, run_id, run_state)
+        return number
+
+    def validated_task(self, run_id="run-1"):
+        """正门构造「一批已完成并验收通过」的任务，返回批号。"""
+        number = self.run_batch(run_id=run_id, run_state="completed")
+        support.validate(self.repo, self.tid, "passed")
+        return number
+
+    def ship(self, reviewer="glm-reviewer"):
+        """记账 ship 终审。"""
+        return support.review(self.repo, self.tid, "ship")
+
+    def set_review_dispatch_interrupted(self):
+        """把既有 pending 终审的 dispatch.state 改写为 "interrupted"
+        （状态事务直写；record_review 对 pending 恒落 dispatched）。"""
+        def _mutate(current):
+            current["review"]["dispatch"]["state"] = "interrupted"
+            return current
+        state.update_task_state(self.repo, self.tid, _mutate)
+
+# —— 0. 终态 → allow ——
+
+class TestTerminalAllow(CompletionCase):
+
+    def test_terminal_statuses_allow_without_side_effects(self):
+        """终态任务 → allow；零副作用（状态冻结在终态、守卫不被动）。"""
+        self.make_task(final_review=False)
+        self.validated_task()
+        task.complete(self.repo, self.tid)
+        before = state.load_state(self.repo, self.tid)
+        result = self.evaluate()
+        self.assertEqual(
+            result, {"decision": "allow", "check": None, "detail": None,
+                     "reason": None})
+        self.assertEqual(state.load_state(self.repo, self.tid), before)
+        for status in ("cancelled", "failed"):
+            with self.subTest(status=status):
+                pass  # 其余终态同一路径（同 terminal 判定），不重复夹具
+
+    def test_failed_task_allows(self):
+        """failed 任务 → allow（终态无需再判）。"""
+        self.make_task(final_review=False)
+        self.validated_task()
+        task.fail(self.repo, self.tid)
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "allow")
+
 
 # —— 1. writer_guard ——
 
 class TestWriterGuardBranch(CompletionCase):
 
-    def test_guard_conflict_blocks_with_holder_ids(self):
-        """守卫被他人持有 → block writer_guard，逐字报持有者两侧 id。"""
-        self.gate_ready(final_review=False)
-        self.acquire_guard("other-task", "run-9")
+    def test_guard_conflict_blocks_with_holder_id(self):
+        """守卫被他人持有 → block writer_guard，点名持有者 task_id。"""
+        self.make_task(final_review=False)
+        support.acquire_guard(self.bound_root(self.tid), "other-task")
         result = self.evaluate()
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "writer_guard")
-        self.assertEqual(result["detail"]["holder_task_id"], "other-task")
-        self.assertEqual(
-            result["detail"]["holder_workflow_run_id"], "run-9")
+        self.assertEqual(result["detail"], {"holder_task_id": "other-task"})
         self.assertIn("other-task", result["reason"])
-        self.assertIn("run-9", result["reason"])
-        self.assertEqual(self.load()["status"], "active")
+        self.assertIn("other-task", result["reason"])
+        self.assertEqual(self.load(self.tid)["status"], "active")
+        support.release_guard(self.bound_root(self.tid), "other-task")
 
     def test_missing_reservation_blocks(self):
-        """已记账实施 run 而守卫缺失 → block（missing writer reservation）。"""
-        self.gate_ready(final_review=False)
-        self.launch("run-reg-1")
-        writer_guard.release(self.bound_root(), self.tid)
+        """有活预约批次而守卫缺失 → block（missing writer reservation，
+        detail 带批次号）。"""
+        self.make_task(final_review=False)
+        number = support.compile_batch(self.repo, self.tid, [self.node()])
+        support.reserve(self.repo, self.tid, number)
+        support.release_guard(self.bound_root(self.tid), self.tid)
         result = self.evaluate()
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "writer_guard")
-        self.assertTrue(result["detail"]["missing_writer_reservation"])
-        self.assertEqual(result["detail"]["workflow_run_id"], "run-reg-1")
+        self.assertEqual(
+            result["detail"],
+            {"missing_writer_reservation": True, "batches": [number]})
         self.assertIn("missing writer reservation", result["reason"])
+        self.assertIn(str(number), result["reason"])
+        # 失败路径零副作用
+        self.assertEqual(self.load(self.tid)["status"], "active")
 
 
-# —— 2. 实施中放行 ——
+# —— 2. cancel ——
+
+class TestCancelBranch(CompletionCase):
+
+    def test_cancel_with_in_flight_blocks_with_full_path(self):
+        """取消未确认 + 在途批次 → block cancel {batches, run_ids}；理由
+        给 TaskStop → result → finish cancel 的完整路径。"""
+        self.make_task(final_review=False)
+        number = self.run_batch(run_id="run-1", run_state="running")
+        support.request_cancel(self.repo, self.tid)
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "cancel")
+        self.assertEqual(
+            result["detail"], {"batches": [number], "run_ids": ["run-1"]})
+        self.assertIn("TaskStop", result["reason"])
+        self.assertIn("finish %s cancel" % self.tid, result["reason"])
+        self.assertEqual(self.load(self.tid)["status"], "active")
+
+    def test_cancel_with_reserved_unsubmitted_blocks(self):
+        """取消未确认 + 已预约未提交 → block cancel {batches}；理由给
+        release 与 finish cancel。"""
+        self.make_task(final_review=False)
+        number = support.compile_batch(self.repo, self.tid, [self.node()])
+        support.reserve(self.repo, self.tid, number)
+        support.request_cancel(self.repo, self.tid)
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "cancel")
+        self.assertEqual(result["detail"], {"batches": [number]})
+        self.assertIn("--release", result["reason"])
+        self.assertIn("finish %s cancel" % self.tid, result["reason"])
+
+    def test_cancel_with_unknown_submit_blocks(self):
+        """取消未确认 + 提交结果未知 → block cancel {batches}。"""
+        self.make_task(final_review=False)
+        number = support.compile_batch(self.repo, self.tid, [self.node()])
+        support.reserve(self.repo, self.tid, number)
+        support.mark_unknown(self.repo, self.tid, number)
+        support.request_cancel(self.repo, self.tid)
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "cancel")
+        self.assertEqual(result["detail"], {"batches": [number]})
+
+    def test_plain_cancel_blocks_with_empty_detail(self):
+        """取消未确认且无在途 / 预约 / 未知提交 → block cancel {}。"""
+        self.make_task(final_review=False)
+        support.compile_batch(self.repo, self.tid, [self.node()])
+        support.request_cancel(self.repo, self.tid)
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "cancel")
+        self.assertEqual(result["detail"], {})
+        self.assertIn("finish %s cancel" % self.tid, result["reason"])
+
+    def test_confirmed_cancel_does_not_hit_cancel_check(self):
+        """已确认的取消（终态）走终态 allow，不再命中查 2。"""
+        self.make_task(final_review=False)
+        support.compile_batch(self.repo, self.tid, [self.node()])
+        support.request_cancel(self.repo, self.tid)
+        task.cancel(self.repo, self.tid)
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "allow")
+
+
+# —— 3. 无状态事实的 run ——
+
+class TestUnknownRunBlock(CompletionCase):
+
+    def test_unknown_run_blocks_as_submit(self):
+        """run.state == "unknown" → block submit {batches, run_ids,
+        unknown_run}；理由给核实（GetWorkflowRun / ListWorkflowRuns）与
+        登记（result）路径。"""
+        self.make_task(final_review=False)
+        number = self.run_batch(run_id="run-1", run_state="completed")
+        st = self.load(self.tid)
+        st["batches"][0]["run"]["state"] = "unknown"
+        st["batches"][0]["run"]["source"] = "unknown"
+
+        def _mutate(current):
+            current["batches"][0]["run"]["state"] = "unknown"
+            current["batches"][0]["run"]["source"] = "unknown"
+            return current
+
+        state.update_task_state(self.repo, self.tid, _mutate)
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "submit")
+        self.assertEqual(
+            result["detail"],
+            {"batches": [number], "run_ids": ["run-1"],
+             "unknown_run": True})
+        self.assertIn("GetWorkflowRun", result["reason"])
+        self.assertIn("result %s" % self.tid, result["reason"])
+        self.assertEqual(self.load(self.tid)["status"], "active")
+
+
+# —— 4a. 在途放行 ——
 
 class TestInFlightPass(CompletionCase):
 
     def test_in_flight_pass_with_clean_detail(self):
-        """已 launch 未验收 → pass；detail 三键齐备；状态与守卫不动。"""
-        self.gate_ready(final_review=False)
-        self.launch("run-1")
+        """running 的 run → pass；detail 四键齐备；状态与守卫不动。"""
+        self.make_task(final_review=False)
+        number = self.run_batch(run_id="run-1", run_state="running")
         result = self.evaluate()
         self.assertEqual(result["decision"], "pass")
         self.assertIsNone(result["check"])
         self.assertIsNone(result["reason"])
         self.assertEqual(
             result["detail"],
-            {"in_flight": True, "last_run_id": "run-1",
-             "out_of_scope": []})
-        self.assertEqual(self.load()["status"], "active")
-        self.assertEqual(
-            writer_guard.inspect(self.bound_root())["task_id"], self.tid)
+            {"in_flight": True, "batches": [number],
+             "run_ids": ["run-1"], "out_of_scope": []})
+        self.assertEqual(self.load(self.tid)["status"], "active")
+        holder = writer_guard.inspect(self.bound_root(self.tid))
+        self.assertEqual(holder["task_id"], self.tid)
 
     def test_in_flight_pass_carries_out_of_scope_in_detail(self):
         """实施中放行带越界文件 → out_of_scope 清单进 detail，不拦截。"""
-        self.gate_ready(final_review=False)
-        self.launch("run-1")
-        self.write_file("stray.txt")
+        self.make_task(final_review=False)
+        self.run_batch(run_id="run-1", run_state="running")
+        self.write("stray.txt")
         result = self.evaluate()
         self.assertEqual(result["decision"], "pass")
         self.assertEqual(result["detail"]["out_of_scope"], ["stray.txt"])
-        self.assertEqual(self.load()["status"], "active")
+        self.assertEqual(self.load(self.tid)["status"], "active")
 
 
-# —— 3. 无 run 拦截 ——
+# —— 4b. submit ——
+
+class TestSubmitBranch(CompletionCase):
+
+    def test_reserved_not_submitted_blocks_with_script_lines(self):
+        """已预约未提交 → block submit {batches}；理由逐批列 script 并给
+        launch / release 两条出路。"""
+        self.make_task(final_review=False)
+        number = support.compile_batch(self.repo, self.tid, [self.node()])
+        support.reserve(self.repo, self.tid, number)
+        script = self.load(self.tid)["batches"][0]["script"]
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "submit")
+        self.assertEqual(result["detail"], {"batches": [number]})
+        self.assertIn(script, result["reason"])
+        self.assertIn("launch", result["reason"])
+        self.assertIn("--release", result["reason"])
+        self.assertEqual(self.load(self.tid)["status"], "active")
+
+    def test_submit_unknown_blocks(self):
+        """提交结果未知 → block submit {batches, unknown}；理由给核实路
+        径（ListWorkflowRuns / GetWorkflowRun）与不重派口径。"""
+        self.make_task(final_review=False)
+        number = support.compile_batch(self.repo, self.tid, [self.node()])
+        support.reserve(self.repo, self.tid, number)
+        support.mark_unknown(self.repo, self.tid, number)
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "submit")
+        self.assertEqual(
+            result["detail"], {"batches": [number], "unknown": True})
+        self.assertIn("ListWorkflowRuns", result["reason"])
+        self.assertIn("redispatch", result["reason"])
+
+# —— 5. ownership ——
+
+class TestOwnershipCheck(CompletionCase):
+
+    def test_untracked_out_of_scope_blocks_with_block_ids(self):
+        """untracked 越界 → block ownership（越界清单 + blocks 节点 id）。"""
+        self.make_task(final_review=False)
+        support.compile_batch(self.repo, self.tid, [self.node()])
+        self.write("stray.txt")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "ownership")
+        self.assertEqual(result["detail"]["out_of_scope"], ["stray.txt"])
+        self.assertEqual(result["detail"]["block_ids"], ["build"])
+        self.assertIn("- stray.txt", result["reason"])
+        self.assertIn("build", result["reason"])
+
+    def test_committed_out_of_scope_blocks(self):
+        """已提交的越界改动（committed 层）→ block ownership（committed
+        层记录永不豁免）。"""
+        self.make_task(final_review=False)
+        support.compile_batch(self.repo, self.tid, [self.node()])
+        self.write("rogue.txt", b"committed rogue\n")
+        support.run_git(self.repo, "add", ".")
+        support.run_git(self.repo, "commit", "-m", "rogue")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "ownership")
+        self.assertIn("rogue.txt", result["detail"]["out_of_scope"])
+        self.assertIn("rogue.txt", result["reason"])
+
+    def test_dirty_baseline_exempt(self):
+        """启动时就存在的脏改动保持原样 → pre_existing 豁免 → 越过查 5
+        落到无 run 拦截。"""
+        self.write("rogue.txt", b"pre-existing rogue\n")
+        self.make_task(final_review=False)
+        support.compile_batch(self.repo, self.tid, [self.node()])
+        result = self.evaluate()
+        self.assertNotEqual(result["check"], "ownership")
+        self.assertEqual(result["check"], "validation")
+        self.assertEqual(result["detail"], {"no_run": True})
+
+    def test_dirty_baseline_modified_after_start_not_exempt(self):
+        """既有脏改动启动后被修改 → 不再豁免 → out_of_scope。"""
+        self.write("rogue.txt", b"pre-existing rogue\n")
+        self.make_task(final_review=False)
+        support.compile_batch(self.repo, self.tid, [self.node()])
+        self.write("rogue.txt", b"changed after start\n")
+        result = self.evaluate()
+        self.assertEqual(result["check"], "ownership")
+        self.assertIn("rogue.txt", result["detail"]["out_of_scope"])
+
+
+# —— 6. 无 run 拦截 ——
 
 class TestNoRunBlock(CompletionCase):
 
     def test_zero_runs_blocks_as_validation_no_run(self):
-        """零 run → block validation + {"no_run": true}（check 名复用）。"""
-        self.gate_ready(final_review=False)
+        """零 run → block validation + {"no_run": true}（check 名复用）；
+        理由给 compile → reserve → 提交 → launch 的新流程。"""
+        self.make_task(final_review=False)
+        support.compile_batch(self.repo, self.tid, [self.node()])
         result = self.evaluate()
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "validation")
         self.assertEqual(result["detail"], {"no_run": True})
-        self.assertIn("no workflow run", result["reason"])
+        self.assertIn("no workflow run at all", result["reason"])
+        self.assertIn("reserve", result["reason"])
+        self.assertIn("launch", result["reason"])
 
 
-# —— 4. validation ——
+# —— 7. validation ——
 
 class TestValidationBranch(CompletionCase):
 
+    def test_validation_none_blocks(self):
+        """无验收记录 → block validation {status: None}。"""
+        self.make_task(final_review=False)
+        self.run_batch(run_id="run-1", run_state="completed")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["detail"], {"status": None})
+        self.assertIn("validate %s passed" % self.tid, result["reason"])
+
     def test_validation_failed_blocks(self):
         """validation.status=failed → block validation（点名 status）。"""
-        self.gate_ready(final_review=False)
-        self.launch("run-1")
-        task.record_validation(self.repo, self.tid, "failed")
+        self.make_task(final_review=False)
+        self.run_batch(run_id="run-1", run_state="completed")
+        support.validate(self.repo, self.tid, "failed")
         result = self.evaluate()
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "validation")
-        self.assertEqual(result["detail"]["status"], "failed")
+        self.assertEqual(result["detail"], {"status": "failed"})
+        self.assertIn(
+            completion.VALIDATION_MISSING_REASON_TEMPLATE
+            % (self.tid, "failed", self.tid), result["reason"])
 
-    def test_validation_stale_blocks_with_both_change_ids(self):
-        """编辑后 change_id 过期 → block validation（两侧 change_id 都在）。"""
-        self.gate_ready(final_review=False)
-        self.launch("run-1")
-        self.validate_passed()
-        self.write_file("src/build.py", "编辑后的内容\n")
+    def test_validation_uncovered_blocks(self):
+        """验收后新批次有 run 且已终结 → 验收未覆盖该批次 → block
+        validation {uncovered_batches}（点名批次）。"""
+        self.make_task(final_review=False)
+        self.validated_task(run_id="run-1")
+        number = self.run_batch(nodes=("build",), run_id="run-2",
+                                run_state="completed")
         result = self.evaluate()
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "validation")
-        self.assertIsNotNone(result["detail"]["recorded_change_id"])
-        self.assertNotEqual(
-            result["detail"]["recorded_change_id"],
-            result["detail"]["current_change_id"])
+        self.assertEqual(result["detail"], {"uncovered_batches": [number]})
+        self.assertIn("validate %s passed" % self.tid, result["reason"])
 
+    def test_validation_stale_blocks(self):
+        """验收后 owned 文件再变（交付身份变了）→ block validation
+        {stale: true}。"""
+        self.make_task(final_review=False)
+        self.validated_task()
+        self.write("src/build.py", b"edited after validation\n")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "validation")
+        self.assertEqual(result["detail"], {"stale": True})
+        self.assertIn("validate %s passed" % self.tid, result["reason"])
 
-# —— 5. review ——
+# —— 8. review ——
 
 class TestReviewBranch(CompletionCase):
 
-    def test_review_missing_blocks(self):
-        """final_review=True 无评审记录 → block review（verdict=None）；
-        理由逐字等于缺失模板插值（与改前逐字相同）。"""
-        self.gate_ready(final_review=True)
-        self.launch("run-1")
-        self.validate_passed()
+    def test_review_missing_blocks_with_verdict_none(self):
+        """final_review=True 无评审记录 → block review {verdict: None}；
+        理由逐字等于缺失模板插值。"""
+        self.make_task(final_review=True)
+        self.validated_task()
         result = self.evaluate()
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "review")
-        self.assertIsNone(result["detail"]["verdict"])
-        self.assertIn("ship", result["reason"])
+        self.assertEqual(result["detail"], {"verdict": None})
         self.assertEqual(
             result["reason"],
             completion.REVIEW_MISSING_REASON_TEMPLATE
             % (self.tid, None, self.tid))
 
-    def test_review_fix_first_blocks_with_dedicated_reason(self):
-        """fix-first 裁决 → block review；理由逐字等于 fix-first 专模板。"""
-        self.gate_ready(final_review=True)
-        self.launch("run-1")
-        self.validate_passed()
-        task.record_review(self.repo, self.tid, "glm-reviewer", "fix-first")
-        result = self.evaluate()
-        self.assertEqual(result["decision"], "block")
-        self.assertEqual(result["check"], "review")
-        self.assertEqual(
-            result["reason"],
-            completion.FIX_FIRST_REASON_TEMPLATE % (self.tid, self.tid))
-
-    def test_review_rethink_blocks_with_dedicated_reason(self):
-        """rethink 裁决 → block review；理由逐字等于 rethink 专模板。"""
-        self.gate_ready(final_review=True)
-        self.launch("run-1")
-        self.validate_passed()
-        task.record_review(self.repo, self.tid, "glm-reviewer", "rethink")
-        result = self.evaluate()
-        self.assertEqual(result["decision"], "block")
-        self.assertEqual(result["check"], "review")
-        self.assertEqual(
-            result["reason"],
-            completion.RETHINK_REASON_TEMPLATE % self.tid)
-
-    def test_ship_stale_blocks(self):
-        """ship 评审后相关文件又有变化（重验不重审）→ block review。"""
-        self.gate_ready(final_review=True)
-        self.launch("run-1")
-        self.validate_passed()
-        task.record_review(self.repo, self.tid, "glm-reviewer", "ship")
-        self.write_file("src/build.py", "评审后编辑\n")
-        task.record_validation(self.repo, self.tid, "passed")
-        result = self.evaluate()
-        self.assertEqual(result["decision"], "block")
-        self.assertEqual(result["check"], "review")
-        self.assertIn(REVIEW_STALE_PHRASE, result["reason"])
-
-    def test_pending_review_with_matching_change_id_passes(self):
-        """pending 且 change_id 与现算一致 → pass 放行（终审进行中）。"""
-        self.gate_ready(final_review=True)
-        self.launch("run-1")
-        self.validate_passed()
-        self.record_pending_review()
+    def test_pending_review_with_same_delivery_passes(self):
+        """pending 且交付一致 → pass 放行（终审进行中）；状态与守卫不动。"""
+        self.make_task(final_review=True)
+        self.validated_task()
+        support.review(self.repo, self.tid, "pending",
+                       dispatch_agent="agent-7")
         result = self.evaluate()
         self.assertEqual(result["decision"], "pass")
         self.assertIsNone(result["check"])
@@ -332,60 +491,115 @@ class TestReviewBranch(CompletionCase):
         self.assertEqual(
             result["detail"],
             {"review_pending": True, "reviewer": "glm-reviewer"})
-        # 放行不完成：任务仍 active、守卫仍由本任务持有
-        self.assertEqual(self.load()["status"], "active")
-        self.assertEqual(
-            writer_guard.inspect(self.bound_root())["task_id"], self.tid)
+        self.assertEqual(self.load(self.tid)["status"], "active")
+        holder = writer_guard.inspect(self.bound_root(self.tid))
+        self.assertEqual(holder["task_id"], self.tid)
 
-    def test_pending_review_with_stale_change_id_blocks(self):
-        """pending 但 change_id 与现算不一致 → block（评审已过期）。"""
-        self.gate_ready(final_review=True)
-        self.launch("run-1")
-        self.validate_passed()
-        self.record_pending_review()
-        # pending 落记后相关文件再变（评审记录停留在旧 change_id），
-        # 重验刷新验收面：验证新鲜、评审过期 → 首败在评审过期分支
-        self.write_file("src/build.py", "评审后编辑\n")
-        self.validate_passed()
+    def test_pending_interrupted_blocks(self):
+        """pending 且 dispatch.state == "interrupted" → block（先续接 /
+        读转录，确无裁决才重派）。"""
+        self.make_task(final_review=True)
+        self.validated_task()
+        support.review(self.repo, self.tid, "pending",
+                       dispatch_agent="agent-7")
+        self.set_review_dispatch_interrupted()
         result = self.evaluate()
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "review")
-        self.assertEqual(result["detail"]["verdict"], "pending")
-        self.assertIn(REVIEW_STALE_PHRASE, result["reason"])
-        self.assertEqual(self.load()["status"], "active")
+        self.assertEqual(
+            result["detail"],
+            {"verdict": "pending", "pending_interrupted": True})
+        self.assertIn("SendMessage", result["reason"])
+        self.assertIn("interrupted", result["reason"])
 
+    def test_pending_stale_blocks(self):
+        """pending 落记后 owned 文件再变，重验刷新验收面 → 验证新鲜、
+        评审过期 → block review {verdict, stale}。"""
+        self.make_task(final_review=True)
+        self.validated_task()
+        support.review(self.repo, self.tid, "pending",
+                       dispatch_agent="agent-7")
+        self.write("src/build.py", b"edited after review\n")
+        support.validate(self.repo, self.tid, "passed")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "review")
+        self.assertEqual(
+            result["detail"], {"verdict": "pending", "stale": True})
+        self.assertIn("stale", result["reason"])
 
-# —— 6. 全过 → allow（就地完成） ——
+    def test_fix_first_blocks_with_dedicated_reason(self):
+        """fix-first 裁决 → block review；理由逐字等于 fix-first 专模板。"""
+        self.make_task(final_review=True)
+        self.validated_task()
+        support.review(self.repo, self.tid, "fix-first")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "review")
+        self.assertEqual(
+            result["reason"],
+            completion.FIX_FIRST_REASON_TEMPLATE % (self.tid, self.tid))
+        self.assertEqual(result["detail"], {"verdict": "fix-first"})
+
+    def test_rethink_blocks_with_dedicated_reason(self):
+        """rethink 裁决 → block review；理由逐字等于 rethink 专模板。"""
+        self.make_task(final_review=True)
+        self.validated_task()
+        support.review(self.repo, self.tid, "rethink")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "review")
+        self.assertEqual(
+            result["reason"],
+            completion.RETHINK_REASON_TEMPLATE % self.tid)
+        self.assertEqual(result["detail"], {"verdict": "rethink"})
+
+    def test_ship_stale_blocks(self):
+        """ship 评审后 owned 文件再变，重验刷新验收面 → block review
+        {verdict: ship, stale}。"""
+        self.make_task(final_review=True)
+        self.validated_task()
+        support.review(self.repo, self.tid, "ship")
+        self.write("src/build.py", b"edited after ship\n")
+        support.validate(self.repo, self.tid, "passed")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "review")
+        self.assertEqual(
+            result["detail"], {"verdict": "ship", "stale": True})
+        self.assertIn("stale", result["reason"])
+
+# —— 9. 全过 → allow（就地完成） ——
 
 class TestAllowBranch(CompletionCase):
 
     def test_ship_fresh_allows_and_completes(self):
-        """新鲜 ship → allow + 任务就地 completed + 守卫释放 + 事件。"""
-        self.gate_ready(final_review=True)
-        self.launch("run-1")
-        self.validate_passed()
-        task.record_review(self.repo, self.tid, "glm-reviewer", "ship")
+        """新鲜 ship → allow + 任务就地 completed + 守卫（预约）释放 +
+        task_finished 事件。"""
+        self.make_task(final_review=True)
+        self.validated_task()
+        support.review(self.repo, self.tid, "ship")
         result = self.evaluate()
         self.assertEqual(
             result, {"decision": "allow", "check": None, "detail": None,
                      "reason": None})
-        self.assertEqual(self.load()["status"], "completed")
-        self.assertIsNone(writer_guard.inspect(self.bound_root()))
-        self.assertEqual(self.events()[-1]["event"], "task_finished")
-        self.assertEqual(self.events()[-1]["outcome"], "completed")
+        self.assertEqual(self.load(self.tid)["status"], "completed")
+        self.assertIsNone(writer_guard.inspect(self.bound_root(self.tid)))
+        names = [event.get("event") for event in self.events(self.tid)]
+        self.assertEqual(names[-1], "task_finished")
+        self.assertEqual(self.events(self.tid)[-1]["outcome"], "completed")
 
     def test_final_review_false_allows_and_completes(self):
-        """final_review=False → 无评审也 allow + completed + 守卫释放。"""
-        self.gate_ready(final_review=False)
-        self.launch("run-1")
-        self.validate_passed()
+        """final_review=False → 验收通过即完成（无评审也 allow）。"""
+        self.make_task(final_review=False)
+        self.validated_task()
         result = self.evaluate()
         self.assertEqual(result["decision"], "allow")
-        self.assertEqual(self.load()["status"], "completed")
-        self.assertIsNone(writer_guard.inspect(self.bound_root()))
+        self.assertEqual(self.load(self.tid)["status"], "completed")
+        self.assertIsNone(writer_guard.inspect(self.bound_root(self.tid)))
 
 
-# —— 7. 拒绝面 ——
+# —— 10. 拒绝面 ——
 
 class TestRefusals(CompletionCase):
 
@@ -393,6 +607,14 @@ class TestRefusals(CompletionCase):
         """任务不存在 → ValueError（完成门无法评估）。"""
         with self.assertRaises(ValueError):
             completion.evaluate(self.repo, "no-such-task")
+
+    def test_corrupt_state_raises(self):
+        """state.json JSON 损坏 → ValueError（load_state 不静默）。"""
+        path = state.state_path(self.repo, "corrupt-task")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{不是 JSON", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            completion.evaluate(self.repo, "corrupt-task")
 
 
 if __name__ == "__main__":

@@ -12,13 +12,14 @@ tests/test_completion_guard.py 的运行时接口写法（task.start_task /
 task.record_launch / task.record_validation / task.set_status）；权限钩子
 的 stdin 载荷沿用 tests/test_auto_approve_workflow.py 的构造。
 
-stop_gate 覆盖（stdin 给 {}）：
+stop_gate 覆盖（stdin 给 {}，v3.2 夹具：compile → reserve → bind →
+report → validate → review 正门一条龙）：
     - 任务 active、没有任何 run → 退出码 0，stdout 恰一行 JSON，
       decision == "block"（无 run 拦截）；
-    - 任务 active、已 launch 未验收 → 退出码 0，stdout 空，stderr 含
-      实施中放行提示（in-flight allow）；
-    - 任务 active、终审进行中（pending 评审且 change_id 新鲜）→ 退出
-      码 0，stdout 空，stderr 含 "final review in flight" 提示；
+    - 任务 active、run 在途（running）→ 退出码 0，stdout 空，stderr 含
+      实施中放行提示（点名批次号与 run_id）；
+    - 任务 active、终审进行中（pending 评审且交付一致）→ 退出码 0，
+      stdout 空，stderr 含 "final review in flight" 提示；
     - pending 记账经进程内 CLI（review ... pending）落账后真实钩子
       同样放行（stdout 空、stderr 含 "final review in flight
       (glm-reviewer)"、任务仍 active）；
@@ -26,9 +27,11 @@ stop_gate 覆盖（stdin 给 {}）：
       含 ENFORCEMENT DEGRADED（fail-open 外壳兜住 import 期失效）；
       AST 断言模块顶层无 runtime import；
     - 任务 waiting_user → 退出码 0，stdout 空（有意停止点放行）；
-    - 验收通过且新鲜、final_review 为 False → 退出码 0，stdout 空，
-      盘上任务状态变为 completed、仓库写锁已释放；
-    - 没有任何任务 → 退出码 0，stdout、stderr 均为空。
+    - 验收通过且交付一致、final_review 为 False → 退出码 0，stdout 空，
+      盘上任务状态变为 completed、仓库写预约已释放；
+    - 没有任何任务 → 退出码 0，stdout、stderr 均为空；
+    - 旧账本（pre-3.2）任务目录 → 只在 stderr 提示 NOTE 行（点名目
+      录），不拦会话；超过 5 个按 +N more 截断。
 
 permission_request_workflow 覆盖（项目配置写入临时仓库的
 .glm-conductor/config.json）：
@@ -74,12 +77,70 @@ STOP_GATE = PLUGIN_ROOT / "hooks" / "stop_gate.py"
 PERMISSION_HOOK = PLUGIN_ROOT / "hooks" / "permission_request_workflow.py"
 
 from runtime import cli, state, task, work_unit, writer_guard  # noqa: E402
+from tests import support_v32 as support  # noqa: E402
 import stop_gate  # noqa: E402
 
 WORKER_MODEL = "account:team-a/GLM-5.3-Flash"
 
 # 无 run 拦截理由的稳定短语（与 runtime.completion 模板单源，不在测试内复刻文案）
 NO_RUN_PHRASE = "no workflow run at all"
+
+
+class StopGateFixtureCase(support.GitRepoCase):
+    """Stop 守卫进程级用例的 v3.2 共享夹具（git init + 首次提交）。
+
+    取代旧 TempRepoCase 的 Stop-gate 侧用法：TempRepoCase 及其夹具保留
+    给 PermissionHookProcessCase（本块不动它）。"""
+
+    def setUp(self):
+        support.GitRepoCase.setUp(self)
+        self.tid = "hooks-proc-a1b2c"
+
+    # —— 装置助手 ——
+
+    def node(self, node_id="build"):
+        return support.node(node_id)
+
+    def make_task(self, task_id=None, final_review=False):
+        return support.make_task(
+            self.repo, task_id or self.tid, nodes=[self.node()],
+            final_review=final_review)
+
+    def run_batch(self, task_id=None, run_id="run-1",
+                  run_state="completed"):
+        """compile → reserve → bind → report 一条龙，返回批号。"""
+        task_id = task_id or self.tid
+        number = support.compile_batch(self.repo, task_id, [self.node()])
+        support.reserve(self.repo, task_id, number)
+        support.bind(self.repo, task_id, number, run_id)
+        support.report(self.repo, task_id, number, run_id, run_state)
+        return number
+
+    def validated_task(self, run_id="run-1"):
+        number = self.run_batch(run_id=run_id, run_state="completed")
+        support.validate(self.repo, self.tid, "passed")
+        return number
+
+    def write_legacy_ledger(self, name):
+        """写一个 pre-3.2 旧账本任务目录（schema 键缺失 → needs_migration）。"""
+        legacy_dir = Path(self.repo) / ".glm-conductor" / "tasks" / name
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        (legacy_dir / "state.json").write_text(
+            json.dumps({"task_id": name, "status": "active",
+                        "worker_model": WORKER_MODEL}),
+            encoding="utf-8")
+        return legacy_dir
+
+    def run_gate(self, stdin_text="{}"):
+        """以真实进程运行 stop_gate.py：sys.executable + PYTHONUTF8=1，
+        cwd 与 ZCODE_PROJECT_DIR 指向临时仓库，超时 10 秒。"""
+        return subprocess.run(
+            [sys.executable, str(STOP_GATE)],
+            input=stdin_text, text=True, capture_output=True,
+            encoding="utf-8", errors="replace", timeout=10,
+            cwd=self.repo,
+            env=dict(os.environ, PYTHONUTF8="1",
+                     ZCODE_PROJECT_DIR=self.repo))
 
 
 class TempRepoCase(unittest.TestCase):
@@ -151,26 +212,15 @@ class TempRepoCase(unittest.TestCase):
 
 # —— stop_gate.py（完整进程入口） ——
 
-class StopGateProcessCase(TempRepoCase):
+class StopGateProcessCase(StopGateFixtureCase):
     """驱动真实 stop_gate.py 子进程（cwd 与 ZCODE_PROJECT_DIR 指向临时
-    仓库；stdin / stdout / stderr / 退出码为断言对象）。"""
-
-    def run_gate(self, stdin_text="{}"):
-        """以真实进程运行 stop_gate.py：sys.executable + PYTHONUTF8=1，
-        cwd 为临时仓库，超时 10 秒。"""
-        return subprocess.run(
-            [sys.executable, str(STOP_GATE)],
-            input=stdin_text, text=True, capture_output=True,
-            encoding="utf-8", errors="replace", timeout=10,
-            cwd=self.repo,
-            env=dict(os.environ, PYTHONUTF8="1",
-                     ZCODE_PROJECT_DIR=self.repo))
+    仓库；stdin / stdout / stderr / 退出码为断言对象）。夹具走共享装置
+    （tests.support_v32）：git init + 首次提交 + v3.2 正门一条龙。"""
 
     def test_active_task_without_run_blocks(self):
         """任务 active、没有任何 run → 退出码 0，stdout 恰一行 JSON，
         decision == "block"（无 run 拦截）。"""
-        self.init_git()
-        self.write_file("src/build.py")
+        self.write("src/build.py")
         self.make_task()
         proc = self.run_gate("{}")
         self.assertEqual(proc.returncode, 0)
@@ -179,52 +229,41 @@ class StopGateProcessCase(TempRepoCase):
         decision = json.loads(lines[0])
         self.assertEqual(decision["decision"], "block")
         self.assertIn(NO_RUN_PHRASE, decision["reason"])
-        self.assertEqual(self.load()["status"], "active")
+        self.assertEqual(self.load(self.tid)["status"], "active")
 
     def test_launched_unvalidated_task_allows_with_stderr_note(self):
-        """任务 active、已 launch 未验收 → 退出码 0，stdout 空，stderr
-        含实施中放行提示。"""
-        self.init_git()
-        self.write_file("src/build.py")
+        """任务 active、run 在途 → 退出码 0，stdout 空，stderr 含实施中
+        放行提示（点名批次号与 run_id）。"""
+        self.write("src/build.py")
         self.make_task()
-        self.launch("run-1")
+        self.run_batch(run_id="run-1", run_state="running")
         proc = self.run_gate("{}")
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, "")
         self.assertIn(
-            stop_gate.IN_FLIGHT_NOTE_TEMPLATE % (self.tid, "run-1"),
+            stop_gate.IN_FLIGHT_NOTE_TEMPLATE % (self.tid, "1", "run-1"),
             proc.stderr)
-        self.assertEqual(self.load()["status"], "active")
+        self.assertEqual(self.load(self.tid)["status"], "active")
         self.assertEqual(
-            writer_guard.inspect(self.bound_root())["task_id"], self.tid)
+            writer_guard.inspect(
+                state.resolve_repository_root(self.load(self.tid),
+                                              self.repo))["task_id"],
+            self.tid)
 
     def test_pending_review_task_allows_with_stderr_note(self):
-        """终审进行中（pending 评审且 change_id 新鲜）→ 退出码 0，
-        stdout 空，stderr 一行 "final review in flight" 提示（含任务
-        id 与审查者名），任务不完成、守卫不释放。
+        """终审进行中（pending 评审且交付一致）→ 退出码 0，stdout 空，
+        stderr 一行 "final review in flight" 提示（含任务 id 与审查者
+        名），任务不完成、守卫不释放。
 
-        本用例用 state.update_task_state 直接写状态文件；经 CLI 记账
+        pending 记账经 task.record_review 正门（v3.2 的 review 块恰七
+        键：pending 恒落 dispatch.state="dispatched"）；经 CLI 记账
         （review ... pending）落账的链路由
-        test_pending_review_command_then_hook_lets_turn_end 覆盖。
-        """
-        self.init_git()
-        self.write_file("src/build.py")
+        test_pending_review_command_then_hook_lets_turn_end 覆盖。"""
+        self.write("src/build.py")
         self.make_task(final_review=True)
-        self.launch("run-1")
-        task.record_validation(self.repo, self.tid, "passed")
-        current = self.load()["validation"]["change_id"]
-
-        def _mutate(current_state):
-            current_state["review"] = {
-                "reviewer": "glm-reviewer",
-                "verdict": "pending",
-                "change_id": current,
-                "findings": None,
-                "round": 0,
-            }
-            return current_state
-
-        state.update_task_state(self.repo, self.tid, _mutate)
+        self.validated_task(run_id="run-1")
+        support.review(self.repo, self.tid, "pending",
+                       dispatch_agent="agent-7")
         proc = self.run_gate("{}")
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, "")
@@ -232,9 +271,12 @@ class StopGateProcessCase(TempRepoCase):
         self.assertIn("glm-reviewer", proc.stderr)
         self.assertIn(self.tid, proc.stderr)
         self.assertNotIn("ENFORCEMENT DEGRADED", proc.stderr)
-        self.assertEqual(self.load()["status"], "active")
+        self.assertEqual(self.load(self.tid)["status"], "active")
         self.assertEqual(
-            writer_guard.inspect(self.bound_root())["task_id"], self.tid)
+            writer_guard.inspect(
+                state.resolve_repository_root(self.load(self.tid),
+                                              self.repo))["task_id"],
+            self.tid)
 
     def test_pending_review_command_then_hook_lets_turn_end(self):
         """pending 记账经进程内 CLI 正门（review ... pending）落账，
@@ -242,19 +284,15 @@ class StopGateProcessCase(TempRepoCase):
         "final review in flight (glm-reviewer)"、任务仍 active。
 
         夹具与 test_pending_review_task_allows_with_stderr_note 相同
-        （git init、块内文件、final_review=True 的任务、launch、
-        record_validation passed），差别只在 pending 记账走 CLI
-        （cli.main + redirect_stdout 捕获，tests/test_cli.py 的
-        run_cli 写法）而非直接写状态文件。进程内 CLI 调用期间注入
-        GLM_CONDUCTOR_HOME 指向临时目录，隔离用户级配置（tests/
-        test_cli.py 的同款写法），绝不读真实 ~/.glm-conductor/
-        config.json。
+        （git init、块内文件、final_review=True 的任务、全流程、
+        passed 验收），差别只在 pending 记账走 CLI（cli.main +
+        redirect_stdout 捕获，tests/test_cli.py 的 run_cli 写法）。进
+        程内 CLI 调用期间注入 GLM_CONDUCTOR_HOME 指向临时目录，隔离用
+        户级配置，绝不读真实 ~/.glm-conductor/config.json。
         """
-        self.init_git()
-        self.write_file("src/build.py")
+        self.write("src/build.py")
         self.make_task(final_review=True)
-        self.launch("run-1")
-        task.record_validation(self.repo, self.tid, "passed")
+        self.validated_task(run_id="run-1")
         # 用户级配置隔离：GLM_CONDUCTOR_HOME 指向临时目录（tests/
         # test_cli.py 的 setUp 写法），CLI 落账不读真实用户配置
         home = tempfile.mkdtemp(prefix="glm-hooksproc-clihome-")
@@ -275,31 +313,32 @@ class StopGateProcessCase(TempRepoCase):
         self.assertEqual(proc.stdout, "")
         self.assertIn("final review in flight (glm-reviewer)", proc.stderr)
         self.assertNotIn("ENFORCEMENT DEGRADED", proc.stderr)
-        self.assertEqual(self.load()["status"], "active")
+        self.assertEqual(self.load(self.tid)["status"], "active")
 
     def test_waiting_user_task_allowed_silently(self):
         """任务 waiting_user → 退出码 0，stdout 空（有意停止点放行）。"""
-        self.write_file("src/build.py")
+        self.write("src/build.py")
         self.make_task()
-        task.set_status(self.repo, self.tid, "waiting_user")
+        support.set_status(self.repo, self.tid, "waiting_user")
         proc = self.run_gate("{}")
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, "")
-        self.assertEqual(self.load()["status"], "waiting_user")
+        self.assertEqual(self.load(self.tid)["status"], "waiting_user")
 
     def test_fresh_validation_completes_and_releases_guard(self):
-        """验收通过且新鲜、final_review 为 False → 退出码 0，stdout 空，
-        盘上任务状态变为 completed、仓库写锁已释放。"""
-        self.init_git()
-        self.write_file("src/build.py")
+        """验收通过且交付一致、final_review 为 False → 退出码 0，stdout
+        空，盘上任务状态变为 completed、仓库写预约已释放。"""
+        self.write("src/build.py")
         self.make_task(final_review=False)
-        self.launch("run-1")
-        task.record_validation(self.repo, self.tid, "passed")
+        self.validated_task(run_id="run-1")
         proc = self.run_gate("{}")
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, "")
-        self.assertEqual(self.load()["status"], "completed")
-        self.assertIsNone(writer_guard.inspect(self.bound_root()))
+        self.assertEqual(self.load(self.tid)["status"], "completed")
+        self.assertIsNone(
+            writer_guard.inspect(
+                state.resolve_repository_root(self.load(self.tid),
+                                              self.repo)))
 
     def test_no_task_at_all_silent_allow(self):
         """没有任何任务 → 退出码 0，stdout、stderr 报文均为空。"""
@@ -307,6 +346,30 @@ class StopGateProcessCase(TempRepoCase):
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, "")
         self.assertEqual(proc.stderr, "")
+
+    def test_needs_migration_note_only(self):
+        """旧账本（pre-3.2）任务目录 → 只在 stderr 一行 NOTE 提示（点名
+        目录），不拦会话、不参与判定。"""
+        self.write_legacy_ledger("legacy-task-1")
+        proc = self.run_gate("{}")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("GLM CONDUCTOR NOTE", proc.stderr)
+        self.assertIn("legacy-task-1", proc.stderr)
+        self.assertIn("needs_migration", proc.stderr)
+        self.assertNotIn("ENFORCEMENT DEGRADED", proc.stderr)
+
+    def test_needs_migration_truncated_after_five(self):
+        """旧账本目录超过 5 个 → 前 5 行 NOTE + 一行 "+N more" 截断。"""
+        for index in range(6):
+            self.write_legacy_ledger("legacy-task-%d" % index)
+        proc = self.run_gate("{}")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        note_lines = [line for line in proc.stderr.splitlines()
+                      if "GLM CONDUCTOR NOTE" in line]
+        self.assertEqual(len(note_lines), 5)
+        self.assertIn("+1 more", proc.stderr)
 
 
 class StopGateSourceCase(unittest.TestCase):
