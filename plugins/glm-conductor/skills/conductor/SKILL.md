@@ -1,6 +1,6 @@
 ---
 name: conductor
-description: GLM Conductor v3.0 orchestration. The main session analyzes, decides, writes block specs and accepts the result; Flash workflows implement. Use for /glm-conductor:run, /glm-conductor:status, and any request to build, change, fix or review a deliverable with Conductor.
+description: GLM Conductor v3 orchestration. The main session analyzes, decides, writes block specs and accepts the result; Flash workflows implement. Use for /glm-conductor:run, /glm-conductor:status, and any request to build, change, fix or review a deliverable with Conductor.
 ---
 
 # GLM Conductor
@@ -12,7 +12,7 @@ The main session (you) owns the outcome and never writes implementation code.
 | You do | You never do |
 |---|---|
 | Read the code, resolve ambiguity, decide the design, split the work into blocks, write the block specs | Edit a delivered file; implementation and fixes both go to a Flash workflow |
-| Inspect the full diff, re-run the verification commands, record acceptance | Review between blocks, or run a reviewer more than once per task |
+| Inspect the full diff, re-run the verification commands, record acceptance | Review between blocks, or run a reviewer again without a fix round in between |
 | Adjudicate the final review and close the task | Create a task for a question that delivers no change |
 
 ZCode owns execution (workflow runs, subagent lifecycle, scheduling); Conductor owns the semantic loop below.

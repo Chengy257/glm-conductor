@@ -10,7 +10,7 @@
 - **Arm**: whenever `wake.action` or `rearm.action` is `background`, run its `command` with Bash in background mode and record the returned background task id: `<cli> wake <task_id> --armed <id> --wake-at <wake_at>`. Arm before the work that may be interrupted.
 - **Budget**: `max_resumes` (default 3) counts automatic resumes. A manual continue never counts. Past the budget no further timer is armed, and the next automatic resume parks the task in `waiting_user`; a continue the user asks for brings it back.
 - **After completion**: a timer that was still running wakes the session once more; `wake` answers `noop`, so reply with one line.
-- **No timer**: `reset_too_far` (more than six hours to the wake, before or after a peak-window skip) or `no_reset_at` (the quota window could not be read) means nothing was armed; the task resumes when the user returns.
+- **No timer**: `reset_too_far` (the next reset is more than six hours away; a peak-window skip does not count against it, the sleep then simply runs longer) or `no_reset_at` (the quota window could not be read) means nothing was armed; the task resumes when the user returns.
 - **Peak hours**: with `skip_peak_hours` on (the default), a wake that would fall inside a peak window (`peak_days`, `peak_windows`; by default Monday to Friday, 14:00 to 18:00, UTC+8, when the provider counts usage twice) waits until the window ends plus the grace minutes; the arm output then carries `skipped_peak: true`. A workflow that is already running when a peak window starts is not stopped.
 
 ## Wake turn

@@ -6,14 +6,14 @@ All notable changes to GLM Conductor are documented here. The 2.x history is pre
 
 ### Added
 
-- Automatic resumes skip peak hours by default. The provider counts usage twice from Monday to Friday, 14:00 to 18:00 (UTC+8); a resume timer that would fire inside a peak window now fires after it. `skip_peak_hours` (default `true`), `peak_days` and `peak_windows` are configuration keys, and `conductor doctor` says when the current time is inside a peak window.
+- Automatic resumes skip peak hours by default. The provider counts usage twice from Monday to Friday, 14:00 to 18:00 (UTC+8); a resume timer that would fire inside a peak window now fires after it. `skip_peak_hours` (default `true`), `peak_days` and `peak_windows` are configuration keys, and `conductor doctor` says when the current time is inside a peak window. The six-hour limit still measures the distance to the reset; a skipped window can make the sleep longer than six hours.
 - `conductor-scout`, a read-only Flash agent the main session dispatches during analysis for wide read-only investigation. It answers with `file:line` citations, writes nothing and runs no command.
 
 ### Changed
 
 - After a `fix-first` or `rethink` verdict the guard reason, the recovery hint and the status command say what happens next: fix blocks or a new analysis, a new workflow, then a new reviewer. They no longer say "dispatch `glm-reviewer`" for a review that already happened.
-- The auto-approve hook abstains when a configuration file carries an unknown key, exactly as the CLI rejects it, and reports a file that exists but cannot be opened as unreadable.
-- `wake <task>` returns no timer for a task that waits for the user, and `wake --armed` refuses such a task.
+- The auto-approve hook abstains when a configuration file carries an unknown key, or exists but cannot be opened. Before, the first was treated as not configured and the second as absent.
+- `wake <task>` returns no timer for a task that waits for the user, `wake --armed` refuses such a task, and the read-only `wake` answers `terminal` for a finished task.
 
 ### Removed
 

@@ -47,6 +47,12 @@ EXPECTED_WAKE_AT = "2026-09-01T11:05:00.000Z"
 # wake = reset 09:30Z + 5 分钟宽限 = 09:35Z（17:35 UTC+8）落在窗口内
 PEAK_START_NOW = datetime(2026, 9, 1, 9, 20, 0, tzinfo=timezone.utc)
 
+# F1 修复用例的配套时钟（星期二 04:00Z = 12:00 UTC+8，工作日午前）：
+# wake = reset 05:55Z（13:55 UTC+8）+ 5 分钟宽限 = 06:00Z（14:00
+# UTC+8）恰在窗口左端点 → 推迟到 18:05 UTC+8（10:05Z），推迟后
+# delay 21900 s 超过六小时上限但到重置的距离 7200 s 在上限内
+PEAK_SKIP_START_NOW = datetime(2026, 9, 1, 4, 0, 0, tzinfo=timezone.utc)
+
 
 class _FrozenDateTime(datetime):
     """cli.datetime 的冻结时钟（datetime 子类：now() 恒返 FIXED_NOW）。"""
@@ -66,6 +72,16 @@ class _PeakFrozenDateTime(datetime):
         if tz is not None:
             return PEAK_START_NOW.astimezone(tz)
         return PEAK_START_NOW.replace(tzinfo=None)
+
+
+class _PeakSkipFrozenDateTime(datetime):
+    """F1 修复用例的冻结时钟（now() 恒返 PEAK_SKIP_START_NOW）。"""
+
+    @classmethod
+    def now(cls, tz=None):
+        if tz is not None:
+            return PEAK_SKIP_START_NOW.astimezone(tz)
+        return PEAK_SKIP_START_NOW.replace(tzinfo=None)
 
 NODES = [
     {"id": "impl-a", "objective": "Implement A", "depends_on": [],
@@ -225,6 +241,29 @@ class TestStart(CliCase):
             wake_moment, datetime(2026, 9, 1, 10, 0, tzinfo=timezone.utc))
         loaded = state.load_state(self.repo, "t-peak")
         self.assertEqual(loaded["resume"]["mode"], "auto")
+
+    def test_start_wake_postponed_past_six_hours_still_armed(self):
+        # F1 修复：工作日 12:00（UTC+8）武装、重置 13:55（UTC+8）→
+        # wake_at 14:00（UTC+8）恰在高峰窗口左端点 → 推迟到 18:05
+        # （10:05Z），推迟后 delay 21900 s 超过六小时上限，但到重置的
+        # 距离 7200 s 在上限内 → 照常武装（修复前被静默取消为
+        # reset_too_far）
+        self.blocks_file()
+        peak_window = dict(FIXED_WINDOW,
+                           reset_at="2026-09-01T05:55:00Z")
+        with mock.patch.object(cli, "datetime", _PeakSkipFrozenDateTime), \
+                mock.patch("runtime.quota.resolver.resolve_window",
+                           return_value=peak_window):
+            code, p = self.run_cli(
+                "start", "t-skip", "goal", "--blocks", "blocks.json",
+                "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        wake = p["wake"]
+        self.assertEqual(wake["action"], "background")
+        self.assertIs(wake["skipped_peak"], True)
+        self.assertEqual(wake["wake_at"], "2026-09-01T10:05:00.000Z")
+        self.assertEqual(wake["delay_seconds"], 21900)
+        self.assertTrue(wake["command"].startswith("sleep 21900; echo "))
 
     def test_start_missing_blocks_flag(self):
         code, p = self.run_cli("start", "t-1", "goal", "--repo", self.repo)
@@ -978,27 +1017,33 @@ class TestWake(CliCase):
         self.assertEqual(self.state_bytes("t-1"), before)
 
     def test_wake_readonly_manual_noop(self):
+        # 只读 wake（noop）：零写盘——任务 state.json 字节不变
         self.blocks_file()
         self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
                      "--no-resume", "--repo", self.repo)
+        before = self.state_bytes("t-1")
         code, p = self.run_cli("wake", "t-1", "--repo", self.repo)
         self.assertEqual(code, 0)
         self.assertEqual(p["action"], "noop")
         self.assertEqual(p["rearm"], {"action": "none", "reason": "manual"})
+        self.assertEqual(self.state_bytes("t-1"), before)
 
     def test_wake_readonly_terminal_noop(self):
         # 块 Y §1：已终结（failed）的 auto 任务只读 wake → action 为
         # noop、rearm 为 none / terminal（旧行为给 manual /
-        # budget_exhausted，都不对）
+        # budget_exhausted，都不对）；零写盘——任务 state.json 字节
+        # 不变
         self.blocks_file()
         self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
                      "--repo", self.repo)
         self.run_cli("finish", "t-1", "fail", "--repo", self.repo)
+        before = self.state_bytes("t-1")
         code, p = self.run_cli("wake", "t-1", "--repo", self.repo)
         self.assertEqual(code, 0)
         self.assertEqual(p["action"], "noop")
         self.assertEqual(p["rearm"],
                          {"action": "none", "reason": "terminal"})
+        self.assertEqual(self.state_bytes("t-1"), before)
 
     def test_wake_readonly_waiting_user_no_timer(self):
         # v3.1 q1 §2：waiting_user 任务的只读 wake 不给计时器——
@@ -1363,11 +1408,15 @@ class TestConfig(CliCase):
         self.assertIs(loaded["skip_peak_hours"], False)
         self.assertEqual(loaded["peak_days"], [6, 7])
         self.assertEqual(loaded["peak_windows"], [["09:00", "11:00"]])
+        # 被拒绝的写盘前先取配置文件原始字节（零写盘断言用）
+        cfg_path = config.project_config_path(self.repo)
+        before = cfg_path.read_bytes()
         # 非法形状被 validate_config 拒绝、零写盘
         code, p = self.run_cli("config", "set", "peak_windows",
                                '[["9:00", "11:00"]]', "--repo", self.repo)
         self.assertEqual(code, 2)
         self.assertIn("peak_windows", p["error"])
+        self.assertEqual(cfg_path.read_bytes(), before)
 
 
 class TestDoctor(CliCase):
@@ -1389,7 +1438,9 @@ class TestDoctor(CliCase):
     def test_doctor_agent_overrides_fixture(self):
         # fixture 描述 v3.1 现行 agent 面：glm-reviewer 与 v3.1 恢复
         # 的只读侦察员 conductor-scout 都在 agents/ 下（stale 均
-        # false）；非本插件的键（visual-judge）不产生条目。
+        # false）；已退役的视觉角色 visual-implementer 的覆盖是遗留
+        # 残留（stale 为 true——agents/ 下已无同名 .md）；非本插件的
+        # 键（visual-judge）不产生条目。
         fixture = {
             "pluginAgentModelSelectionOverrides": {
                 "plugin:other@market:visual-judge": {
@@ -1400,6 +1451,8 @@ class TestDoctor(CliCase):
                 "plugin:glm-conductor@glm-conductor:glm-reviewer": {
                     "providerId": "account:p", "modelId": "m3",
                     "options": {"reasoningLevel": "high"}},
+                "plugin:glm-conductor@glm-conductor:visual-implementer": {
+                    "providerId": "account:p", "modelId": "m4"},
             }}
         home = os.environ[config.ENV_HOME]
         self.write_json(Path(home) / "agents-state.json", fixture)
@@ -1408,11 +1461,13 @@ class TestDoctor(CliCase):
         entries = p["agent_overrides"]
         self.assertEqual(
             [e["agent"] for e in entries],
-            ["conductor-scout", "glm-reviewer"])
+            ["conductor-scout", "glm-reviewer", "visual-implementer"])
         self.assertEqual(entries[0]["model"], "account:p/m0")
         self.assertEqual(entries[0]["reasoning_level"], "max")
         self.assertFalse(entries[0]["stale"])
         self.assertFalse(entries[1]["stale"])
+        # 已退役的 visual-implementer：agents/ 下无同名 .md → stale
+        self.assertTrue(entries[2]["stale"])
         names = [c["name"] for c in p["checks"]]
         self.assertIn("reviewer_override", names)
         override_check = [c for c in p["checks"]

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """提示面契约测试(v3 P2-J):三技能+四直派角色+四问访谈 → 一个技能、
-两个参考文件、两个命令、三个角色。
+两个参考文件、两个命令、两个角色(glm-reviewer、conductor-scout)。
 
 纯文件断言,零网络。以仓库根(tests/ 的上一级)为基准定位;
 `import cli` 引导与 tests/test_contracts.py 同款。逐字一致性由主会话
@@ -40,6 +40,7 @@ LINE_LIMITS = (
     ("skills/conductor/references/contracts.md", 120),
     ("skills/conductor/references/runbook.md", 100),
     ("agents/glm-reviewer.md", 80),
+    ("agents/conductor-scout.md", 80),
 )
 
 # CLI 调用写法扫描面:三个技能文件 + run.md(规格 §8 第 4 条)
@@ -174,13 +175,14 @@ class PromptSurfaceCliCallTest(unittest.TestCase):
 
 
 class PromptSurfaceForbiddenVocabTest(unittest.TestCase):
-    """旧词汇零出现(skills/conductor/、commands/、agents/glm-reviewer.md,
-    大小写不敏感)。"""
+    """旧词汇零出现(skills/conductor/、commands/、agents/glm-reviewer.md、
+    agents/conductor-scout.md,大小写不敏感)。"""
 
     def _scan_paths(self):
         paths = [p for p in sorted(SKILL_DIR.rglob("*")) if p.is_file()]
         paths.extend(sorted(COMMANDS_DIR.iterdir()))
         paths.append(AGENTS_DIR / "glm-reviewer.md")
+        paths.append(AGENTS_DIR / "conductor-scout.md")
         return paths
 
     def test_old_vocab_zero_occurrence(self):
@@ -239,9 +241,6 @@ class PromptSurfaceManifestTest(unittest.TestCase):
 
     def test_plugin_description_free_of_retired_terms(self):
         description = self.plugin.get("description", "").lower()
-        self.assertNotIn(
-            "conductor-scout", description,
-            "plugin.json description 不得再提 conductor-scout")
         self.assertNotIn(
             "solo/delegate", description,
             "plugin.json description 不得再提 solo/delegate 路由")

@@ -48,6 +48,18 @@ class LoadConfigDefaultsTests(unittest.TestCase):
             self.assertEqual(config.DEFAULTS["max_resumes"], 3)
             self.assertEqual(config.DEFAULTS["assure"], "standard")
 
+    def test_no_files_returns_deep_copy(self):
+        # F1 修复：load_config 恒返回 DEFAULTS 的深拷贝——返回值里的
+        # peak_days / peak_windows（list 的 list）与 DEFAULTS 不共享
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            loaded = config.load_config(repo, environ={"GLM_CONDUCTOR_HOME": home})
+            loaded["peak_days"].append(6)
+            loaded["peak_windows"][0][0] = "09:00"
+            self.assertEqual(config.DEFAULTS["peak_days"], [1, 2, 3, 4, 5])
+            self.assertEqual(config.DEFAULTS["peak_windows"],
+                             [["14:00", "18:00"]])
+
     def test_user_then_project_override_order(self):
         with tempfile.TemporaryDirectory() as home, \
                 tempfile.TemporaryDirectory() as repo:
@@ -254,9 +266,8 @@ class PeakKeysTests(unittest.TestCase):
     def test_hook_config_keys_match_defaults(self):
         """钩子面 CONFIG_KEYS 与 config.DEFAULTS 键集同步（q1 §1.1）。
 
-        按文件路径导入钩子模块（只用标准库，零运行时 import）；同一
-        轮的钩子块已把跳高峰三键列进 CONFIG_KEYS，两个块都落地后本
-        断言成立。
+        按文件路径导入钩子模块（只用标准库，零运行时 import）；跳高
+        峰三键已在钩子面 CONFIG_KEYS 里，本断言按现状成立。
         """
         import importlib.util
         hook_path = (Path(__file__).resolve().parents[1]

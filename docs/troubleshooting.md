@@ -41,7 +41,7 @@ The hook could not evaluate: not a git repository, a git failure, an invalid own
 
 - A resume timer was armed: the background command exits shortly after the reset and wakes the session with a line starting `[glm-conductor wake]`. The main session runs `conductor wake <task>`, then adds `--resume` when the action is `resume_candidate`.
 - The timer fires later than the reset: with `skip_peak_hours` on, a wake that would fall inside a peak window (by default Monday to Friday, 14:00 to 18:00 UTC+8) waits until the window ends. `conductor doctor` says when the current time is inside one.
-- `wake.action` was `none` with `reset_too_far`: the wake is more than six hours away (the next reset is that far off, or a peak-window skip pushed it that far), so no timer was armed. The task resumes when you come back.
+- `wake.action` was `none` with `reset_too_far`: the next reset is more than six hours away, so no timer was armed. The task resumes when you come back. A peak-window skip is not a reason for `reset_too_far`: the timer is armed and sleeps until the window ends, even past six hours.
 - The budget is spent: `conductor wake <task>` answers `budget_exhausted` and the next automatic resume parks the task in `waiting_user`. Say "continue": `conductor wake <task> --resume` brings a parked task back to `active` and does not count; on an active task whose budget is spent it parks the task.
 - The wake line arrives while the task is waiting for you, or in the middle of a turn that was not interrupted: reply one line and do not run `--resume`.
 - `no_reset_at`: the quota window could not be read, so nothing was armed.

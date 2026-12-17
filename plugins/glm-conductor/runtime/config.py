@@ -26,6 +26,7 @@
     仅 Python 3.7 标准库（json / os / pathlib），零第三方依赖。
 """
 
+import copy
 import json
 import os
 import pathlib
@@ -295,7 +296,7 @@ def load_config(repo_root, *, environ=None):
     dict，绝不改写 DEFAULTS。
     """
     env = os.environ if environ is None else environ
-    merged = dict(DEFAULTS)
+    merged = copy.deepcopy(DEFAULTS)
     for path in (_user_config_path_from(env),
                  project_config_path(repo_root)):
         data = _read_config_object(path)
@@ -318,7 +319,7 @@ def merge_options(config, overrides):
     overrides 中值为 None 的键被忽略；结果过 validate_config，非空
     → ConfigError（消息为用 "; " 连接的错误列表）；绝不改写入参。
     """
-    merged = dict(config)
+    merged = copy.deepcopy(config)
     for key, value in overrides.items():
         if value is None:
             continue

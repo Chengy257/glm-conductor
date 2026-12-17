@@ -31,7 +31,7 @@ GLM Conductor is a ZCode plugin that keeps your main session (the strong model) 
 | The main session does | The main session never does |
 |---|---|
 | Resolve ambiguity, decide the design, split the work into blocks, write the specs | Edit a delivered file; fixes go to a workflow too |
-| Read the diff, re-run the checks, record acceptance | Review between blocks, or run a reviewer twice |
+| Read the diff, re-run the checks, record acceptance | Review between blocks, or run a reviewer again without a fix round in between |
 | Adjudicate the final review and close the task | Create a task for a question that changes nothing |
 
 Each block is one deliverable with a spec, the files it may touch, and optionally a **gate**: a command the workflow runs by itself. A failing gate hands its output back to the same worker for a bounded retry, so a broken build is caught inside the run instead of at the end of it.

@@ -62,6 +62,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 PLUGIN_TESTS_ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_ROOT = PLUGIN_TESTS_ROOT / "plugins" / "glm-conductor"
@@ -77,7 +78,7 @@ import stop_gate  # noqa: E402
 
 WORKER_MODEL = "account:team-a/GLM-5.3-Flash"
 
-# 无 run 拦截理由的稳定短语（与 stop_gate 模板单源，不在测试内复刻文案）
+# 无 run 拦截理由的稳定短语（与 runtime.completion 模板单源，不在测试内复刻文案）
 NO_RUN_PHRASE = "no workflow run at all"
 
 
@@ -244,18 +245,26 @@ class StopGateProcessCase(TempRepoCase):
         （git init、块内文件、final_review=True 的任务、launch、
         record_validation passed），差别只在 pending 记账走 CLI
         （cli.main + redirect_stdout 捕获，tests/test_cli.py 的
-        run_cli 写法）而非直接写状态文件。
+        run_cli 写法）而非直接写状态文件。进程内 CLI 调用期间注入
+        GLM_CONDUCTOR_HOME 指向临时目录，隔离用户级配置（tests/
+        test_cli.py 的同款写法），绝不读真实 ~/.glm-conductor/
+        config.json。
         """
         self.init_git()
         self.write_file("src/build.py")
         self.make_task(final_review=True)
         self.launch("run-1")
         task.record_validation(self.repo, self.tid, "passed")
+        # 用户级配置隔离：GLM_CONDUCTOR_HOME 指向临时目录（tests/
+        # test_cli.py 的 setUp 写法），CLI 落账不读真实用户配置
+        home = tempfile.mkdtemp(prefix="glm-hooksproc-clihome-")
+        self.addCleanup(shutil.rmtree, home, True)
         # 进程内 CLI 正门落账（run_cli 写法：redirect_stdout 捕获输出）
         buf = io.StringIO()
-        with redirect_stdout(buf):
-            code = cli.main(["review", self.tid, "glm-reviewer", "pending",
-                             "--repo", self.repo])
+        with mock.patch.dict(os.environ, {"GLM_CONDUCTOR_HOME": home}):
+            with redirect_stdout(buf):
+                code = cli.main(["review", self.tid, "glm-reviewer",
+                                 "pending", "--repo", self.repo])
         self.assertEqual(code, 0)
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["review"]["verdict"], "pending")

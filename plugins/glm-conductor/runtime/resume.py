@@ -5,8 +5,9 @@
 职责：
     主会话被额度耗尽暂停后的「续跑规划 / 后台睡眠唤醒命令 / 再武装
     决策」纯函数面：解析 ISO 时刻、按 reset 时刻 + 宽限分钟规划唤醒
-    （自动续跑默认跳过 provider 高峰时段，v3.1 q1 §1）、生成后台睡眠
-    命令与唤醒消息、按状态与续跑档位决策。供 P1-B 状态机与 P1-C CLI
+    （自动续跑默认跳过 provider 高峰时段，v3.1 q1 §1；六小时上限按
+    到重置的距离判定，高峰推迟之后另设三十小时绝对上限）、生成后台
+    睡眠命令与唤醒消息、按状态与续跑档位决策。供 P1-B 状态机与 P1-C CLI
     的 wake 链路调用。本模块是纯函数模块：不读写磁盘，不 import 运
     行时其它模块，仅 Python 3.7 标准库（datetime / math），零 I/O。
     唤醒载体为宿主 Bash 的后台模式（sleep N; echo '<message>'）
@@ -29,6 +30,11 @@ ACTION_BUDGET_EXHAUSTED = "budget_exhausted"
 
 # 单次后台睡眠的上限：超过它（例如只剩 weekly 窗口的 reset）不武装
 MAX_WAKE_DELAY_SECONDS = 21600  # 6 小时
+
+# 高峰推迟可以把单次后台睡眠拉长到六小时以上（六小时上限按「到重置
+# 的距离」判定，推迟不计入）；推迟之后的睡眠另设绝对上限三十小时，
+# 只在病态的窗口配置下触发。
+MAX_WAKE_DELAY_WITH_PEAK_SECONDS = MAX_WAKE_DELAY_SECONDS + 86400  # 30 小时
 
 # 唤醒消息模板（规格逐字模板）：宿主后台睡眠结束时宿主把该行输出带
 # 回主会话，主会话据此执行 wake 链路
@@ -118,12 +124,14 @@ def shift_out_of_peak(moment, peak_days, peak_windows,
                       grace_minutes) -> "tuple":
     """把 moment 推出高峰窗口 → (新 moment, skipped)。
 
-    循环至多 8 次：end = peak_end(...)，为 None 即停；否则
-    moment = end + grace_minutes 分钟、skipped = True（相邻窗口被
-    连续跳过——窗口切换经同一循环吸收）。moment 恒为 aware datetime。
+    循环至多 len(peak_windows) + 1 次：end = peak_end(...)，为 None
+    即停；否则 moment = end + grace_minutes 分钟、skipped = True
+    （相邻窗口被连续跳过——窗口切换经同一循环吸收；上限取窗口数
+    + 1，恰够把落在最坏相邻窗口链上的唤醒一路推出所有窗口）。
+    moment 恒为 aware datetime。
     """
     skipped = False
-    for _ in range(8):
+    for _ in range(len(peak_windows) + 1):
         end = peak_end(moment, peak_days, peak_windows)
         if end is None:
             return moment, skipped
@@ -144,7 +152,10 @@ def plan_wake(now, reset_at, grace_minutes, peak=None) -> "dict | None":
     peak 为 None 或 peak.get("skip_peak_hours") 不为真 → 行为与不跳
     峰逐字段相同（返回 dict 恰两键）；启用时在 wake_at 算出后调用
     shift_out_of_peak，落在高峰窗口内的唤醒被推迟到窗口结束 + 宽限
-    分钟，返回 dict 增加 "skipped_peak"（bool）。
+    分钟，返回 dict 增加 "skipped_peak"（bool）与
+    "reset_delay_seconds"（推迟前的唤醒时刻到 now 的秒数，整秒上
+    取整、至少 1——六小时上限按这个「到重置的距离」判定，推迟
+    不计入）。
     """
     if not isinstance(now, datetime):
         raise ValueError(
@@ -164,6 +175,7 @@ def plan_wake(now, reset_at, grace_minutes, peak=None) -> "dict | None":
     peak_on = peak is not None and peak.get("skip_peak_hours")
     skipped_peak = False
     if peak_on:
+        pre_shift_wake_at = wake_at
         wake_at, skipped_peak = shift_out_of_peak(
             wake_at, peak.get("peak_days"), peak.get("peak_windows"),
             grace_minutes)
@@ -174,7 +186,10 @@ def plan_wake(now, reset_at, grace_minutes, peak=None) -> "dict | None":
         "wake_at": _format_iso_ms_z(wake_at),
     }
     if peak_on:
+        reset_delay_seconds = max(
+            int(math.ceil((pre_shift_wake_at - now).total_seconds())), 1)
         result["skipped_peak"] = skipped_peak
+        result["reset_delay_seconds"] = reset_delay_seconds
     return result
 
 
@@ -242,9 +257,13 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root,
       5. count >= max → "budget_exhausted"；
       6. plan_wake(now, reset_at, grace_minutes, peak=peak) 为 None →
          "no_reset_at"；
-      7. delay_seconds > MAX_WAKE_DELAY_SECONDS → "reset_too_far"
-         （检查在高峰推迟之后——推迟后超过单次后台睡眠上限同样拒
-         绝，例如只剩 weekly 窗口的 reset）。
+      7. reset_delay = planned.get("reset_delay_seconds",
+         planned["delay_seconds"])；reset_delay > MAX_WAKE_DELAY_
+         SECONDS → "reset_too_far"（六小时上限按「到重置的距离」判
+         定——高峰推迟不计入）；
+      8. planned["delay_seconds"] > MAX_WAKE_DELAY_WITH_PEAK_SECONDS
+         → 同样 "reset_too_far"（推迟后的睡眠另设三十小时绝对上限，
+         只在病态的窗口配置下触发）。
     否则返回后台睡眠载体对象（action="background"）：
       - "delay_seconds"：>= 1 的整数；
       - "wake_at"：ISO 字符串（UTC、毫秒精度、Z 结尾）；
@@ -276,9 +295,12 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root,
     planned = plan_wake(now, reset_at, grace_minutes, peak=peak)
     if planned is None:
         return {"action": "none", "reason": "no_reset_at"}
-    delay_seconds = planned["delay_seconds"]
-    if delay_seconds > MAX_WAKE_DELAY_SECONDS:
+    reset_delay = planned.get("reset_delay_seconds", planned["delay_seconds"])
+    if reset_delay > MAX_WAKE_DELAY_SECONDS:
         return {"action": "none", "reason": "reset_too_far"}
+    if planned["delay_seconds"] > MAX_WAKE_DELAY_WITH_PEAK_SECONDS:
+        return {"action": "none", "reason": "reset_too_far"}
+    delay_seconds = planned["delay_seconds"]
     wake_at = planned["wake_at"]
     message = wake_message(task_id, repo_root, cli_path)
     instruction = {

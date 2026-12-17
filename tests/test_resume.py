@@ -220,14 +220,15 @@ class PlanWakePeakTests(unittest.TestCase):
                                   "wake_at": "2026-09-01T10:10:30.000Z"})
 
     def test_enabled_in_window_shifts_and_flags(self):
-        # 星期二 07:30Z（15:30 UTC+8）reset + 5 分钟 → 07:35Z 落在
+        # 星期二 07:30Z（15:30 UTC+8）reset + 5 分钟宽限 = 07:35Z 落在
         # 窗口内 → 推迟到 18:05 UTC+8（10:05Z）；wake_at 晚于窗口结束
         now = datetime(2026, 9, 1, 7, 0, tzinfo=timezone.utc)
         result = plan_wake(now, "2026-09-01T07:30:00Z", 5, peak=PEAK_ON)
         self.assertEqual(result, {
             "delay_seconds": 11100,
             "wake_at": "2026-09-01T10:05:00.000Z",
-            "skipped_peak": True})
+            "skipped_peak": True,
+            "reset_delay_seconds": 2100})
         wake_at = parse_iso_utc(result["wake_at"])
         self.assertGreater(wake_at,
                            datetime(2026, 9, 1, 10, 0,
@@ -239,7 +240,8 @@ class PlanWakePeakTests(unittest.TestCase):
         self.assertEqual(result, {
             "delay_seconds": 630,
             "wake_at": "2026-09-01T10:10:30.000Z",
-            "skipped_peak": False})
+            "skipped_peak": False,
+            "reset_delay_seconds": 630})
 
     def test_expired_reset_still_none(self):
         self.assertIsNone(
@@ -432,20 +434,64 @@ class ArmInstructionPeakTests(unittest.TestCase):
         self.assertEqual(result["wake_at"], "2026-09-01T07:35:00.000Z")
 
     def test_reset_too_far_after_shift(self):
-        # too-far 检查在推迟之后：now 04:00Z（12:00 UTC+8，窗内时刻
-        # 之外），reset 06:30Z（14:30 UTC+8 在窗口内）→ 推迟到 10:05Z
-        # → delay 21900 > 21600 → reset_too_far；关闭跳峰时同一输入
-        # 照常武装（delay 9300）——证明检查确实用推迟后的时刻
+        # F1 修复：六小时上限按「到重置的距离」判定——工作日 12:00
+        # （UTC+8）武装、重置 14:30（UTC+8，在窗口内）→ 推迟到 18:05
+        # （10:05Z），推迟后 delay 21900 s > 21600 但推迟前距离 9300 s
+        # 在上限内 → 照常武装（修复前同一输入被静默取消 reset_too_
+        # far）；关闭跳峰时同一输入不推迟、delay 9300 照常武装
         kwargs = {
             "now": datetime(2026, 9, 1, 4, 0, tzinfo=timezone.utc),
             "reset_at": "2026-09-01T06:30:00Z",
         }
         result = arm_instruction(**_arm(dict(kwargs, peak=PEAK_ON)))
-        self.assertEqual(result,
-                         {"action": "none", "reason": "reset_too_far"})
+        self.assertEqual(result["action"], "background")
+        self.assertIs(result["skipped_peak"], True)
+        self.assertEqual(result["wake_at"], "2026-09-01T10:05:00.000Z")
+        self.assertGreater(result["delay_seconds"], 21600)
         result = arm_instruction(**_arm(dict(kwargs, peak=PEAK_OFF)))
         self.assertEqual(result["action"], "background")
         self.assertEqual(result["delay_seconds"], 9300)
+
+    def test_reset_too_far_before_shift_exceeds_six_hours(self):
+        # 推迟前的「到重置的距离」超过六小时 → reset_too_far：09:00
+        # （UTC+8）武装、重置 15:30（UTC+8）→ 推迟前距离 6 小时 35 分
+        # （23700 s）> 21600，与推迟无关
+        result = arm_instruction(**_arm({
+            "now": datetime(2026, 9, 1, 1, 0, tzinfo=timezone.utc),
+            "reset_at": "2026-09-01T07:30:00Z",
+            "peak": PEAK_ON,
+        }))
+        self.assertEqual(result,
+                         {"action": "none", "reason": "reset_too_far"})
+
+    def test_reset_too_far_absolute_cap_pathological_windows(self):
+        # 病态窗口：[["00:00", "23:59"]]、七天全高峰 → 推迟循环把唤醒
+        # 推到两天后的 00:04（UTC+8），最终延迟 30 小时 4 分（108240 s）
+        # > 三十小时绝对上限 → reset_too_far（推迟前距离仅 360 s，
+        # 六小时闸放行——证明绝对上限独立生效）
+        pathological = {
+            "skip_peak_hours": True,
+            "peak_days": [1, 2, 3, 4, 5, 6, 7],
+            "peak_windows": [["00:00", "23:59"]],
+        }
+        result = arm_instruction(**_arm({
+            "reset_at": "2026-09-01T10:01:00Z",
+            "peak": pathological,
+        }))
+        self.assertEqual(result,
+                         {"action": "none", "reason": "reset_too_far"})
+
+    def test_nine_adjacent_windows_all_skipped(self):
+        # 首尾相接的 9 个窗口被连续跳过：循环上限 len(windows) + 1
+        # 恰够吸收整条链，结果落在所有窗口之外（18:05 UTC+8 = 10:05Z）
+        windows = [["%02d:00" % hour, "%02d:00" % (hour + 2)]
+                   for hour in range(0, 18, 2)]
+        shifted, skipped = shift_out_of_peak(
+            datetime(2026, 8, 31, 16, 30, tzinfo=timezone.utc),
+            [1, 2, 3, 4, 5, 6, 7], windows, 5)
+        self.assertTrue(skipped)
+        self.assertEqual(shifted,
+                         datetime(2026, 9, 1, 10, 5, tzinfo=timezone.utc))
 
 
 class ShellSingleQuoteTests(unittest.TestCase):

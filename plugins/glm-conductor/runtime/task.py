@@ -52,8 +52,9 @@
         次裁决前已有的 fix_rounds。
     arm_wake(repo_root, task_id, carrier_id, wake_at)
         auto 模式唤醒武装：写入 resume 的 carrier_id / wake_at /
-        armed_at（当前时间戳），wake_state 置 "armed"；manual 模式
-        拒绝；落 wake_armed 事件。
+        armed_at（当前时间戳），wake_state 置 "armed"；waiting_user
+        任务拒绝（先经 wake <task_id> --resume 转回 active）、manual
+        模式拒绝；落 wake_armed 事件。
     record_wake_resumed(repo_root, task_id)
         定时唤醒恢复记账：resume.count 加一并置 wake_state 为
         "fired"（carrier_id 保留供追溯）；waiting_user 任务转回

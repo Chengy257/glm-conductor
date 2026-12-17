@@ -1,6 +1,6 @@
 # Architecture
 
-GLM Conductor 3.0 is a ZCode plugin with three parts: a **skill and two commands** that tell the main session what to do, a **Python runtime** the main session drives through one CLI, and **three hooks** that turn two rules into deterministic checks. All state is local: files under `<repo>/.glm-conductor/`. There is no server, no daemon and no third-party dependency.
+GLM Conductor 3 is a ZCode plugin with three parts: a **skill and two commands** that tell the main session what to do, a **Python runtime** the main session drives through one CLI, and **three hooks** that turn two rules into deterministic checks. All state is local: files under `<repo>/.glm-conductor/`. There is no server, no daemon and no third-party dependency.
 
 ## The loop
 
