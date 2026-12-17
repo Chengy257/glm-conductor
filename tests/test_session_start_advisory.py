@@ -1,29 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""hooks/session_start.py 回归测试（v2.4 Phase 3 P3-D 收口版）。
-
-v2.3.1 起挂载的只读额度时钟 advisory 已随其后端在 v2.4 P3-D（Q4）
-整体删除——本文件由 advisory 触发面测试改写为删除后的回归锚定：
-
-harness 照 tests/test_recovery.py 先例：子进程直调 session_start.py
-（钩子快照不热加载）+ tempfile 仓库 + UTF-8 解码；GLM_CONDUCTOR_HOME
-注入 tempfile 临时目录（隔离本机用户级状态——纯隔离惯例，钩子已无
-该读取面）。
-
-覆盖：
-  - 钩子在任何遗留用户级时钟 state 形态下恒静默（exit 0 且 stdout /
-    stderr 均空）：无 state / 陈旧 tick state / 新鲜 tick state /
-    损坏 JSON / 不认识的 schema 版本——advisory 面已删除，任何盘面
-    都不再产生输出（零噪音红线对删除动作的回归锚定）；
-  - active 任务 → 单行 JSON hookSpecificOutput（顶层仅
-    hookSpecificOutput / 内层仅两键），additionalContext 与纯
-    recovery 渲染逐字节一致——含「遗留时钟 state 同时在盘」形态
-    （拼接行为与 advisory 标识头一并成为禁现词汇）；
-  - 恢复渲染相关断言全保留（recovery 渲染零噪音回归红线）。
+"""hooks/session_start.py 回归测试（v3.2 恢复面）。
 
 运行：
-    cd <repo_root> && python -X utf8 -m unittest \
+    cd <repo-root> && PYTHONUTF8=1 python3 -m unittest \
         tests.test_session_start_advisory -v
+
+覆盖（规格逐项）：
+  - 空账本 / 只有终态任务 → 钩子完全静默（exit 0 且 stdout / stderr
+    均空）；
+  - active 任务 → stdout 单行 JSON hookSpecificOutput（顶层仅
+    hookSpecificOutput，内层仅 additionalContext / hookEventName 两
+    键），additionalContext 含 RESUME_HEADER，且与纯 recovery 渲染
+    逐字节一致（输出仍只含恢复文本——advisory 词汇是禁现词汇）；
+  - 只有旧账本（needs_migration 桶）→ 仍注入（含 NOTE: 行）且
+    exit 0——旧账本事实不得在恢复面静默消失。
+
+harness：子进程直调 session_start.py（钩子快照不热加载）+
+tempfile 仓库 + UTF-8 解码；GLM_CONDUCTOR_HOME 注入 tempfile 临时
+目录（隔离本机用户级状态）。任务 fixture 直写 state.json 原始字节
+（读路径不做 schema 校验；不经 start_task 的 git 交付观测，零子进
+程——被测钩子自身也是纯本地无 git）。仅 Python 3 标准库。
 """
 
 import json
@@ -36,37 +33,28 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
-from runtime import recovery, task
+
+from runtime import recovery  # noqa: E402
 
 # 被测钩子脚本：仓库根 plugins/glm-conductor/hooks/session_start.py
 SESSION_START = (Path(__file__).resolve().parents[1]
                  / "plugins/glm-conductor/hooks/session_start.py")
 
-TID = "advisory-demo-1a2b3c"
-
-# 陈旧 / 新鲜的 tick 时刻（删除前的 state schema 词汇，仅用于构造
-# 遗留盘面 fixture；钩子已不读取）
-STALE_TICK_MS = 0        # 远古时刻：删除前口径下必判陈旧
-FRESH_TICK_MS = 2 ** 62  # 遥远未来时刻：删除前口径下必判新鲜
+LEGACY_TID = "advisory-legacy-1a"
+ACTIVE_TID = "advisory-active-2b"
 
 
-def save_task(repo, task_id=TID, status="active"):
-    """在临时仓库构造一个任务状态文件（v3 正门构造：task.start_task；
-    非 active 状态经 task.set_status 迁移）。"""
-    started = task.start_task(
-        repo, task_id, "advisory 冒烟测试目标", [],
-        {"worker_model": "account:team-a/GLM-5.3-Flash"})
-    if status != "active":
-        task.set_status(repo, task_id, status)
-    return started
-
-
-def parse_single_line_json(text):
-    """把 hook stdout 按单行 JSON 解析并返回 dict（test_recovery 同款）。"""
-    stripped = text.strip()
-    if "\n" in stripped:
-        raise AssertionError("stdout 不是单行 JSON: %r" % text)
-    return json.loads(stripped)
+def task_state(task_id, status="active", schema=True):
+    """最小任务状态 fixture（schema=False 时构造无 schema 键旧账本）。"""
+    raw = {}
+    if schema:
+        raw["schema"] = 3
+    raw.update({
+        "task_id": task_id,
+        "goal": "advisory 冒烟测试目标",
+        "status": status,
+    })
+    return raw
 
 
 class AdvisoryCase(unittest.TestCase):
@@ -80,31 +68,16 @@ class AdvisoryCase(unittest.TestCase):
 
     # —— fixture 与执行装置 ——
 
-    def write_legacy_state(self, *, last_tick_at=STALE_TICK_MS,
-                           fallback=60, schema_version=1, raw=None):
-        """在注入的临时 home 构造遗留时钟 state 盘面（v2.4 P3-D 前为
-        用户级 home 下哈希命名的 JSON 文件；不经任何 runtime 写路径
-        ——原写入面已删除，测试直写原始 JSON 构造遗留盘面，路径名仅
-        为盘面形态示意；raw 非 None 时原样写入该字符串，构造损坏
-        态）。"""
-        path = Path(self.home) / "legacy-quota-state" / "deadbeef00ff00ff.json"
+    def write_state_file(self, task_id, st):
+        """直写 state.json 原始字节（读路径不做 schema 校验）。"""
+        path = (Path(self.repo) / ".glm-conductor" / "tasks" / task_id
+                / "state.json")
         path.parent.mkdir(parents=True, exist_ok=True)
-        if raw is not None:
-            path.write_text(raw, encoding="utf-8")
-            return str(path)
-        payload = {
-            "schema_version": schema_version,
-            "provider_identity_hash": "deadbeef00ff00ff",
-            "automation_id": "auto-advisory-1",
-            "fallback_interval_minutes": fallback,
-            "last_tick_at": last_tick_at,
-            "status": "bound",
-        }
-        path.write_bytes(json.dumps(payload).encode("utf-8"))
-        return str(path)
+        path.write_bytes(json.dumps(st).encode("utf-8"))
+        return path
 
     def run_hook(self, stdin_text="{}"):
-        """子进程直调 session_start.py（test_recovery 同款 UTF-8 解码）。"""
+        """子进程直调 session_start.py（UTF-8 解码 + home 隔离）。"""
         return subprocess.run(
             [sys.executable, str(SESSION_START)],
             input=stdin_text, text=True, capture_output=True,
@@ -119,46 +92,16 @@ class AdvisoryCase(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr, "")
 
-
-class SilenceTest(AdvisoryCase):
-    """零噪音面：任何遗留时钟 state 盘面 → 输出恒空（advisory 面已删）。"""
-
-    def test_no_legacy_state_silent(self):
-        # 无任何遗留 state（unbound）→ stdout 恒空
-        self.assert_silent(self.run_hook())
-
-    def test_stale_tick_state_still_silent(self):
-        # 陈旧 tick 遗留 state 在盘 → advisory 已删除，仍恒静默
-        # （P3-D 删除动作的回归锚定：不得复活任何注入）
-        self.write_legacy_state(last_tick_at=STALE_TICK_MS)
-        self.assert_silent(self.run_hook())
-
-    def test_fresh_tick_state_silent(self):
-        # 新鲜 tick 遗留 state 在盘 → 恒静默
-        self.write_legacy_state(last_tick_at=FRESH_TICK_MS)
-        self.assert_silent(self.run_hook())
-
-    def test_corrupt_state_json_silent(self):
-        # 遗留 state 损坏 / 非法 JSON → 恒静默（fail-open 面保持）
-        self.write_legacy_state(raw="{not-json")
-        self.assert_silent(self.run_hook())
-
-    def test_unknown_schema_version_silent(self):
-        # schema 版本不认识（legacy / 未来版本）→ 恒静默
-        self.write_legacy_state(schema_version=2)
-        self.assert_silent(self.run_hook())
-
-
-class ResumeRenderTest(AdvisoryCase):
-    """恢复渲染面：输出与纯 recovery 渲染逐字节一致（含遗留 state
-    同盘形态；advisory 标识头成为禁现词汇）。"""
-
-    def _hook_context(self):
+    def hook_context(self):
+        """取钩子注入的 additionalContext（单行 JSON 形态闸 + 键集闸）。"""
         result = self.run_hook()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
-        payload = parse_single_line_json(result.stdout)
-        # Zod 严格校验形态：顶层仅 hookSpecificOutput，内层仅两键
+        stripped = result.stdout.strip()
+        self.assertNotEqual(stripped, "")
+        if "\n" in stripped:
+            self.fail("stdout 不是单行 JSON: %r" % result.stdout)
+        payload = json.loads(stripped)
         self.assertEqual(sorted(payload.keys()), ["hookSpecificOutput"])
         block = payload["hookSpecificOutput"]
         self.assertEqual(sorted(block.keys()),
@@ -166,27 +109,75 @@ class ResumeRenderTest(AdvisoryCase):
         self.assertEqual(block["hookEventName"], "SessionStart")
         return block["additionalContext"]
 
-    def test_resume_only_output_byte_identical(self):
-        # 有 active 任务、无遗留 state → additionalContext 与纯
-        # recovery 渲染逐字节一致（零噪音回归红线，非空路径）
-        save_task(self.repo)
-        ctx = self._hook_context()
-        expected = recovery.render_resume_context(
-            recovery.build_recovery_summary(self.repo))
-        self.assertEqual(ctx, expected)
+
+class SilenceTest(AdvisoryCase):
+    """零噪音面：空账本 / 只有终态 → 恒静默（stdout 恒空）。"""
+
+    def test_empty_repo_silent(self):
+        self.assert_silent(self.run_hook())
+
+    def test_terminal_only_silent(self):
+        # 只有终态任务（terminal 桶）→ 不注入
+        self.write_state_file("advisory-done-3c",
+                              task_state("advisory-done-3c",
+                                         status="completed"))
+        self.assert_silent(self.run_hook())
+
+
+class InjectTest(AdvisoryCase):
+    """注入面：active 任务 → 单行 JSON 注入，输出仍只含恢复文本。"""
+
+    def test_active_task_injects_single_line_json(self):
+        self.write_state_file(ACTIVE_TID, task_state(ACTIVE_TID))
+        ctx = self.hook_context()
+        # 含 RESUME_HEADER；与纯 recovery 渲染逐字节一致（零噪音红线）
+        self.assertTrue(ctx.startswith(recovery.RESUME_HEADER))
+        self.assertEqual(
+            ctx,
+            recovery.render_resume_context(
+                recovery.build_recovery_summary(self.repo)))
+        self.assertIn("Task: " + ACTIVE_TID, ctx)
+        self.assertIn("Next action: await_submit", ctx)
         self.assertNotIn("QUOTA CLOCK ADVISORY", ctx)
 
-    def test_resume_with_legacy_state_still_pure_recovery_render(self):
-        # active 任务 + 陈旧 tick 遗留 state 同盘 → 输出仍与纯 recovery
-        # 渲染逐字节一致（advisory 拼接行为已随 P3-D 删除，不得复活）
-        save_task(self.repo)
-        self.write_legacy_state(last_tick_at=STALE_TICK_MS)
-        ctx = self._hook_context()
-        expected = recovery.render_resume_context(
-            recovery.build_recovery_summary(self.repo))
-        self.assertEqual(ctx, expected)
-        self.assertNotIn("QUOTA CLOCK ADVISORY", ctx)
-        self.assertIn(TID, ctx)
+    def test_active_task_hint_is_actionable(self):
+        self.write_state_file(ACTIVE_TID, task_state(ACTIVE_TID))
+        ctx = self.hook_context()
+        # 每个下一步动作都有可操作提示：fresh 任务 → await_submit 提示
+        self.assertIn(
+            "Hint: No batch has been compiled yet", ctx)
+        self.assertIn(
+            "reserve " + ACTIVE_TID + " --batch 1", ctx)
+
+
+class LegacyOnlyTest(AdvisoryCase):
+    """旧账本面：只有 needs_migration 盘面也注入（NOTE: 行）。"""
+
+    def test_legacy_only_injects_with_note_line(self):
+        # 无 schema 键 → pre-3.2 旧账本：needs_migration 桶，不进
+        # tasks；钩子仍注入（NOTE: 行）且 exit 0
+        self.write_state_file(LEGACY_TID, task_state(LEGACY_TID,
+                                                     schema=False))
+        ctx = self.hook_context()
+        self.assertTrue(ctx.startswith(recovery.RESUME_HEADER))
+        self.assertIn("NOTE: 1 ledger(s) from an earlier version", ctx)
+        self.assertIn(LEGACY_TID, ctx)
+        self.assertNotIn("Task: ", ctx)
+        # 与纯 recovery 渲染逐字节一致（输出仍只含恢复文本）
+        self.assertEqual(
+            ctx,
+            recovery.render_resume_context(
+                recovery.build_recovery_summary(self.repo)))
+
+    def test_legacy_plus_active_task_both_reported(self):
+        # 旧账本 + active 任务同盘：任务小节与 NOTE 行并存
+        self.write_state_file(LEGACY_TID, task_state(LEGACY_TID,
+                                                     schema=False))
+        self.write_state_file(ACTIVE_TID, task_state(ACTIVE_TID))
+        ctx = self.hook_context()
+        self.assertIn("Task: " + ACTIVE_TID, ctx)
+        self.assertIn("NOTE: 1 ledger(s) from an earlier version", ctx)
+        self.assertIn(LEGACY_TID, ctx)
 
 
 if __name__ == "__main__":

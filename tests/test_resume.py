@@ -400,7 +400,8 @@ class ArmInstructionTests(unittest.TestCase):
         wake_at = "2026-09-01T10:10:30.000Z"
         result = arm_instruction(**_arm({}))
         message = "[glm-conductor wake] task t-1: run python3 cli.py" \
-                  " wake t-1 --repo /repo"
+                  " wake t-1 --resume --carrier %s --repo /repo" \
+                  % result["carrier_id"]
         self.assertEqual(result["action"], "background")
         self.assertEqual(result["delay_seconds"], 630)
         self.assertEqual(result["wake_at"], wake_at)
@@ -413,7 +414,8 @@ class ArmInstructionTests(unittest.TestCase):
         self.assertTrue(result["command"].endswith("'" + message + "'"))
         self.assertEqual(
             sorted(result),
-            ["action", "command", "delay_seconds", "message", "wake_at"])
+            ["action", "carrier_id", "command", "delay_seconds",
+             "message", "wake_at"])
 
     def test_reset_too_far(self):
         # wake_at = 16:11:00 → delay = 22260 > 21600 → 不武装
@@ -446,7 +448,8 @@ class ArmInstructionPeakTests(unittest.TestCase):
             "peak": PEAK_ON,
         }))
         message = "[glm-conductor wake] task t-1: run python3 cli.py" \
-                  " wake t-1 --repo /repo"
+                  " wake t-1 --resume --carrier %s --repo /repo" \
+                  % result["carrier_id"]
         self.assertEqual(result["action"], "background")
         self.assertIs(result["skipped_peak"], True)
         self.assertEqual(result["delay_seconds"], 11100)
@@ -572,6 +575,47 @@ class ArmInstructionPeakTests(unittest.TestCase):
                          datetime(2026, 9, 1, 10, 5, tzinfo=timezone.utc))
 
 
+class ArmCarrierTests(unittest.TestCase):
+    """唤醒载体标识：background 结果带 carrier_id 且进消息与命令。"""
+
+    def test_background_result_carries_carrier_id(self):
+        # carrier_id = uuid4().hex：32 位十六进制小写
+        result = arm_instruction(**_arm({}))
+        self.assertEqual(result["action"], "background")
+        self.assertEqual(len(result["carrier_id"]), 32)
+        int(result["carrier_id"], 16)
+        self.assertEqual(result["carrier_id"],
+                         result["carrier_id"].lower())
+
+    def test_message_and_command_carry_carrier_flag(self):
+        # message 与 command 都含 "--resume --carrier <该 id>"
+        result = arm_instruction(**_arm({}))
+        carrier = result["carrier_id"]
+        self.assertIn("--resume --carrier " + carrier, result["message"])
+        self.assertIn("--resume --carrier " + carrier, result["command"])
+
+    def test_consecutive_plans_mint_distinct_carriers(self):
+        # 同一任务连续两次规划 → 不同的 carrier_id（每次武装重新 mint）
+        first = arm_instruction(**_arm({}))
+        second = arm_instruction(**_arm({}))
+        self.assertEqual(first["action"], "background")
+        self.assertEqual(second["action"], "background")
+        self.assertNotEqual(first["carrier_id"], second["carrier_id"])
+
+    def test_none_results_have_no_carrier_id_key(self):
+        # 非 background 的结果不带 carrier_id 键（拒绝路径恒两键）
+        for overrides in (
+                {"status": "completed"},
+                {"status": "waiting_user"},
+                {"resume_block": None},
+                {"resume_block": {"mode": "auto", "count": 0, "max": 0}},
+                {"reset_at": None},
+        ):
+            result = arm_instruction(**_arm(dict(overrides)))
+            self.assertEqual(result["action"], "none")
+            self.assertNotIn("carrier_id", result)
+
+
 class ShellSingleQuoteTests(unittest.TestCase):
     """shell_single_quote 三种路径。"""
 
@@ -588,19 +632,20 @@ class ShellSingleQuoteTests(unittest.TestCase):
 
 
 class WakeMessageTests(unittest.TestCase):
-    """wake_message 规格逐字模板与占位符填充。"""
+    """wake_message 规格逐字模板与占位符填充（载体标识进消息）。"""
 
     def test_template_is_spec_verbatim(self):
         self.assertEqual(
             WAKE_MESSAGE_TEMPLATE,
             "[glm-conductor wake] task {task_id}: run python3"
-            " {cli_path} wake {task_id} --repo {repo_root}")
+            " {cli_path} wake {task_id} --resume --carrier"
+            " {carrier_id} --repo {repo_root}")
 
     def test_placeholders_filled_verbatim(self):
         self.assertEqual(
-            wake_message("t-9", "/r", "cli.py"),
+            wake_message("t-9", "/r", "cli.py", "c0ffee01"),
             "[glm-conductor wake] task t-9: run python3 cli.py"
-            " wake t-9 --repo /r")
+            " wake t-9 --resume --carrier c0ffee01 --repo /r")
 
 
 if __name__ == "__main__":

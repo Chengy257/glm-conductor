@@ -16,6 +16,7 @@
 """
 
 import math
+import uuid
 from datetime import datetime, timedelta, timezone
 
 # —— 词汇表常量 ——
@@ -60,10 +61,13 @@ MAX_WAKE_DELAY_SECONDS = 21600  # 6 小时
 MAX_WAKE_DELAY_WITH_PEAK_SECONDS = MAX_WAKE_DELAY_SECONDS + 86400  # 30 小时
 
 # 唤醒消息模板（规格逐字模板）：宿主后台睡眠结束时宿主把该行输出带
-# 回主会话，主会话据此执行 wake 链路
+# 回主会话，主会话据此执行 wake 链路。carrier_id 由规划方（本模块）
+# 生成——旧计时器 / 重复通知拿不到与盘上一致的载体标识，冒充不了自
+# 动续跑；主会话照消息执行 wake <task> --resume --carrier <id>，
+# CLI 块据一致性计数
 WAKE_MESSAGE_TEMPLATE = (
     "[glm-conductor wake] task {task_id}: run python3 {cli_path}"
-    " wake {task_id} --repo {repo_root}"
+    " wake {task_id} --resume --carrier {carrier_id} --repo {repo_root}"
 )
 
 
@@ -234,14 +238,16 @@ def shell_single_quote(text) -> str:
     return "'" + text.replace("'", "'\"'\"'") + "'"
 
 
-def wake_message(task_id, repo_root, cli_path) -> str:
-    """唤醒消息：WAKE_MESSAGE_TEMPLATE.format(...)，三个占位符原样
+def wake_message(task_id, repo_root, cli_path, carrier_id) -> str:
+    """唤醒消息：WAKE_MESSAGE_TEMPLATE.format(...)，四个占位符原样
     填入。message 是 command 中 echo 的参数，也是宿主把后台睡眠输出
-    带回主会话的那一行。"""
+    带回主会话的那一行；carrier_id 由调用方（arm_instruction）mint
+    并同时落盘 resume 块，两次规划必不相同。"""
     return WAKE_MESSAGE_TEMPLATE.format(
         task_id=task_id,
         repo_root=repo_root,
         cli_path=cli_path,
+        carrier_id=carrier_id,
     )
 
 
@@ -302,11 +308,15 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root,
          → 同样 "reset_too_far"（推迟后的睡眠另设三十小时绝对上限，
          只在病态的窗口配置下触发）。
     否则返回后台睡眠载体对象（action="background"）：
+      - "carrier_id"：uuid.uuid4().hex（32 位十六进制；每次武装重新
+        mint——旧计时器 / 重复通知拿不到与盘上一致的载体标识，冒充
+        不了自动续跑）；
       - "delay_seconds"：>= 1 的整数；
       - "wake_at"：ISO 字符串（UTC、毫秒精度、Z 结尾）；
       - "command"：恰为 "sleep %d; echo %s" % (delay_seconds,
         shell_single_quote(message))；
-      - "message"：wake_message(task_id, repo_root, cli_path)。
+      - "message"：wake_message(task_id, repo_root, cli_path,
+        carrier_id)。
       - 高峰跳过启用且唤醒被推迟时额外带 "skipped_peak": True；未
         推迟（或 peak 未启用）时不带这个键（现有输出形状不变）。
     goal 参数不再参与决策（后台睡眠载体没有提示词面），保留在签名中
@@ -341,9 +351,11 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root,
         return {"action": "none", "reason": REASON_RESET_TOO_FAR}
     delay_seconds = planned["delay_seconds"]
     wake_at = planned["wake_at"]
-    message = wake_message(task_id, repo_root, cli_path)
+    carrier_id = uuid.uuid4().hex
+    message = wake_message(task_id, repo_root, cli_path, carrier_id)
     instruction = {
         "action": "background",
+        "carrier_id": carrier_id,
         "delay_seconds": delay_seconds,
         "wake_at": wake_at,
         "command": "sleep %d; echo %s" % (delay_seconds,

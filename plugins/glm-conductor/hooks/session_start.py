@@ -1,27 +1,29 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""GLM Conductor v2.1 M3 SessionStart 钩子——纯本地恢复上下文注入（wu-21-05）。
+"""GLM Conductor SessionStart 钩子——纯本地恢复上下文注入。
 
 职责：
     以 ZCode 插件钩子（hooks/hooks.json 声明，matcher
-    "startup|resume|clear|compact"——v2.7.0 W3 补 resume 源：官方
-    源值域 startup/resume/clear/compact，应用重开会话恢复（resume）
-    也触发恢复注入；改动为纯放宽（加法），stdin 源值本不消费）挂在
-    SessionStart 事件上：新会话启动 / resume / compact / clear 时，
-    查 runtime.recovery 的恢复发现（纯本地：state.json 只读；v3 起
-    为任务级恢复摘要——每任务 task id / goal / status / assure /
-    final_review / runs / last_run_id / 下一步动作与对应操作提示，
-    corrupt 任务目录显式提示），把存在未完成任务时的 resume context
-    文本（头部逐字 "GLM CONDUCTOR RESUME CONTEXT"）以
+    "startup|resume|clear|compact"）挂在 SessionStart 事件上：新会话
+    启动 / resume / compact / clear 时，查 runtime.recovery 的恢复发
+    现（纯本地：state.json 只读）：每未完成任务一条事实条目（task_id
+    / goal / status / 逐批事实 batches / validation_status /
+    review_verdict / review_dispatch_state / fix_rounds /
+    max_fix_rounds / policy 投影 / resume / cancel_requested / 下一步
+    动作 next_action——由批次 / 验收 / 终审的事实派生，NEXT_ACTIONS
+    恰十一值，每值一条可操作提示），并显式报告 corrupt /
+    needs_migration / orphaned 三个发现桶。存在任何内容时把 resume
+    context 文本（头部逐字 "GLM CONDUCTOR RESUME CONTEXT"）以
     additionalContext 注入新会话，使主会话无需依赖模型记忆即可续作
     ——连续性缺口 R2 的机械修复。
 
-    无 active 任务 → stdout 恒空（完全安静，零噪音）；有 → stdout
-    单行 JSON hookSpecificOutput（hookEventName="SessionStart"，
+    无任何内容（无未完成任务、无 corrupt / needs_migration /
+    orphaned）→ stdout 恒空（完全安静，零噪音）；有 → stdout 单行
+    JSON hookSpecificOutput（hookEventName="SessionStart"，
     additionalContext=恢复文本；ZCode 对钩子 stdout 做 Zod 严格校验，
     只接受标准形态，绝不夹带多余顶层键）。
 
-§8.2 纯本地红线：
+§8.2 纯本地红线（沿袭）：
     本钩子不调模型、不联网、不执行 implementation、不消耗 quota、
     无 git subprocess——只调 recovery.build_recovery_summary /
     render_resume_context 两个本地读取面函数（timeoutMs 5000 内完成；
@@ -32,9 +34,9 @@
 stdin 纪律：
     SessionStart 事件输入（source matcher 值等）不消费——事件发生即
     工作。stdin 读取只做容错（空串 / 非法 JSON / 读取异常一律不影响
-    流程，与 v2.3 钩子外壳的 read_payload 同口径）。
+    流程，与既有钩子外壳的 read_payload 同口径）。
 
-会话见证（v2.7.0 W1 L1）：
+会话见证：
     hooks.json 本条目 args 在脚本路径后追加 "${CLAUDE_SESSION_ID}"
     模板参数：宿主派发钩子进程时把该占位展开为当前会话 id；宿主未
     展开（老宿主 / 语义缺失）时脚本侧收到占位原文，作兜底跳过（见
@@ -43,11 +45,9 @@ stdin 纪律：
     {"session_id": <id>, "updated_at": <UTC ISO>} 原子写
     <repo_root>/.glm-conductor/session-witness.json（json.dump 单行
     JSON；目录不存在即建；临时文件 + os.replace 原子替换）。
-    W1 L1 依据：OS 载体（L1）唤醒命令需要会话 id（--resume <sess_id>），
-    而本插件现无任何 session id 留存面——该见证文件是 OS 载体唤醒
-    命令取会话 id 的唯一可靠来源。fail-open 同口径：任何异常 / 形态
-    不符 → 跳过见证写、主流程恢复注入照常（绝不因见证写失败影响
-    注入；timeoutMs 5000 内一次小文件写，不额外耗时面）。
+    该见证文件是 OS 载体唤醒命令取会话 id 的唯一可靠来源。fail-open
+    同口径：任何异常 / 形态不符 → 跳过见证写、主流程恢复注入照常
+    （绝不因见证写失败影响注入）。
 
 fail-open 契约（与既有钩子外壳一致）：
     本钩子属恢复提示层，全路径 fail-open：任何内部异常（含 runtime
@@ -57,12 +57,6 @@ fail-open 契约（与既有钩子外壳一致）：
 repo_root 口径：
     ZCODE_PROJECT_DIR 优先（ZCode 钩子进程注入），缺失回退当前工作
     目录——与 stop_gate 同口径。
-
-来源：
-    v2.1 设计（已蒸馏入 docs/architecture.md）；v2.4 P2-E 恢复简化
-    与 P3-D advisory 删除的历史沿革不再展开——v3 的恢复渲染路径由
-    runtime.recovery 的 v3 重写承载，主流程即 build_recovery_summary
-    → render_resume_context → 注入。
 """
 
 import json
