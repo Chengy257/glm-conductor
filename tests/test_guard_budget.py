@@ -294,6 +294,14 @@ class TestSlowGitDegradation(GuardBudgetCase):
     def assert_degraded_turn(self, fake_run, task_id=None):
         """驱动 main() 并断言降级回合契约（预算内 / exit 0 / 短语 / 无误 block）。"""
         self.make_task(task_id)
+        # 已记账实施 run（无 run 拦截要求 runs 非空）且验收晚于该 run
+        # （仅 run 无验收会被第 2 步实施中放行分流，到不了观察点）；
+        # change_id 现算被替换以维持本类全离线设计（真实 git 只留给
+        # status 复用与正常 block 用例）
+        task.record_launch(self.repo, task_id or self.tid, "run-degrade")
+        with mock.patch.object(task, "_compute_change_id",
+                               return_value="sha256:" + "0" * 64):
+            task.record_validation(self.repo, task_id or self.tid, "passed")
         with self.tighten_budget(), \
                 mock.patch("subprocess.run", new=fake_run):
             started = time.monotonic()
@@ -397,6 +405,7 @@ class TestStatusSharing(GuardBudgetCase):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("内容\n", encoding="utf-8")
         self.make_task()
+        task.record_launch(self.repo, self.tid, "run-share-1")
         task.record_validation(self.repo, self.tid, "passed")
 
     def test_guard_turn_spawns_status_exactly_once(self):
@@ -472,6 +481,11 @@ class TestNormalBlockPathUnaffected(GuardBudgetCase):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("内容\n", encoding="utf-8")
         self.make_task()
+        # 已记账实施 run（跨过无 run 拦截）且验收未通过（晚于该 run，
+        # 不触发第 2 步实施中放行）→ 守卫在查 3 以 validation-missing
+        # 拦截——原「验收缺位 → block」路径在新检查序下保持不变
+        task.record_launch(self.repo, self.tid, "run-block-1")
+        task.record_validation(self.repo, self.tid, "failed")
         child_env = dict(os.environ,
                          ZCODE_PROJECT_DIR=self.repo,
                          **{stop_gate.GUARD_BUDGET_ENV_VAR: TIGHT_BUDGET_MS})
@@ -485,7 +499,7 @@ class TestNormalBlockPathUnaffected(GuardBudgetCase):
         decision = json.loads(lines[0])
         self.assertEqual(decision["decision"], "block")
         self.assertIn(stop_gate.VALIDATION_MISSING_REASON_TEMPLATE
-                      % (self.tid, None, self.tid), decision["reason"])
+                      % (self.tid, "failed", self.tid), decision["reason"])
         # reason 内换行已被 json 转义——物理单行不因中文多行理由破坏
         self.assertNotIn("\n", json.dumps(decision, ensure_ascii=False))
         # 正常拦截不是降级：stderr 无 ENFORCEMENT DEGRADED

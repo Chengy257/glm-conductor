@@ -91,13 +91,20 @@ class PlanWakeTests(unittest.TestCase):
 
 
 class DecideTests(unittest.TestCase):
-    """decide 四条分支（含 resume_block 为 None）。"""
+    """decide 五条分支（含 resume_block 为 None；R1 §2 waiting_user）。"""
 
     def test_terminal_status_gives_noop(self):
         for status in ("completed", "cancelled", "failed"):
             self.assertEqual(
                 decide(status, {"mode": "auto", "count": 0, "max": 3}),
                 ACTION_NOOP)
+
+    def test_waiting_user_is_not_a_resume_candidate(self):
+        # R1 §2：waiting_user 不是续跑候选——即使 auto 且预算有剩，
+        # 等用户期间计时器到点也不得判成 resume_candidate
+        self.assertEqual(
+            decide("waiting_user", {"mode": "auto", "count": 0, "max": 3}),
+            ACTION_WAITING_USER)
 
     def test_manual_mode_gives_noop(self):
         self.assertEqual(

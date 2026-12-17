@@ -11,15 +11,18 @@
       缺省取 objective 折叠空白后前 40 字符、多块 " / " 连接、同名
       阶段追加 " (n)"；每块恰一个 const worker_<id> = agent(...)
       声明，ask 位于 Promise.all 内且 .then 回调含 report(result)；
-      含 "-" 的 id 生成合法变量名；有门的块——world.run 命令名字面量
+      含 "-" 的 id 生成无歧义编码变量名（- → _2d，a-b 与 a_b 不冲突）；
+      有门的块——world.run 命令名字面量
       + 参数数组 + for (let attempt_<id> = 1; ...) 循环 + 重试提问
       复用 worker_<id>；门循环位于该阶段 Promise.all 之后且两门按
       id 升序先后出现；终段 artifact.markdown("report", ...) 含
       primary: true 与聚合 return；空 DAG：零 phase / report /
-      artifact 调用；门安全校验（空白 / 元字符 / shell 解释器名）与
+      artifact 调用；门安全校验（空白 / 元字符 / shell 解释器名，
+      .exe/.cmd/.bat/.com 后缀剥除后同判）与
       max_attempts 非法值 → WorkflowCompileError；生成源禁词扫描
       （Date.now / Math.random / permit / lease / receipt，大小写
-      不敏感）；注释边界卫生（hostile id 折叠 + 代码位转义）；
+      不敏感）；注释边界卫生（非法 id 格式编译期拒绝 + hostile label
+      折叠 + 代码位转义 + _ts_ident 无歧义编码单测）；
     - persona：v3 人设锚点（含门重试纪律、零 "routing decisions"）与
       禁词；build_ask 含 gate 小节（声明与未声明两种）；build_retry_ask
       返回三键且含节点 id 与命令全文；
@@ -190,12 +193,14 @@ class CompileStructureTest(unittest.TestCase):
 
     def test_one_agent_declaration_per_block(self):
         # 每块恰一个 const worker_<id> = agent("node-<id>", persona) 声明
+        #（变量名经 compiler._ts_ident 无歧义编码）
         source = compile_sample()
         self.assertEqual(source.count('= agent("node-'),
                          len(SAMPLE_NODE_IDS))
         for node_id in SAMPLE_NODE_IDS:
-            self.assertIn('const worker_%s = agent("node-%s", persona);'
-                          % (node_id.replace("-", "_"), node_id), source)
+            self.assertIn('const %s = agent("node-%s", persona);'
+                          % (compiler._ts_ident("worker", node_id),
+                             node_id), source)
 
     def test_ask_inside_promise_all_with_report(self):
         # ask 位于 await Promise.all([ ... ]) 内，.then 回调含
@@ -206,21 +211,24 @@ class CompileStructureTest(unittest.TestCase):
         ends = [source.index("]);", start) for start in starts]
         body = "\n".join(source[s:e] for s, e in zip(starts, ends))
         for node_id in SAMPLE_NODE_IDS:
-            self.assertIn("worker_%s.ask<NodeResult>("
-                          % node_id.replace("-", "_"), body)
+            self.assertIn("%s.ask<NodeResult>("
+                          % compiler._ts_ident("worker", node_id), body)
             self.assertIn('allResults["%s"] = result; report(result); })'
                           % node_id, body)
         self.assertEqual(body.count(".ask<NodeResult>("),
                          len(SAMPLE_NODE_IDS))
 
-    def test_hyphen_ids_yield_legal_identifiers(self):
-        # 含 "-" 的节点 id：变量名经 _ts_ident 消毒为合法标识符
+    def test_hyphen_ids_yield_unambiguous_identifiers(self):
+        # 含 "-" 的节点 id：变量名经 _ts_ident 无歧义编码（- → _2d），
+        # 且与同字符集的其它 id 派生名不冲突
         source = compile_sample()
-        self.assertIn("const worker_impl_auth = agent(", source)
-        self.assertIn("for (let attempt_impl_auth = 1; "
-                      "attempt_impl_auth <= 3; attempt_impl_auth++) {",
+        self.assertIn("const worker_impl_2dauth = agent(", source)
+        self.assertIn("for (let attempt_impl_2dauth = 1; "
+                      "attempt_impl_2dauth <= 3; attempt_impl_2dauth++) {",
                       source)
-        self.assertIn("const gate_impl_auth = await world.run(", source)
+        self.assertIn("const gate_impl_2dauth = await world.run(", source)
+        self.assertIn("const worker_impl_2ddocs = agent(", source)
+        self.assertIn("const worker_impl_2dtests = agent(", source)
 
     def test_persona_embedded_from_single_source(self):
         source = compile_sample()
@@ -264,21 +272,22 @@ class CompileGateTest(unittest.TestCase):
     def test_gate_loop_bounded_with_default_attempts(self):
         # impl-tests 的门未声明 max_attempts → 缺省 2
         source = compile_sample()
-        self.assertIn("for (let attempt_impl_tests = 1; "
-                      "attempt_impl_tests <= 2; attempt_impl_tests++) {",
+        self.assertIn("for (let attempt_impl_2dtests = 1; "
+                      "attempt_impl_2dtests <= 2; attempt_impl_2dtests++) {",
                       source)
-        self.assertIn("for (let attempt_impl_auth = 1; "
-                      "attempt_impl_auth <= 3; attempt_impl_auth++) {",
+        self.assertIn("for (let attempt_impl_2dauth = 1; "
+                      "attempt_impl_2dauth <= 3; attempt_impl_2dauth++) {",
                       source)
 
     def test_retry_ask_reuses_same_worker(self):
         # 重试提问复用 worker_<id>，输出尾部经 stdout/stderr slice 拼接
         source = compile_sample()
-        self.assertIn("await worker_impl_auth.ask<NodeResult>(", source)
-        self.assertIn("gate_impl_auth.stdout.slice(-2000)", source)
-        self.assertIn("gate_impl_auth.stderr.slice(-4000)", source)
-        self.assertIn('allResults["impl-auth"] = retry_impl_auth;', source)
-        self.assertIn("report(retry_impl_auth);", source)
+        self.assertIn("await worker_impl_2dauth.ask<NodeResult>(", source)
+        self.assertIn("gate_impl_2dauth.stdout.slice(-2000)", source)
+        self.assertIn("gate_impl_2dauth.stderr.slice(-4000)", source)
+        self.assertIn('allResults["impl-auth"] = retry_impl_2dauth;',
+                      source)
+        self.assertIn("report(retry_impl_2dauth);", source)
         # 重试前缀点名节点 id 与门的命令全文
         self.assertIn("Gate retry", source)
         self.assertIn("gate command: npm test", source)
@@ -286,9 +295,9 @@ class CompileGateTest(unittest.TestCase):
     def test_gate_failures_push_shape(self):
         source = compile_sample()
         self.assertIn('gateFailures.push("impl-auth: exit code " '
-                      "+ gate_impl_auth.exitCode);", source)
+                      "+ gate_impl_2dauth.exitCode);", source)
         self.assertIn('gateFailures.push("impl-tests: exit code " '
-                      "+ gate_impl_tests.exitCode);", source)
+                      "+ gate_impl_2dtests.exitCode);", source)
 
     def test_gate_after_promise_all_in_stage(self):
         # 门循环位于该阶段的 Promise.all 之后
@@ -298,7 +307,8 @@ class CompileGateTest(unittest.TestCase):
         self.assertLess(join_at, gate_at)
         # 且下一阶段的 phase 在本阶段门循环之后
         stage2_phase = source.index('phase("补齐认证模块的回归测试")')
-        gate_end = source.index("}", source.index("report(retry_impl_auth);"))
+        gate_end = source.index("}",
+                                source.index("report(retry_impl_2dauth);"))
         self.assertLess(gate_end, stage2_phase)
 
     def test_two_gates_ascending_id_order(self):
@@ -404,11 +414,21 @@ class CompileGateSafetyTest(unittest.TestCase):
 
     def test_shell_interpreters_rejected(self):
         for command in ("bash", "./bash", "PowerShell", "sh", "zsh",
-                        "cmd", "pwsh", "C:\\Windows\\System32\\cmd.exe"):
+                        "cmd", "pwsh", "C:\\Windows\\System32\\cmd.exe",
+                        # Windows 可执行后缀（四个后缀 + 大写变体）
+                        "bash.exe", "sh.exe", "pwsh.exe", "powershell.exe",
+                        "sh.EXE", "bash.cmd", "bash.bat", "bash.com"):
             with self.assertRaises(compiler.WorkflowCompileError):
                 compiler.compile_workflow(
                     [node_dict({"gate": [command, "-c", "x"]})],
                     TASK_CONTEXT)
+
+    def test_suffixed_non_interpreter_passes(self):
+        # 后缀剥除只服务解释器黑名单：带 .cmd 的普通命令不受影响
+        source = compiler.compile_workflow(
+            [node_dict({"gate": ["npm.cmd", "run", "lint"]})], TASK_CONTEXT)
+        self.assertIn('world.run("npm.cmd", ["run", "lint"], '
+                      "{ output: { tail: 16384 } });", source)
 
     def test_safe_gate_passes_and_lands_in_source(self):
         # 合法门（无空白 / 无元字符 / 非解释器名）编译通过并落进生成源
@@ -431,42 +451,59 @@ class CompileGateSafetyTest(unittest.TestCase):
             source = compiler.compile_workflow(
                 [node_dict({"gate": ["npm", "test"],
                             "max_attempts": value})], TASK_CONTEXT)
-            self.assertIn("attempt_impl_x <= %d" % value, source)
+            self.assertIn("attempt_impl_2dx <= %d" % value, source)
 
 
-# —— compiler：注释边界卫生 ——
+# —— compiler：注释边界卫生 与 id 派生变量名 ——
 
 class CompileCommentSanitizationTest(unittest.TestCase):
-    """节点 id 进入生成源 // 注释前经 _comment_text 折叠空白；代码位经
-    _ts_string 转义；变量名经 _ts_ident 消毒——hostile 输入不得破坏
-    注释边界或生成非法变量名。"""
+    """节点 id 格式由 validate_node 把关（非法 id 编译期拒绝）；合法 id
+    进入生成源 // 注释前经 _comment_text 折叠空白；代码位经 _ts_string
+    转义；变量名经 _ts_ident 无歧义编码。"""
 
-    HOSTILE_ID = "bad\n\r id\t-with\x0b\x0ccontrol"
+    HOSTILE_OBJECTIVE = "bad\n objective\ttext"
 
     def hostile_source(self):
-        nodes = [work_unit.new_node(self.HOSTILE_ID, "目标",
+        nodes = [work_unit.new_node("impl-hostile", self.HOSTILE_OBJECTIVE,
                                     ownership=("src/h/**",))]
         return compiler.compile_workflow(nodes, TASK_CONTEXT)
 
-    def test_hostile_node_id_cannot_break_comment_boundary(self):
+    def test_invalid_node_id_rejected_at_compile(self):
+        # 不匹配 ^[A-Za-z0-9][A-Za-z0-9-]*$ 的 id → validate_node 拒绝 →
+        # WorkflowCompileError（聚合消息含格式规则）
+        for bad_id in ("a_b", "-a", "a b", "a.b", "bad\nid", "a/b"):
+            node = {"id": bad_id, "objective": "目标", "depends_on": [],
+                    "ownership": ["src/h/**"]}
+            with self.assertRaises(compiler.WorkflowCompileError) as caught:
+                compiler.compile_workflow([node], TASK_CONTEXT)
+            self.assertIn("node.id", str(caught.exception))
+
+    def test_ts_ident_encoding_unambiguous(self):
+        # 无歧义编码：字母与数字原样，其它字符 → "_" + 两位十六进制
+        self.assertEqual(compiler._ts_ident("worker", "a-b"),
+                         "worker_a_2db")
+        self.assertEqual(compiler._ts_ident("worker", "a_b"),
+                         "worker_a_5fb")
+        self.assertEqual(compiler._ts_ident("worker", "impl-auth"),
+                         "worker_impl_2dauth")
+        self.assertEqual(compiler._ts_ident("worker", "n1"),
+                         "worker_n1")
+        # 任意两个不同 node_id 派生出的变量名必不相同（重复声明面根除）
+        ids = ["a-b", "a_b", "a2db", "a b", "a.b", "a_2db", "aBd"]
+        derived = [compiler._ts_ident("worker", node_id)
+                   for node_id in ids]
+        self.assertEqual(len(set(derived)), len(derived))
+
+    def test_hostile_label_folds_in_comments(self):
         source = self.hostile_source()
-        # 控制输入绝不以原文进入生成源（代码位转义 + 注释位折叠）
-        self.assertNotIn(self.HOSTILE_ID, source)
-        # 注释位：阶段头与节点注释均为折叠单行
-        self.assertIn(compiler.STAGE_HEADER_COMMENT_TEMPLATE
-                      % (1, "bad id -with control"), source)
+        # 缺省标签 = objective 折叠空白后的前 40 字符 → phase 实参单行
+        self.assertIn('phase("bad objective text")', source)
+        # 合法 id 原样出现在注释与结果映射键中
         self.assertIn(compiler.NODE_COMMENT_TEMPLATE
-                      % ("bad id -with control",
-                         "bad id -with control"), source)
-        # 代码位：actor 名 / 结果映射键经 _ts_string 转义保留原文
-        self.assertIn(json.dumps("node-%s" % self.HOSTILE_ID,
-                                 ensure_ascii=False), source)
-        self.assertIn("allResults[%s]"
-                      % json.dumps(self.HOSTILE_ID, ensure_ascii=False),
-                      source)
-        # 变量名：_ts_ident 消毒后仍是合法标识符形态
-        self.assertIn("const worker_bad___id__with__control = agent(",
-                      source)
+                      % ("impl-hostile", "impl-hostile"), source)
+        self.assertIn('allResults["impl-hostile"]', source)
+        # 变量名：合法 id 经编码（"-" → _2d）
+        self.assertIn("const worker_impl_2dhostile = agent(", source)
         # 结构面：生成源零裸控制字符（\r \v \f \t）
         for char in ("\r", "\x0b", "\x0c", "\t"):
             self.assertNotIn(char, source)
@@ -479,8 +516,8 @@ class CompileCommentSanitizationTest(unittest.TestCase):
         self.assertIn(compiler.NODE_COMMENT_TEMPLATE
                       % ("impl-auth", "impl-auth"), source)
 
-    def test_hostile_id_compile_deterministic(self):
-        nodes = [work_unit.new_node("bad\nid", "目标",
+    def test_hyphen_id_compile_deterministic(self):
+        nodes = [work_unit.new_node("impl-hy", "目标",
                                     ownership=("src/h/**",))]
         first = compiler.compile_workflow(nodes, TASK_CONTEXT)
         second = compiler.compile_workflow(nodes, TASK_CONTEXT)

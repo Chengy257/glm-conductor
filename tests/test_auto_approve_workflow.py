@@ -4,8 +4,10 @@
 
 v3 裁定测试面（P1-H）：免确认由仓库配置键 auto_approve_workflow 驱动
 （all / path / off，缺省 all；布尔兼容 true→all、false→off；非法值视为
-该来源未提供，继续向下一个来源查找），不再依赖任何任务账本状态——
-账本里不存在任何任务时放行用例依然成立（本块要修的核心问题）。
+该来源未提供，继续向下一个来源查找；配置文件存在但无法读取——JSON
+损坏或顶层非 JSON 对象——弃权 config_unreadable，绝不落回下一来源或
+缺省，与 CLI 对同一文件报 ConfigError 同口径），不再依赖任何任务账本
+状态——账本里不存在任何任务时放行用例依然成立（本块要修的核心问题）。
 
 harness 照旧例：子进程直调 permission_request_workflow.py + tempfile
 仓库 + tempfile home，通过 ZCODE_PROJECT_DIR 与 GLM_CONDUCTOR_HOME 注入
@@ -263,8 +265,9 @@ class ProjectPathModeTest(HookCase):
 
 
 class ConfigPrecedenceTest(HookCase):
-    """配置来源解析：项目优先于用户；损坏 / 非对象 / 缺键 / 非法值一律
-    视为该来源未提供，落到下一来源或缺省。"""
+    """配置来源解析：项目优先于用户；合法文件缺键 / 键值非法视为该
+    来源未提供，落到下一来源或缺省；配置文件存在但无法读取（JSON
+    损坏 / 顶层非对象）→ 弃权 config_unreadable，绝不落回。"""
 
     def test_project_all_wins_over_user_path(self):
         # 项目 "all" + 用户 "path" → 项目优先：内联放行（mode=all）
@@ -281,25 +284,50 @@ class ConfigPrecedenceTest(HookCase):
             self.run_hook(self.event_inline()), "inline_under_path_mode",
             detail_parts=("kind=inline",))
 
-    def test_corrupt_project_config_falls_to_user_config(self):
-        # 项目文件 JSON 损坏 → 跳过它，落到用户配置
+    def test_corrupt_project_config_abstains_even_with_user_config(self):
+        # 项目文件 JSON 损坏 → 弃权 config_unreadable（绝不落到用户配置，
+        # 与 CLI 对同一文件报 ConfigError 同口径）
         self.write_raw_project_config("{not-json")
         self.write_user_config("off")
         self.assert_abstain(
-            self.run_hook(self.event_path(self.in_path())), "disabled")
+            self.run_hook(self.event_path(self.in_path())),
+            "config_unreadable")
 
-    def test_corrupt_project_config_without_user_falls_to_default(self):
-        # 项目文件 JSON 损坏 + 用户配置缺失 → 落到缺省 "all"
+    def test_corrupt_project_config_without_user_still_abstains(self):
+        # 项目文件 JSON 损坏 + 用户配置缺失 → 同样弃权（绝不落缺省 "all"）
         self.write_raw_project_config("{not-json")
-        self.assert_allow(self.run_hook(self.event_inline()),
-                          "all", "inline")
+        self.assert_abstain(
+            self.run_hook(self.event_inline()), "config_unreadable")
 
-    def test_project_non_object_json_falls_to_user_config(self):
-        # 项目文件是合法 JSON 但非对象（数组）→ 跳过，落到用户配置
+    def test_project_non_object_json_abstains(self):
+        # 项目文件是合法 JSON 但顶层非对象（数组）→ CLI 口径同样报错，
+        # 钩子弃权 config_unreadable
         self.write_raw_project_config("[1, 2]")
         self.write_user_config("off")
         self.assert_abstain(
-            self.run_hook(self.event_path(self.in_path())), "disabled")
+            self.run_hook(self.event_path(self.in_path())),
+            "config_unreadable",
+            detail_parts=("config file", "cannot be read"))
+
+    def test_corrupt_user_config_abstains_when_project_silent(self):
+        # 用户配置 JSON 损坏（项目配置缺失）→ 同样弃权
+        with open(os.path.join(self.home, "config.json"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("{ not json")
+        self.assert_abstain(
+            self.run_hook(self.event_path(self.in_path())),
+            "config_unreadable")
+
+    def test_corrupt_user_config_abstains_even_when_project_valid(self):
+        # 项目配置合法但缺键（视为未提供）+ 用户配置损坏 → 弃权
+        self.write_project_config_without_key()
+        with open(os.path.join(self.home, "config.json"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("[1, 2]")
+        self.assert_abstain(
+            self.run_hook(self.event_inline()),
+            "config_unreadable",
+            detail_parts=(os.path.join(self.home, "config.json"),))
 
     def test_project_invalid_string_value_falls_through(self):
         # 项目值 "maybe" 非法 → 视为未提供，落到用户配置 "off"

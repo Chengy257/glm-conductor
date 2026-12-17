@@ -13,7 +13,7 @@ GLM Conductor 3.0 is a ZCode plugin with three parts: a **skill and two commands
 | 5 review | `glm-reviewer` | one final review, `conductor review` |
 | 6 close | Stop guard | `conductor finish`, or automatic completion |
 
-Conductor owns this semantic loop. ZCode owns execution: workflow runs, subagents, scheduling. Conductor never mirrors the host's execution state.
+Conductor owns this semantic loop. ZCode owns execution: workflow runs, subagents, scheduling. Conductor never mirrors the host's execution state. In this document, `conductor` stands for `python3 <plugin>/runtime/cli.py`.
 
 ## Layout
 
@@ -33,25 +33,25 @@ plugins/glm-conductor/
 
 ## Runtime modules
 
-| Module | Lines | Responsibility |
+| Module | Responsibility |
 |---|---|---|
-| `cli.py` | 1110 | Ten commands: argument parsing, one JSON line, exit codes 0 / 2 / 1 |
-| `config.py` | 264 | `DEFAULTS`, the single source of defaults; merges user and project files; validation |
-| `resume.py` | 201 | Pure functions of the resume carrier: wake planning, the wake line, the re-arm decision |
-| `state.py` | 897 | The task schema, the five states, `update_task_state`: a single-lock read-modify-write transaction |
-| `task.py` | 771 | Lifecycle operations on top of `state.py`: start, launch, validate, review, wake, finish |
-| `journal.py` | 163 | Append-only `events.jsonl` with a closed vocabulary of eight events |
-| `recovery.py` | 349 | Recovery summary and `next_action` for the session-start hook |
-| `writer_guard.py` | 244 | One write reservation per repository |
-| `change_id.py` | 369 | Identity of a change: baseline revision plus the content of the relevant files |
-| `ownership.py` | 696 | Path-scope matching and compile-time stage planning |
-| `work_unit.py`, `dependency.py` | 264, 291 | Block shape and DAG validation |
-| `durable_io.py` | 571 | Atomic writes and exclusive locks |
-| `messages.py` | 440 | Every English message string |
-| `workflow/compiler.py` | 480 | Block list to workflow script |
-| `workflow/persona.py` | 256 | The worker persona and the ask text |
-| `workflow/adapter.py` | 195 | Run-id association documents |
-| `quota/` | 1982 | Quota window observation: `{status, remaining_percent, reset_at}` |
+| `cli.py` | Ten commands: argument parsing, one JSON line, exit codes 0 / 2 / 1 |
+| `config.py` | `DEFAULTS`, the single source of defaults; merges user and project files; validation |
+| `resume.py` | Pure functions of the resume carrier: wake planning, the wake line, the re-arm decision |
+| `state.py` | The task schema, the five states, `update_task_state`: a single-lock read-modify-write transaction |
+| `task.py` | Lifecycle operations on top of `state.py`: start, launch, validate, review, wake, finish |
+| `journal.py` | Append-only `events.jsonl` with a closed vocabulary of eight events |
+| `recovery.py` | Recovery summary and `next_action` for the session-start hook |
+| `writer_guard.py` | One write reservation per repository |
+| `change_id.py` | Identity of a change: baseline revision plus the content of the relevant files |
+| `ownership.py` | Path-scope matching and compile-time stage planning |
+| `work_unit.py`, `dependency.py` | Block shape and DAG validation |
+| `durable_io.py` | Atomic writes and exclusive locks |
+| `messages.py` | Every English message string |
+| `workflow/compiler.py` | Block list to workflow script |
+| `workflow/persona.py` | The worker persona and the ask text |
+| `workflow/adapter.py` | Run-id association documents |
+| `quota/` | Quota window observation: `{status, remaining_percent, reset_at}` |
 
 ## Task state
 
@@ -94,20 +94,21 @@ For every task with `status == "active"`, in this order; the first failure block
 1. **Write reservation.** Held by another task: block. Runs were launched but nobody holds the reservation: block.
 2. **In flight.** The last run is newer than the acceptance record: allow without completing, because the workflow is still running and the main session must be able to end its turn. Out-of-scope paths found here are only warned about.
 3. **Ownership.** Every changed path must fall inside the union of the blocks' ownership.
-4. **Acceptance.** `validation.status == "passed"` and its `change_id` equals the one computed now.
-5. **Final review.** When `final_review` is on: `review.verdict == "ship"` with a fresh `change_id`.
+4. **No run.** At least one workflow run must be recorded: a task whose implementation never went through a workflow is blocked.
+5. **Acceptance.** `validation.status == "passed"` and its `change_id` equals the one computed now.
+6. **Final review.** When `final_review` is on: `review.verdict == "ship"` with a fresh `change_id`.
 
 All pass: `task.complete` runs and the turn is allowed.
 
 ## Ordering rules in the task layer
 
 - `record_review` requires a validation record, and requires that no run was launched after it: the final review can only happen after all implementation.
-- `fix-first` increments `fix_rounds`; a `fix-first` past `max_fix_rounds` is rejected and the task goes back to analysis. `rethink` resets the counter.
+- `fix-first` increments `fix_rounds`; a `fix-first` past `max_fix_rounds` is rejected and the task is parked in `waiting_user` for the user. `rethink` resets the counter.
 - Terminal tasks are frozen: no run, validation, review or resume is recorded on them.
 
 ## Resume carrier
 
-The host allows one automation per session for its whole lifetime, so a chain of scheduled wakes cannot work. The carrier is a background command. `conductor start` returns `{"action": "background", "delay_seconds", "wake_at", "command": "sleep N; echo '<wake line>'"}`; the main session runs the command in the background and records the background task id with `conductor wake --armed`. A quota stop ends the turn; the host-side process keeps counting; its exit wakes the session. `wake <task>` decides from the task state and the budget; `--resume` counts and returns the next command. The limit: an application restart kills the process. The session-start hook then lists the task, and the main session re-arms from the read-only decision's `rearm`.
+The host allows one automation per session for its whole lifetime, so a chain of scheduled wakes cannot work. The carrier is a background command. `conductor start` returns `{"action": "background", "delay_seconds", "wake_at", "command": "sleep N; echo '<wake line>'"}`; the main session runs the command in the background and records the background task id with `conductor wake --armed`. A quota stop ends the turn; the host-side process keeps counting; its exit wakes the session. `wake <task>` decides from the task state and the budget; `--resume` counts and returns the next command. The limit: an application restart kills the process. The session-start hook then lists the task, and the main session re-arms from the read-only decision's `rearm`. A timer that fires while the task is in `waiting_user`, or during a turn that was not interrupted, leads to no resume: `wake` answers `waiting_user`, and the main session replies with one line.
 
 ## Workflow script
 

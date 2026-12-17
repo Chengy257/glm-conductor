@@ -41,8 +41,11 @@ v3 编排约束（P2-I）：
 生成源契约（宿主 dynamic-workflow facade；P2-I §3 逐字契约）：
     - world.run 第一实参是生成源里的字符串字面量（宿主在确认时展示
       脚本命令集）；phase 实参是字符串字面量；report 直接调用；
-    - 标识符助手 _ts_ident(prefix, node_id)：prefix + "_" + node_id 中
-      不属于 [A-Za-z0-9_] 的字符替换为 "_"（节点 id 可含 "-"）；
+    - 标识符助手 _ts_ident(prefix, node_id)：prefix + "_" + node_id 的
+      无歧义编码——字母与数字原样保留，其它每个字符替换为 "_" 加两位
+      十六进制（ord 值），例如 a-b → worker_a_2db（a-b 与 a_b 派生的
+      变量名必不相同；节点 id 格式本身由 work_unit.validate_node 限定
+      为 ^[A-Za-z0-9][A-Za-z0-9-]*$）；
     - NodeResult 接口恰六字段不变（NODE_RESULT_FIELDS / STATUS_UNION）；
     - 确定性：无时间戳、无随机数；同一输入两次编译字节全等；
     - Conductor 节点 id 原样出现在 actor 标签、ask 指令与结果映射中
@@ -52,7 +55,7 @@ v3 编排约束（P2-I）：
       词汇（persona 与 ask 文本同受此约束）。
 
 依赖：
-    仅 Python 3 标准库（json、re）+ runtime.work_unit /
+    仅 Python 3 标准库（json）+ runtime.work_unit /
     runtime.dependency / runtime.ownership / runtime.workflow.persona
     （均无 v2.3 执行面遗留）。
 
@@ -62,7 +65,6 @@ v3 编排约束（P2-I）：
 """
 
 import json
-import re
 
 from runtime import dependency, ownership, work_unit
 from runtime.workflow.persona import (
@@ -139,9 +141,13 @@ GATE_COMMENT_TEMPLATE = "// Gate for node %s: %s (at most %d attempt(s))"
 # gate[0] 命令名禁用字符（参数不受此限——参数经 _ts_string 进入数组
 # 字面量，不经过 shell）
 GATE_FORBIDDEN_CHARS = frozenset(";&|<>$`\\(){}[]*?!~#'\"")
-# gate[0] 不得是 shell 解释器（不区分大小写，按路径最后一段比较）
+# gate[0] 不得是 shell 解释器（不区分大小写，按路径最后一段比较；
+# 比较前剥除一个 Windows 可执行后缀——bash.exe / sh.EXE 与 bash / sh
+# 同判，绝不让带后缀的解释器溜过检查）
 SHELL_INTERPRETER_NAMES = frozenset((
-    "sh", "bash", "dash", "zsh", "cmd", "cmd.exe", "powershell", "pwsh"))
+    "sh", "bash", "dash", "zsh", "cmd", "powershell", "pwsh"))
+# 解释器判定名剥除的可执行后缀（不区分大小写）
+SHELL_INTERPRETER_SUFFIXES = (".exe", ".cmd", ".bat", ".com")
 
 
 # —— 序列化 / 校验小助手 ——
@@ -162,10 +168,16 @@ def _comment_text(value) -> str:
 
 
 def _ts_ident(prefix, node_id) -> str:
-    """生成源变量名：prefix + "_" + node_id 中不属于 [A-Za-z0-9_] 的
-    字符替换为 "_"（节点 id 可含 "-"）。"""
-    raw = "%s_%s" % (prefix, node_id)
-    return re.sub(r"[^A-Za-z0-9_]", "_", raw)
+    """生成源变量名：prefix + "_" + node_id 的无歧义编码——字母与数字
+    原样保留，其它每个字符替换为 "_" 加两位十六进制（ord 值），
+    例如 a-b → worker_a_2db。编码无歧义：任意两个不同的 node_id 派生
+    出的变量名必不相同（旧实现把 a-b 与 a_b 都折叠成 worker_a_b，会
+    生成重复声明让宿主类型检查失败）；node_id 非 str 时按 str() 兜底。"""
+    encoded = "".join(
+        char if char.isascii() and char.isalnum()
+        else "_%02x" % ord(char)
+        for char in str(node_id))
+    return "%s_%s" % (prefix, encoded)
 
 
 def _task_context_errors(task_context) -> "list[str]":
@@ -181,13 +193,25 @@ def _task_context_errors(task_context) -> "list[str]":
     return errors
 
 
+def _interpreter_name(command) -> str:
+    """shell 解释器判定名：命令名按路径最后一段小写化，并剥除一个
+    Windows 可执行后缀（.exe/.cmd/.bat/.com，不区分大小写）——
+    bash.exe / sh.EXE 与 bash / sh 同判。"""
+    name = command.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in SHELL_INTERPRETER_SUFFIXES:
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
+
+
 def _gate_command_errors(node) -> "list[str]":
     """编译期门安全校验（P2-I §3.6）：对声明了 gate 的块聚合检查
     gate[0]。形状非法（非数组 / 空数组 / 首项非字符串）时返回空——
     那些错误已由 validate_node 聚合报告，此处只补安全维度：
       - 不得含空白字符；
       - 不得含 GATE_FORBIDDEN_CHARS 中任何一个字符；
-      - 不得是 shell 解释器（不区分大小写，按路径最后一段比较）。
+      - 不得是 shell 解释器（不区分大小写，按路径最后一段比较，
+        Windows 可执行后缀在比较前剥除，见 _interpreter_name）。
     任一违反 → 错误消息含节点 id 与该命令名。
     """
     if not isinstance(node, dict):
@@ -206,7 +230,7 @@ def _gate_command_errors(node) -> "list[str]":
     if any(char in GATE_FORBIDDEN_CHARS for char in command):
         errors.append("node %r gate command %r must not contain shell "
                       "metacharacters" % (node_id, command))
-    interpreter = command.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    interpreter = _interpreter_name(command)
     if interpreter in SHELL_INTERPRETER_NAMES:
         errors.append("node %r gate command %r must not be a shell "
                       "interpreter" % (node_id, command))

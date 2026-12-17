@@ -28,15 +28,23 @@
     result / verification 及任何改写这些字段的兼容 setter——本模块
     的 dict 里根本没有这些键，也不接受向其回填。
 
+节点 id 格式（validate_node 强制）：
+    id 必须匹配 ^[A-Za-z0-9][A-Za-z0-9-]*$（与 runtime.state 的
+    task_id 同一格式：字母或数字开头，只含字母、数字与 "-"）——
+    编译器把它无歧义编码为生成源变量名（compiler._ts_ident），格式
+    面在此处统一把关。
+
 依赖：
-    零导入（连标准库都不需要）；与 v2.3 遗留实现（已随执行面删除）
-    无任何导入关系；Phase 1 新代码（U4 workflow 编译器等）禁止导入
-    任何执行面模块。
+    仅标准库 re（节点 id 格式校验）；与 v2.3 遗留实现（已随执行面
+    删除）无任何导入关系；Phase 1 新代码（U4 workflow 编译器等）
+    禁止导入任何执行面模块。
 
 来源：
     docs/roadmap/V2_4_PHASE_1_NATIVE_SEMANTIC_CORE_SPEC.md §3
     + docs/roadmap/V2_4_PHASE_1_WORKFLOW_EXECUTION_PLAN.md U2。
 """
+
+import re
 
 # —— 键清单常量（形状声明） ——
 
@@ -48,6 +56,16 @@ NODE_OPTIONAL_KEYS = ("interfaces", "constraints", "local_check",
 # 可选字符串数组键（NODE_OPTIONAL_KEYS 的数组子集，validate_node
 # 逐键复用字符串数组规则；label / gate / max_attempts 各有专属规则）
 NODE_STRING_ARRAY_KEYS = ("interfaces", "constraints", "local_check")
+
+# 节点 id 格式（与 runtime.state 的 task_id 同一正则与格式规则：
+# 字母或数字开头，只含字母、数字与 "-"）
+_NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
+
+# validate_node 的 id 格式错误消息（与 task_id 的格式规则同一写法）
+NODE_ID_FORMAT_MESSAGE_TEMPLATE = (
+    "node.id %r does not match format ^[A-Za-z0-9][A-Za-z0-9-]*$"
+    " (must start with an alphanumeric and contain only "
+    "alphanumerics and hyphens)")
 
 
 # —— 内部消息助手（沿用 v2.3 遗留实现的错误消息风格） ——
@@ -129,7 +147,8 @@ def new_node(node_id, objective, *, depends_on=(), ownership=(),
 
     形状校验（非法抛 ValueError / TypeError，英文消息）：
       - node_id：必须是非空 str（非 str → TypeError，空串 →
-        ValueError）；id 在单个 DAG 内的唯一性由图校验
+        ValueError）；格式（^[A-Za-z0-9][A-Za-z0-9-]*$）由
+        validate_node 落地，id 在单个 DAG 内的唯一性由图校验
         （runtime.dependency.graph_errors）负责，构造不查全图；
       - objective：允许暂缺或后补（构造从宽），非空约束由
         validate_node 落地；
@@ -204,7 +223,9 @@ def validate_node(node) -> "list[str]":
     object"]。规则（聚合全部错误，不短路）：
       - 必填键齐全（NODE_REQUIRED_KEYS），缺一报 "node is missing
         required key %s"；
-      - id：非空字符串；
+      - id：非空字符串，且必须匹配 ^[A-Za-z0-9][A-Za-z0-9-]*$（与
+        runtime.state 的 task_id 同一格式；否则报 node.id 格式错误，
+        写法同一）；
       - objective：非空字符串；
       - depends_on：字符串数组，且不含自身 id（自依赖归节点级校验；
         跨节点问题——缺失引用 / 重复 id / 环——归图校验 graph_errors）；
@@ -229,6 +250,8 @@ def validate_node(node) -> "list[str]":
         value = node["id"]
         if not isinstance(value, str) or value == "":
             errors.append("node.id must be a non-empty string")
+        elif not _NODE_ID_RE.match(value):
+            errors.append(NODE_ID_FORMAT_MESSAGE_TEMPLATE % value)
     if "objective" in node:
         value = node["objective"]
         if not isinstance(value, str) or value == "":

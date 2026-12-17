@@ -15,8 +15,9 @@
       冻结；
     - record_review：无 validation 拒绝；手工缺 recorded_at 的
       validation 拒绝；验收后又 launch 新 run 时拒绝；再次 validate
-      后放行；fix-first 累加 fix_rounds 且到上限拒绝；rethink 归零；
-      ship 不变；round 字段正确；终态冻结；形状拒绝；
+      后放行；fix-first 累加 fix_rounds 且到上限不记录评审并停泊
+      waiting_user（R1 §8）；rethink 归零；ship 不变；round 字段正确；
+      终态冻结；形状拒绝；
     - arm_wake：成功形状与 wake_armed 事件；manual 模式拒绝；空
       carrier_id / 空 wake_at 拒绝；
     - record_wake_resumed：count 递增、waiting_user → active、
@@ -356,14 +357,21 @@ class TestRecordReview(TaskCase):
         s3 = task.record_review(self.repo, "t-main", "glm-reviewer",
                                 "fix-first", max_fix_rounds=2)
         self.assertEqual(s3["fix_rounds"], 2)
-        # fix_rounds=2 时 max=2 拒绝：2+1 > 2
+        # fix_rounds=2 时 max=2 上限命中（2+1 > 2）：不记录评审，任务
+        # 停泊 waiting_user（R1 §8）
+        st = state.load_state(self.repo, "t-main")
+        review_before = st["review"]
         with self.assertRaises(ValueError) as cap_cm:
             task.record_review(self.repo, "t-main", "glm-reviewer",
                                "fix-first", max_fix_rounds=2)
-        self.assertIn("fix-round cap", str(cap_cm.exception))
-        # 拒绝后 fix_rounds 不变
+        self.assertIn("fix round cap (2) reached", str(cap_cm.exception))
+        self.assertIn("parked in waiting_user", str(cap_cm.exception))
         st = state.load_state(self.repo, "t-main")
+        self.assertEqual(st["status"], "waiting_user")
         self.assertEqual(st["fix_rounds"], 2)
+        self.assertEqual(st["review"], review_before)
+        # 停泊恰好落一次 waiting_user 事件
+        self.assertEqual(self.journal_names().count("waiting_user"), 1)
         # max_fix_rounds 形状拒绝
         for bad in (-1, True, "2", None):
             with self.assertRaises(ValueError):
@@ -550,6 +558,20 @@ class TestSetStatus(TaskCase):
         task.complete(self.repo, "t-term")
         with self.assertRaises(ValueError):
             task.set_status(self.repo, "t-term", "active")
+
+    def test_waiting_user_clears_armed_wake_state(self):
+        # R1 §3：目标 waiting_user 时事务内清掉计时中的载体
+        #（armed → none；carrier_id 保留供追溯）
+        self.start(task_id="t-auto", resume={"mode": "auto", "max": 2})
+        task.arm_wake(self.repo, "t-auto", "carrier-bg-1", "w")
+        st = task.set_status(self.repo, "t-auto", "waiting_user")
+        self.assertEqual(st["status"], "waiting_user")
+        self.assertEqual(st["resume"]["wake_state"], "none")
+        self.assertEqual(st["resume"]["carrier_id"], "carrier-bg-1")
+        # 其它目标状态不受影响：转回 active 后再武装不被误清
+        task.arm_wake(self.repo, "t-auto", "carrier-bg-2", "w2")
+        st = task.set_status(self.repo, "t-auto", "active")
+        self.assertEqual(st["resume"]["wake_state"], "armed")
 
 
 # —— 6. complete / fail / cancel ——

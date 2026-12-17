@@ -12,7 +12,9 @@
 
     v3 裁定：免确认默认开启，由仓库配置键 auto_approve_workflow 决定，
     不依赖任何任务账本状态；path 型、内联 script、saved 三种提交按模式
-    放行。
+    放行。配置文件存在但无法读取（JSON 损坏 / 顶层非 JSON 对象）时
+    弃权交还宿主确认卡（与 CLI 对同一文件报 ConfigError 同口径），
+    绝不静默落回默认值；文件不存在仍按缺省处理。
 
 配置键 auto_approve_workflow（语义与 runtime/config.py 同步，读取自足）：
       "all"  → 放行全部 CreateWorkflow 提交（path / inline / saved）；
@@ -28,7 +30,9 @@
       1. stdin 非法 JSON / 非 dict → bad_payload；
       2. hookEventName != "PermissionRequest" → bad_event；
       3. toolName != "CreateWorkflow" → bad_tool；
-      4. mode == "off" → disabled；
+      4. 配置解析（项目 → 用户，文件缺失视为未提供）：
+         mode == "off" → disabled；任一来源的配置文件存在但无法读取
+         → config_unreadable；
       5. toolInput 非 dict → bad_tool_input；
       6. 提交类型判定：toolInput.path 非空 str → path 型；否则
          toolInput.saved 是 dict → saved 型；否则 → 内联型（script）；
@@ -41,8 +45,9 @@
 
 stderr 观测面：
       弃权分支一行 `PERMISSION_HOOK abstain: reason=<code> detail=…`，
-      原因码恰七值：bad_payload / bad_event / bad_tool / disabled /
-      bad_tool_input / path_outside / inline_under_path_mode；放行一行
+      原因码恰八值：bad_payload / bad_event / bad_tool / disabled /
+      config_unreadable / bad_tool_input / path_outside /
+      inline_under_path_mode；放行一行
       `PERMISSION_HOOK allow: mode=<mode> kind=<kind> repo_root=<root>
       repo_root_source=<源>`。观测面独立于 stdout 决策契约。
 
@@ -77,6 +82,12 @@ ALLOW_LINE_TEMPLATE = (
     "PERMISSION_HOOK allow: mode=%s kind=%s "
     "repo_root=%s repo_root_source=%s\n")
 
+# 配置来源弃权原因码（判定链第 4 步）：配置文件存在但无法读取（JSON
+# 损坏 / 顶层非 JSON 对象 / IO 故障）——与 CLI（runtime/config.py 对
+# 同一文件抛 ConfigError）同口径：绝不落回默认值（那会把损坏配置静默
+# 放大成 "all"），改为弃权交还宿主确认卡
+CONFIG_UNREADABLE_REASON = "config_unreadable"
+
 # 配置键与合法取值（缺省 all；布尔兼容见 _normalize_mode）
 CONFIG_KEY = "auto_approve_workflow"
 VALID_MODES = ("all", "path", "off")
@@ -91,6 +102,14 @@ KIND_INLINE = "inline"
 ALLOW_MESSAGE_TEMPLATE = (
     "glm-conductor auto-approve "
     "(config auto_approve_workflow=%s, %s submission)")
+
+
+class ConfigUnreadableError(Exception):
+    """配置文件存在但无法读取（JSON 损坏 / 顶层非 JSON 对象 / IO 故障）。
+
+    与 CLI 口径一致（runtime/config.py 对同一文件抛 ConfigError）：
+    钩子侧不猜默认值，弃权交还宿主确认卡。
+    """
 
 
 def _abstain(reason, detail):
@@ -111,13 +130,22 @@ def repo_root():
 
 def _read_config_value(path):
     """读单个配置文件：可读、合法 JSON 对象且含键 → 返回原始值；文件
-    缺失 / JSON 损坏 / 非对象 / 缺键 → None（跳过该来源，不抛异常）。"""
+    缺失 / 合法对象但缺键 → None（视为该来源未提供）；文件存在但无法
+    读取（JSON 损坏 / 顶层非 JSON 对象 / IO 故障）→ 抛
+    ConfigUnreadableError（消息含路径与底层原因）——与 CLI 同口径。"""
+    if not os.path.exists(path):
+        return None
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict) or CONFIG_KEY not in data:
+    except (OSError, ValueError) as exc:
+        raise ConfigUnreadableError(
+            "config file %s cannot be read (%s)" % (path, exc))
+    if not isinstance(data, dict):
+        raise ConfigUnreadableError(
+            "config file %s cannot be read (top level is not a JSON "
+            "object)" % (path,))
+    if CONFIG_KEY not in data:
         return None
     return data[CONFIG_KEY]
 
@@ -145,7 +173,11 @@ def _user_config_path():
 
 
 def _resolve_mode(root) -> "str":
-    """依序取第一个提供合法值的配置来源；全部未提供 → 缺省 "all"。"""
+    """依序取第一个提供合法值的配置来源；全部未提供 → 缺省 "all"。
+
+    任一来源的配置文件存在但无法读取 → ConfigUnreadableError 原样
+    上抛（main 以 config_unreadable 弃权，绝不落回下一来源或缺省）。
+    """
     for path in (
             os.path.join(root, ".glm-conductor", "config.json"),
             _user_config_path()):
@@ -214,9 +246,14 @@ def main():
         return _abstain(
             "bad_tool", "toolName=%r" % (payload.get("toolName"),))
 
-    # (4) 配置模式（root 在此首次需要：项目配置相对被检查仓库根）
+    # (4) 配置模式（root 在此首次需要：项目配置相对被检查仓库根）；
+    #     配置文件存在但无法读取 → 弃权 config_unreadable（与 CLI 对
+    #     同一文件报 ConfigError 同口径，绝不静默落回默认值）
     root, root_source = repo_root()
-    mode = _resolve_mode(root)
+    try:
+        mode = _resolve_mode(root)
+    except ConfigUnreadableError as exc:
+        return _abstain(CONFIG_UNREADABLE_REASON, str(exc))
     if mode == "off":
         return _abstain(
             "disabled",

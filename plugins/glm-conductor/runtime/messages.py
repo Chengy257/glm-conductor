@@ -6,7 +6,7 @@
     CLI 面用户可见字符串的单一常量源：runtime/cli.py 的 USAGE 与全部
     用户可见消息（v3 P1-C：缺命令 / 未知命令 / 用法错误 / 各命令参数
     取值拒绝），runtime/task.py 的生命周期拒绝文案、runtime/state.py
-    的盘面拒绝消息（含 LEGACY_STATE_GUIDANCE）、runtime/writer_guard.py
+    的盘面拒绝消息、runtime/writer_guard.py
     的持有人 / 冲突结构校验消息。
 
 纪律：
@@ -16,17 +16,6 @@
 依赖：
     零 import（叶子模块，仅常量）；3.7 兼容语法；仅 Python 3 标准库。
 """
-
-# ============================================================
-# —— 共享：legacy 指引 ——
-# ============================================================
-
-# v2.3 遗留任务的一行处置指引（cli.py / hooks / recovery.py 尚在引用
-# 该语义面，本块先保留；v3 后续块重写消费方时再行退役）
-LEGACY_STATE_GUIDANCE = (
-    "v2.3 legacy task: wrap up or explicitly abandon it under 2.3.x"
-    " (v2.4 does not auto-migrate and never fabricates v2.4"
-    " completion evidence)")
 
 # ============================================================
 # —— runtime/cli.py：USAGE 与用户可见消息 ——
@@ -97,6 +86,7 @@ CLI_USAGE_COMPILE = (
     " arguments.")
 CLI_USAGE_COMPILE_TASK_REQUIRED = "compile: --task <task_id> is required."
 CLI_COMPILE_REJECTED = "compile: %s"
+CLI_COMPILE_BLOCKS_EMPTY = "compile: the blocks file contains no nodes."
 
 CLI_USAGE_LAUNCH = (
     "launch requires <task_id> <run_id>"
@@ -245,15 +235,21 @@ TASK_RECORD_VALIDATION_COMMAND_ITEM_EMPTY = (
     "record_validation: every item of commands must be a "
     "non-empty string")
 
-# —— 终审顺序闸与修复轮上限（v3） ——
+# —— 终审顺序闸与修复轮上限（v3；R1 §8 新增上限停泊口径） ——
 
 TASK_REVIEW_MAX_FIX_ROUNDS_INVALID = (
     "record_review: max_fix_rounds must be an integer >= 0 "
     "(booleans are not integers), got %r")
+# 锁内权威复核命中上限（预检与提交之间的并发改写路径，无法在锁内
+# 停泊——消息不承诺停泊）
 TASK_REVIEW_FIX_ROUND_CAP = (
     "record_review: the fix-round cap is reached (fix_rounds=%d "
     ">= max_fix_rounds=%d); return to the analysis phase instead "
     "of recording another fix-first verdict")
+# 预检命中上限（常态路径）：不记录评审，任务停泊 waiting_user 后拒绝
+TASK_REVIEW_FIX_ROUND_CAP_PARKED = (
+    "record_review: fix round cap (%d) reached; the task is parked "
+    "in waiting_user for the user")
 TASK_REVIEW_STALE_AFTER_LAUNCH = (
     "record_review: an implementation run was launched after the "
     "last validation "

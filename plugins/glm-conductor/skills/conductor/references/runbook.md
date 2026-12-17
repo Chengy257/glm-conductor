@@ -9,7 +9,8 @@
 - **Why a background sleep**: the host allows one automation per session for its whole lifetime, so a chain of scheduled wakes cannot work. A background command is a host-side process: a quota stop ends your turn, the sleep keeps counting, and its exit wakes you with the wake line on stdout.
 - **Arm**: whenever `wake.action` or `rearm.action` is `background`, run its `command` with Bash in background mode and record the returned background task id: `<cli> wake <task_id> --armed <id> --wake-at <wake_at>`. Arm before the work that may be interrupted.
 - **Budget**: `max_resumes` (default 3) counts automatic resumes. A manual continue never counts. Past the budget no further timer is armed; the task keeps its state and continues when the user returns.
-- **Too far away**: `reset_too_far` (more than six hours to the next reset) means no timer was armed; the task resumes when the user returns.
+- **After completion**: a timer that was still running wakes the session once more; `wake` answers `noop`, so reply with one line.
+- **No timer**: `reset_too_far` (more than six hours to the next reset) or `no_reset_at` (the quota window could not be read) means nothing was armed; the task resumes when the user returns.
 
 ## Wake turn
 
@@ -17,12 +18,14 @@ A background task exits with a line starting `[glm-conductor wake] task <task_id
 
 | Last run of the task | What was interrupted | Action |
 |---|---|---|
+| the task is in `waiting_user` | nothing: the user has not answered yet | reply one line, no `--resume` |
 | none | your analysis or spec writing | `wake <task_id> --resume`, continue |
 | `running` or `pending` | nothing: you are waiting for its notification | reply one line, no `--resume` |
 | paused by a usage cap | nothing: the host resumes the workflow by itself after the reset | reply one line, no `--resume`; never resume it before the reset |
 | `completed`, acceptance not recorded or failed | your acceptance | `wake <task_id> --resume`, continue at [4] |
 | `completed`, acceptance fresh, final review due | the final review step | `wake <task_id> --resume`, continue at [5] |
 | `errored` | nothing yet: the script must be fixed | `wake <task_id> --resume`, fix the script, `AmendWorkflow` |
+| any, and the wake line arrived in the middle of a turn that was not interrupted | nothing | do not run `--resume`; continue the turn |
 
 After `--resume`, when the output's `rearm.action` is `background`, arm it as above and continue the task from repository facts. Never redo finished blocks.
 
@@ -32,7 +35,11 @@ The sleep is gone. The session-start hook lists unfinished tasks with a `next_ac
 
 ## Waiting for the user
 
-`<cli> wake <task_id> --wait` moves an active task to `waiting_user`, the only state in which you may end a turn with work outstanding. `<cli> wake <task_id> --resume` moves it back; it is the single continue entry for every assurance level.
+`<cli> wake <task_id> --wait` moves an active task to `waiting_user`, the only state in which you may end a turn with work outstanding; when a timer is armed it also clears it and reports `wake.action: stop`, so stop that background task. `<cli> wake <task_id> --resume` moves the task back and never counts against the resume budget; it is the single continue entry for every assurance level.
+
+## Commit timing
+
+The acceptance and review records are bound to the repository state, including HEAD. Commit before `validate`, or after the task is complete. A commit in between makes the records stale, and the guard blocks the turn.
 
 ## What the Stop guard does
 

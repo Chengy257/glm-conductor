@@ -45,6 +45,7 @@ OwnershipConflictError / OwnershipError 不是 ValueError 子类，统一
       runtime.quota.resolver；零第三方依赖，3.7 兼容语法。
 """
 
+import copy
 import json
 import os
 import pathlib
@@ -240,9 +241,25 @@ def _parse_max_resumes(raw):
     return value
 
 
-def _task_card(task_id, goal, merged, nodes, wake, resume_block):
+def _gate_commands(nodes, dedup=False):
+    """块的门命令全文列表：仅声明了 gate 的块，" ".join(gate) 全文，
+    按块 id 升序；dedup=True 时去重（start 的任务面口径，R1 §5）。
+    没有门 → 空列表。"""
+    entries = []
+    for node in sorted(
+            (item for item in nodes if isinstance(item, dict)),
+            key=lambda item: str(item.get("id") or "")):
+        gate = node.get("gate")
+        if isinstance(gate, list) and gate:
+            entries.append(" ".join(str(item) for item in gate))
+    if dedup:
+        entries = list(dict.fromkeys(entries))
+    return entries
+
+
+def _task_card(task_id, goal, merged, nodes, wake, resume_block, gates):
     """start 输出的 markdown 任务卡（不超过 12 行；续跑行按 wake 的
-    实际内容写）。"""
+    实际内容写；门命令行在 worker model 行之后，R1 §5）。"""
     if wake.get("action") == "background":
         moment = resume.parse_iso_utc(wake["wake_at"])
         first_wake = moment.astimezone().strftime("%H:%M")
@@ -258,6 +275,7 @@ def _task_card(task_id, goal, merged, nodes, wake, resume_block):
         "blocks: %d (%s)" % (len(nodes), ", ".join(
             node.get("id", "") for node in nodes)),
         "worker model: %s" % merged["worker_model"],
+        "gates: %s" % (" | ".join(gates) if gates else "none"),
         "workflow confirmation-free: %s" % merged["auto_approve_workflow"],
         "auto resume: %s" % resume_line,
     ])
@@ -338,9 +356,11 @@ def _cmd_start(args):
     else:
         wake = {"action": "none", "reason": "manual"}
 
-    card = _task_card(task_id, goal, merged, nodes, wake, st["resume"])
+    card = _task_card(task_id, goal, merged, nodes, wake, st["resume"],
+                      _gate_commands(nodes, dedup=True))
     _emit({
         "task_id": task_id,
+        "gates": _gate_commands(nodes, dedup=True),
         "goal": goal,
         "assure": merged["assure"],
         "final_review": merged["final_review"],
@@ -360,8 +380,9 @@ def _cmd_start(args):
 
 def _cmd_compile(args):
     """compile <blocks.json> --task <task_id> [--out <path>]：把块文件
-    的节点按 id 合并进既有任务的 blocks，再把合并后的全部节点编译为
-    确定性 TS 源（只生成源码，绝不自动执行）。"""
+    的块（仅本批）编译为确定性 TS 源（只生成源码，绝不自动执行）。
+    先在内存里校验合并与编译，全部成功才提交合并落盘并写出脚本
+    （失败零落盘，R1 §4）。"""
     positions, flags, _multi = _parse_args(
         "compile", args,
         value_flags=("--task", "--out", "--repo"),
@@ -375,37 +396,44 @@ def _cmd_compile(args):
     repo = _resolve_repo(flags.get("--repo"))
 
     # 1) 读取块文件（逐节点形状校验；文件级整图校验不做——增量合并
-    #    允许 depends_on 任务中已有的块 id，整图校验在合并后经
-    #    state.validate_state 进行，见 v3 P1-C2 §7.1）
-    nodes = _load_block_nodes(blocks_path, graph_check=False)
+    #    允许 depends_on 任务中已有的块 id，整图校验归合并后候选状态
+    #    的 state.validate_state；空批拒绝）
+    batch = _load_block_nodes(blocks_path, graph_check=False)
+    if not batch:
+        raise ValueError(messages.CLI_COMPILE_BLOCKS_EMPTY)
 
-    # 2) 合并进任务：任务必须存在；同 id 替换、新 id 追加；合并后的
-    #    整图经 update_task_state 的全量校验闸（不合法 → 退出码 2 且
-    #    零落盘——校验失败在原子替换之前抛 ValueError）
-    if state.load_state(repo, task_id) is None:
+    # 2) 任务必须存在
+    st = state.load_state(repo, task_id)
+    if st is None:
         raise ValueError(messages.CLI_TASK_MISSING % (task_id, repo))
 
-    def _mutate(current):
-        merged = list(current.get("blocks") or [])
-        index_by_id = {}
-        for index, node in enumerate(merged):
-            node_id = node.get("id") if isinstance(node, dict) else None
-            if isinstance(node_id, str) and node_id != "":
-                index_by_id[node_id] = index
-        for node in nodes:
-            node_id = node.get("id") if isinstance(node, dict) else None
-            if node_id in index_by_id:
-                merged[index_by_id[node_id]] = node
-            else:
-                index_by_id[node_id] = len(merged)
-                merged.append(node)
-        current["blocks"] = merged
-        return current
+    # 3) 内存里合并（同 id 替换、新 id 追加）并构造候选状态做全量
+    #    校验：有错误 → 退出码 2，不写任何东西（R1 §4 步骤 2-3）
+    merged = _merge_blocks(st.get("blocks") or [], batch)
+    candidate = dict(st)
+    candidate["blocks"] = merged
+    errors = state.validate_state(candidate)
+    if errors:
+        raise ValueError(
+            messages.CLI_COMPILE_REJECTED % "; ".join(errors))
 
-    state.update_task_state(repo, task_id, _mutate)
+    # 4) 编译子图：本批的深拷贝，depends_on 剪掉不在本批的 id——
+    #    这些依赖由任务里已有的块满足；既不在本批也不在任务里的依
+    #    赖已被第 3 步整图校验拒绝（R1 §4 步骤 4）
+    batch_ids = set()
+    for node in batch:
+        node_id = node.get("id") if isinstance(node, dict) else None
+        if isinstance(node_id, str) and node_id != "":
+            batch_ids.add(node_id)
+    subgraph = copy.deepcopy(batch)
+    for node in subgraph:
+        if isinstance(node, dict):
+            node["depends_on"] = [
+                dep for dep in (node.get("depends_on") or [])
+                if dep in batch_ids]
 
-    # 3) 编译（task_context 由任务事实构成：task_ref / goal / repository）
-    st = state.load_state(repo, task_id)
+    # 5) 子图上的编译期校验（形状 / 门命令名 / ownership 冲突 →
+    #    退出码 2，不写任何东西；task_context 由任务事实构成）
     from runtime import ownership
     from runtime.workflow import compiler
     task_context = {
@@ -414,26 +442,59 @@ def _cmd_compile(args):
         "repository": _repo_absolute(repo),
     }
     try:
-        stages = ownership.plan_stages(st.get("blocks") or [])
-        source = compiler.compile_workflow(st.get("blocks") or [],
-                                           task_context)
+        stages = ownership.plan_stages(subgraph)
+        source = compiler.compile_workflow(subgraph, task_context)
     except (compiler.WorkflowCompileError, ownership.OwnershipConflictError,
             ownership.OwnershipError) as exc:
         raise ValueError(messages.CLI_COMPILE_REJECTED % exc) from exc
 
-    # 4) 写出源码 + 输出摘要（--out 缺省 .glm-conductor/workflow-<id>.ts，
-    #    相对 repo；"out" 回显写入所用的路径串）
+    # 6) 全部成功才提交：merged 落盘（锁内对新鲜盘面重放同一合并），
+    #    然后写出脚本文件（R1 §4 步骤 6）
+    def _mutate(current):
+        current["blocks"] = _merge_blocks(current.get("blocks") or [],
+                                          batch)
+        return current
+
+    state.update_task_state(repo, task_id, _mutate)
     if flags.get("--out"):
-        out_text = flags["--out"]
-        out_path = pathlib.Path(out_text)
+        raw_out = flags["--out"]
     else:
-        out_text = ".glm-conductor/workflow-%s.ts" % task_id
-        out_path = pathlib.Path(repo) / ".glm-conductor" \
-            / ("workflow-%s.ts" % task_id)
+        raw_out = str(pathlib.Path(repo) / ".glm-conductor"
+                      / ("workflow-%s.ts" % task_id))
+    out_path = pathlib.Path(os.path.abspath(raw_out)).resolve()
     out_path.write_bytes(source.encode("utf-8"))
-    _emit({"ok": True, "task_id": task_id, "stages": len(stages),
-           "nodes": len(st.get("blocks") or []), "out": out_text})
+
+    # 7) 输出摘要（out 恒为绝对路径、正斜杠形式——与续跑载体里的
+    #    路径同一做法，R1 §4）
+    _emit({
+        "ok": True,
+        "task_id": task_id,
+        "blocks": sorted(batch_ids),
+        "stages": len(stages),
+        "nodes": len(subgraph),
+        "gates": _gate_commands(batch),
+        "out": out_path.as_posix(),
+    })
     return 0
+
+
+def _merge_blocks(existing, batch):
+    """按 id 把 batch 合并进 existing（同 id 替换、新 id 追加），返回
+    新 list（不改动入参）。"""
+    merged = list(existing)
+    index_by_id = {}
+    for index, node in enumerate(merged):
+        node_id = node.get("id") if isinstance(node, dict) else None
+        if isinstance(node_id, str) and node_id != "":
+            index_by_id[node_id] = index
+    for node in batch:
+        node_id = node.get("id") if isinstance(node, dict) else None
+        if node_id in index_by_id:
+            merged[index_by_id[node_id]] = node
+        else:
+            index_by_id[node_id] = len(merged)
+            merged.append(node)
+    return merged
 
 
 # ============================================================
@@ -546,8 +607,10 @@ def _cmd_finish(args):
 # ============================================================
 
 def _cmd_status(args):
-    """status [<task_id>]：单任务详情或全量总览（非终态任务 + corrupt
-    清单 + 写者守卫 + 合并配置）。"""
+    """status [<task_id>]：单任务详情或全量总览（全量总览直接取
+    recovery.build_recovery_summary 的任务条目——含运行次数 / 验收
+    与终审状态 / 续跑预算 / next_action，R1 §6——加 corrupt 清单 +
+    写者守卫 + 合并配置）。"""
     positions, flags, _multi = _parse_args(
         "status", args, value_flags=("--repo",),
         usage=messages.CLI_USAGE_STATUS)
@@ -584,23 +647,18 @@ def _cmd_status(args):
             "writer_guard": writer_guard.inspect(effective_root),
         })
         return 0
-    discovery = state.discover_tasks(repo)
-    tasks = []
-    for name, status in discovery["active"]:
-        loaded = state.load_state(repo, name)
-        tasks.append({
-            "task_id": name,
-            "status": status,
-            "goal": (loaded.get("goal")
-                     if isinstance(loaded, dict) else None),
-        })
+    # 全量总览：直接取 recovery.build_recovery_summary 的条目（含
+    # runs / validation_status / review_verdict / resume / next_action
+    # 等，R1 §6）；corrupt 取同一调用的 corrupt（只读，不再二次扫描）
+    from runtime import recovery
+    summary = recovery.build_recovery_summary(repo)
     try:
         cfg = config.load_config(repo)
     except config.ConfigError as exc:
         cfg = {"error": str(exc)}
     _emit({
-        "tasks": tasks,
-        "corrupt": [name for name, _reason in discovery["corrupt"]],
+        "tasks": summary["tasks"],
+        "corrupt": summary["corrupt"],
         "writer_guard": writer_guard.inspect(repo),
         "config": cfg,
     })
@@ -613,8 +671,10 @@ def _cmd_status(args):
 
 def _cmd_wake(args):
     """wake <task_id> [--resume | --wait | --armed <id> --wake-at <iso>]：
-    四种互斥形态——只读判定（无标志）/ 置 waiting_user（--wait）/
-    统一继续入口（--resume）/ 武装回执登记（--armed + --wake-at）。"""
+    四种互斥形态——只读判定（无标志）/ 置 waiting_user（--wait；计时
+    中的载体一并清理并输出 stop 指令，R1 §3）/ 统一继续入口（--resume；
+    waiting_user 的「继续」不消耗自动预算，配置先于一切写盘，R1 §1）/
+    武装回执登记（--armed + --wake-at）。"""
     positions, flags, _multi = _parse_args(
         "wake", args,
         value_flags=("--armed", "--wake-at", "--repo"),
@@ -644,13 +704,25 @@ def _cmd_wake(args):
         _emit({"task_id": task_id, "resume": st.get("resume")})
         return 0
 
-    # 形态 2：--wait（置 waiting_user；已是 waiting_user 幂等成功）
+    # 形态 2：--wait（置 waiting_user；已是 waiting_user 幂等成功）。
+    # 调用前读取计时中的载体 id（wake_state == "armed" 时）：输出 stop
+    # 指令；盘上清理由 task.set_status 的事务内完成（R1 §3）
     if flags.get("--wait"):
+        st = state.load_state(repo, task_id)
+        block = st.get("resume") if isinstance(st, dict) else {}
+        carrier_id = None
+        if block.get("wake_state") == "armed":
+            carrier_id = block.get("carrier_id")
         st = task.set_status(repo, task_id, "waiting_user")
-        _emit({"task_id": task_id, "status": st.get("status")})
+        if carrier_id is not None:
+            wake = {"action": "stop", "carrier_id": carrier_id}
+        else:
+            wake = {"action": "none"}
+        _emit({"task_id": task_id, "status": st.get("status"),
+               "wake": wake})
         return 0
 
-    # 形态 3：--resume（「继续」的统一入口）
+    # 形态 3：--resume（「继续」的统一入口；R1 §1）
     if flags.get("--resume"):
         st = state.load_state(repo, task_id)
         if st is None:
@@ -659,31 +731,32 @@ def _cmd_wake(args):
         if status in state.TERMINAL_STATUSES:
             raise ValueError(
                 messages.CLI_WAKE_RESUME_TERMINAL % (task_id, status))
-        if status == "waiting_user":
-            st = task.set_status(repo, task_id, "active")
+        # 1) 配置先于一切写盘（ConfigError → 退出码 2 且零落盘）
+        cfg = config.load_config(repo)
         block = st.get("resume") if isinstance(
             st.get("resume"), dict) else {}
         mode = block.get("mode")
         count = block.get("count", 0)
         mx = block.get("max", 0)
-        if mode == "auto" and count < mx:
+        if status == "waiting_user":
+            # 2) 用户的「继续」不消耗自动预算：只转回 active，不计数
+            st = task.set_status(repo, task_id, "active")
+        elif mode == "auto" and count < mx:
+            # 3) 唤醒回合里的自动续跑才计数
             st = task.record_wake_resumed(repo, task_id)
             block = st.get("resume") if isinstance(
                 st.get("resume"), dict) else {}
-            cfg = config.load_config(repo)
-            from runtime.quota import resolver
-            now = datetime.now(timezone.utc)
-            reset_at = resolver.resolve_window(repo)["reset_at"]
-            rearm = resume.arm_instruction(
-                task_id, st.get("goal"), st.get("status"), block,
-                _carrier_posix(_repo_absolute(repo)),
-                _carrier_posix(pathlib.Path(__file__).resolve()),
-                now=now, reset_at=reset_at,
-                grace_minutes=cfg["wake_grace_minutes"])
-        else:
-            rearm = {"action": "none",
-                     "reason": ("manual" if mode != "auto"
-                                else "budget_exhausted")}
+        # 再武装决策（auto 且预算有剩 → 下一条后台睡眠指令；否则
+        # none / manual 或 none / budget_exhausted，R1 §1 目标 2/3）
+        from runtime.quota import resolver
+        now = datetime.now(timezone.utc)
+        reset_at = resolver.resolve_window(repo)["reset_at"]
+        rearm = resume.arm_instruction(
+            task_id, st.get("goal"), st.get("status"), block,
+            _carrier_posix(_repo_absolute(repo)),
+            _carrier_posix(pathlib.Path(__file__).resolve()),
+            now=now, reset_at=reset_at,
+            grace_minutes=cfg["wake_grace_minutes"])
         _emit({
             "task_id": task_id,
             "action": "resume",

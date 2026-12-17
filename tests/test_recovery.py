@@ -9,8 +9,8 @@
     - build_recovery_summary：空账本 → 两空列表且 render 返回空串；
       条目恰十五键；多任务按 task_id 排序；损坏 state.json 进
       corrupt 桶；终态任务不出现；
-    - next_action：五条分支各有正例，validate 分支覆盖「验收后又启
-      动了 run」；
+    - next_action：六条分支各有正例（R1 §7 新增 wait）；wait 分支覆
+      盖「最后一次 run 晚于验收」与「有 run 无验收记录」；
     - last_run_after_validation：无 run → False；有 run 且未验收 →
       True；验收晚于最后一次 run → False；验收后又 launch → True；
       recorded_at 不是合法 ISO → False；
@@ -156,7 +156,7 @@ class TestEmptyLedger(TempRepoCase):
         self.assertEqual(recovery.render_resume_context({}), "")
 
 
-# —— 2. next_action 五条分支 ——
+# —— 2. next_action 六条分支（R1 §7：新增 wait） ——
 
 class TestNextAction(TempRepoCase):
 
@@ -173,23 +173,33 @@ class TestNextAction(TempRepoCase):
         self.assertEqual(recovery.next_action(loaded),
                          recovery.NEXT_ACTION_IMPLEMENT)
 
-    def test_validate_branch_without_passed_validation(self):
+    def test_wait_branch_when_no_validation_recorded(self):
+        # 有 run 但验收未记录（recorded_at 为 None）→ 实施已越过验收
+        # 记录 → wait（R1 §7 判定顺序第 2 条先于 validate 分支）
         self.start("rec-val-3c")
         self.launch_at("rec-val-3c", "run-1", T0)
         loaded = state.load_state(self.repo, "rec-val-3c")
-        # 有 run 但验收未记录（recorded_at 为 None）→ validate
+        self.assertEqual(recovery.next_action(loaded),
+                         recovery.NEXT_ACTION_WAIT)
+
+    def test_validate_branch_when_validation_failed(self):
+        # 验收已记录且晚于最后一次 run，但 status 为 failed → validate
+        self.start("rec-val-4d")
+        self.launch_at("rec-val-4d", "run-1", T0)
+        self.validate_at("rec-val-4d", "failed", T1)
+        loaded = state.load_state(self.repo, "rec-val-4d")
         self.assertEqual(recovery.next_action(loaded),
                          recovery.NEXT_ACTION_VALIDATE)
 
-    def test_validate_branch_when_run_launched_after_validation(self):
+    def test_wait_branch_when_run_launched_after_validation(self):
         self.start("rec-relaunch-4d")
         self.launch_at("rec-relaunch-4d", "run-1", T0)
         self.validate_at("rec-relaunch-4d", "passed", T1)
-        # 验收后又启动了 run（末次 run 晚于验收）→ validate
+        # 验收后又启动了 run（末次 run 晚于验收）→ wait，不是 validate
         self.launch_at("rec-relaunch-4d", "run-2", T2)
         loaded = state.load_state(self.repo, "rec-relaunch-4d")
         self.assertEqual(recovery.next_action(loaded),
-                         recovery.NEXT_ACTION_VALIDATE)
+                         recovery.NEXT_ACTION_WAIT)
 
     def test_final_review_branch_without_ship(self):
         self.start("rec-final-5e")
@@ -384,11 +394,25 @@ class TestRender(TempRepoCase):
     def test_validate_hint_substitutes_task_id(self):
         self.start("rec-hint-2b")
         self.launch_at("rec-hint-2b", "run-1", T0)
+        self.validate_at("rec-hint-2b", "failed", T1)
         text = recovery.render_resume_context(
             recovery.build_recovery_summary(self.repo))
         self.assertIn("Next action: validate", text)
         self.assertIn("Hint: Inspect the full diff, re-run verification, "
                       "then `validate rec-hint-2b passed`.", text)
+
+    def test_wait_hint_substitutes_task_id(self):
+        # R1 §7：wait 提示逐字契约（<task_id> 已替换）
+        self.start("rec-wait-run-0a")
+        self.launch_at("rec-wait-run-0a", "run-1", T0)
+        text = recovery.render_resume_context(
+            recovery.build_recovery_summary(self.repo))
+        self.assertIn("Next action: wait", text)
+        self.assertIn(
+            "Hint: A workflow run is in flight or has just finished: "
+            "check it with GetWorkflowRun; when it has completed, read "
+            "the full diff, re-run the verification, then validate "
+            "rec-wait-run-0a passed.", text)
 
     def test_waiting_user_hint_substitutes_task_id_twice(self):
         self.start("rec-wait-3c")
@@ -512,7 +536,9 @@ class TestSessionStartHook(TempRepoCase):
                 recovery.build_recovery_summary(self.repo)))
         self.assertTrue(context.startswith(recovery.RESUME_HEADER))
         self.assertIn("Task: rec-hook-ak", context)
-        self.assertIn("Next action: validate", context)
+        # 有 run 无验收记录 → wait（R1 §7 判定顺序第 2 条）；钩子输出
+        # 与纯 recovery 渲染逐字节一致（上面已断言）
+        self.assertIn("Next action: wait", context)
 
 
 if __name__ == "__main__":

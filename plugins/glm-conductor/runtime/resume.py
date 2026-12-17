@@ -124,10 +124,14 @@ def wake_message(task_id, repo_root, cli_path) -> str:
 def decide(status, resume_block) -> str:
     """主会话恢复入口的续跑动作决策（P1-B 状态机消费）。
 
-    status ∈ TERMINAL_STATUSES → ACTION_NOOP；resume_block["mode"]
-    != "auto" → ACTION_NOOP；count（缺省 0）< max（缺省 0）→
-    ACTION_RESUME_CANDIDATE；否则 → ACTION_WAITING_USER。
-    resume_block 为 None 或非 dict 时按 mode="manual" 处理。
+    判定顺序（首中即返）：
+      1. status ∈ TERMINAL_STATUSES → ACTION_NOOP；
+      2. status == "waiting_user" → ACTION_WAITING_USER（等用户期间
+         计时器到点不是续跑候选——R1 §2）；
+      3. resume_block["mode"] != "auto"（resume_block 为 None 或非
+         dict 时按 mode="manual"）→ ACTION_NOOP；
+      4. count（缺省 0）< max（缺省 0）→ ACTION_RESUME_CANDIDATE；
+      5. 否则 → ACTION_WAITING_USER。
     """
     mode = "manual"
     count = 0
@@ -138,6 +142,8 @@ def decide(status, resume_block) -> str:
         max_resumes = resume_block.get("max", 0)
     if status in TERMINAL_STATUSES:
         return ACTION_NOOP
+    if status == "waiting_user":
+        return ACTION_WAITING_USER
     if mode != "auto":
         return ACTION_NOOP
     if count < max_resumes:

@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to GLM Conductor are documented here. The 2.x history is preserved on the `archive/v2-docs` branch.
+All notable changes to GLM Conductor are documented here. The 2.x history is preserved on the `archive/v2-docs` branch. In the entries below, `conductor` stands for the plugin's CLI, `python3 <plugin>/runtime/cli.py`.
 
 ## 3.0.0 - 2026-12-17
 
@@ -10,7 +10,7 @@ A new major version with a single orchestration loop. Not compatible with 2.x ta
 
 - The main session analyzes, decides, writes block specs and accepts; it never implements. Implementation and fixes go to a GLM-5.3-Flash workflow, in `standard` or `strict` assurance.
 - The CLI is ten commands: `start`, `compile`, `launch`, `validate`, `review`, `finish`, `status`, `wake`, `config`, `doctor`. Every command prints one JSON line.
-- `glm-reviewer` is the single final review of a task. A review is rejected while implementation is in flight; fix rounds are capped at `max_fix_rounds` (default 2).
+- `glm-reviewer` is the single final review of a task. A review is rejected while implementation is in flight; fix rounds are capped at `max_fix_rounds` (default 2), and a review past the cap parks the task for the user.
 - The worker model defaults to `account:bigmodel-individual-coding-plan/GLM-5.3-Flash$max` and can be overridden per task (`--model`, `--models`) or in the configuration files.
 - Configuration files (`~/.glm-conductor/config.json`, `<repo>/.glm-conductor/config.json`) hold every default; `conductor config` reads and writes them.
 - Task state has five states (`active`, `waiting_user`, `completed`, `cancelled`, `failed`), thirteen top-level keys and eight journal events.
@@ -38,3 +38,5 @@ A new major version with a single orchestration loop. Not compatible with 2.x ta
 
 - Confirmation-free workflow submission now works without a task in the ledger, and for inline and saved submissions, according to the repository setting.
 - The task-level record of the `auto_approve_workflow` mode, which had no consumer, is gone.
+- `compile` runs only the blocks in the file it is given; a later batch no longer re-runs blocks that already landed.
+- A continue the user asks for no longer counts against the resume budget, and the task card lists the gate commands.

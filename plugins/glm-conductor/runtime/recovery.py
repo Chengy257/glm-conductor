@@ -14,9 +14,9 @@
       - render_resume_context(summary)：把摘要渲染为 resume context
         文本；无内容时返回 ""（钩子据此完全静默，零噪音）。
 
-下一步动作词汇（恰五个，NEXT_ACTIONS 冻结，测试锚定）：
-    waiting_user / implement / validate / final_review / finish。
-    映射见 next_action()（纯函数，优先级自上而下首中即返）。
+下一步动作词汇（恰六个，NEXT_ACTIONS 冻结，测试锚定）：
+    waiting_user / wait / implement / validate / final_review /
+    finish。映射见 next_action()（纯函数，优先级自上而下首中即返）。
 
 last_run_after_validation(task_state)：
     「实施是否已越过最近一次验收」的单一判定出处——hooks/stop_gate
@@ -46,9 +46,10 @@ GOAL_TRUNCATE = 120
 # corrupt 警告行里最多列出的目录名数（超出以 +N more 截断，保持单行）
 MAX_CORRUPT_IDS_SHOWN = 5
 
-# —— 下一步动作词汇（恰五个，逐字冻结，测试锚定） ——
+# —— 下一步动作词汇（恰六个，逐字冻结，测试锚定） ——
 
 NEXT_ACTION_WAITING_USER = "waiting_user"
+NEXT_ACTION_WAIT = "wait"
 NEXT_ACTION_IMPLEMENT = "implement"
 NEXT_ACTION_VALIDATE = "validate"
 NEXT_ACTION_FINAL_REVIEW = "final_review"
@@ -56,6 +57,7 @@ NEXT_ACTION_FINISH = "finish"
 
 NEXT_ACTIONS = (
     NEXT_ACTION_WAITING_USER,
+    NEXT_ACTION_WAIT,
     NEXT_ACTION_IMPLEMENT,
     NEXT_ACTION_VALIDATE,
     NEXT_ACTION_FINAL_REVIEW,
@@ -86,6 +88,10 @@ ACTION_HINT_TEMPLATES = {
     NEXT_ACTION_WAITING_USER:
         "Tell the user why the task is waiting; on their go-ahead run "
         "`wake <task_id> --resume` or `finish <task_id> cancel`.",
+    NEXT_ACTION_WAIT:
+        "A workflow run is in flight or has just finished: check it with "
+        "GetWorkflowRun; when it has completed, read the full diff, "
+        "re-run the verification, then validate <task_id> passed.",
     NEXT_ACTION_IMPLEMENT:
         "Finish the block spec, then `compile` and `launch`.",
     NEXT_ACTION_VALIDATE:
@@ -153,27 +159,30 @@ def last_run_after_validation(task_state) -> bool:
 def next_action(task_state) -> str:
     """按 v3 任务状态 dict 判定下一步动作（纯函数，NEXT_ACTIONS 词汇）。
 
-    优先级自上而下首中即返：
+    优先级自上而下首中即返（R1 §7 冻结顺序）：
       1. status == "waiting_user" → waiting_user；
-      2. workflow_runs 为空 → implement（尚无实施 run，先补块规格再
+      2. last_run_after_validation 为 True（最后一次 run 晚于最近一次
+         验收——工作流还在跑或刚收尾）→ wait；
+      3. workflow_runs 为空 → implement（尚无实施 run，先补块规格再
          compile + launch）；
-      3. validation.status != "passed"，或 last_run_after_validation
-         为 True（验收后又启动了 run，记录已过期）→ validate；
-      4. final_review 为 True 且（review.verdict != "ship" 或
+      4. validation.status != "passed" → validate；
+      5. final_review 为 True 且（review.verdict != "ship" 或
          review.round != fix_rounds）→ final_review；
-      5. 否则 → finish。
+      6. 否则 → finish。
     非 dict（不可能形状）→ implement（保守兜底）。
     """
     if not isinstance(task_state, dict):
         return NEXT_ACTION_IMPLEMENT
     if task_state.get("status") == "waiting_user":
         return NEXT_ACTION_WAITING_USER
+    # 实施已越过最近一次验收 → 工作流在途或刚收尾，等待而非催验收
+    if last_run_after_validation(task_state):
+        return NEXT_ACTION_WAIT
     runs = task_state.get("workflow_runs")
     if not isinstance(runs, list) or not runs:
         return NEXT_ACTION_IMPLEMENT
     validation = _section(task_state.get("validation"))
-    if validation.get("status") != "passed" \
-            or last_run_after_validation(task_state):
+    if validation.get("status") != "passed":
         return NEXT_ACTION_VALIDATE
     review = _section(task_state.get("review"))
     fix_rounds = task_state.get("fix_rounds")

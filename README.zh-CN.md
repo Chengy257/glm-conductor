@@ -36,6 +36,8 @@ GLM Conductor 是一个 ZCode 插件：主会话（强模型）只做分析、�
 
 每个块是一个完整的交付物，带一份规格、它允许改动的文件范围，以及可选的**门**：一条由工作流自己运行的命令。门失败时，输出会交回同一个 worker 做有限次重试，所以坏掉的构建在运行过程中就被抓住，而不是留到最后。
 
+下文中的 `conductor` 代表 `python3 <plugin>/runtime/cli.py`。
+
 ---
 
 ## 特性
@@ -92,7 +94,7 @@ GLM Conductor 是一个 ZCode 插件：主会话（强模型）只做分析、�
 | `auto_resume` | `true` | 任务启动时武装续跑计时器 |
 | `max_resumes` | `3` | 每个任务的自动续跑次数；手动继续不计 |
 | `wake_grace_minutes` | `5` | 额度重置后多少分钟触发 |
-| `auto_approve_workflow` | `all` | `all`、`path`（仅仓库内的脚本文件）或 `off` |
+| `auto_approve_workflow` | `all` | `all`（仓库内的脚本文件、内联与已保存的工作流）、`path`（仅仓库内的脚本文件）或 `off` |
 | `assure` | `standard` | `standard` 或 `strict` |
 | `final_review` | `true` | 每个任务做一次 `glm-reviewer` 终审 |
 | `max_fix_rounds` | `2` | `fix-first` 裁决之后允许的修复轮数 |
@@ -116,7 +118,7 @@ GLM Conductor 是一个 ZCode 插件：主会话（强模型）只做分析、�
 
 ## 安全说明
 
-`auto_approve_workflow` 设为 `all` 时，工作流脚本及其声明的门命令不经确认卡即运行。任务卡在运行开始前列出每一条门命令，且门命令名必须是普通可执行文件（不能是 shell，不能含 shell 元字符）。把该键设为 `off` 即可改为每次提交都由你确认。
+`auto_approve_workflow` 设为 `all` 时，工作流脚本及其声明的门命令不经确认卡即运行。任务卡与每次 `compile` 的输出都会在运行开始前列出门命令；脚本文件必须位于仓库之内，门命令名必须是普通可执行文件（不能是 shell，不能含 shell 元字符）。把该键设为 `off` 即可改为每次提交都由你确认。
 
 ## 文档
 

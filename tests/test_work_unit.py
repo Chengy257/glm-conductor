@@ -4,13 +4,16 @@
 
 仅 Python 3 标准库（unittest），零第三方依赖、零磁盘 I/O。
 
-覆盖（P2-I §1）：
+覆盖（P2-I §1 + 终审修复块 R2 的 id 格式规则）：
     - NODE_OPTIONAL_KEYS 含三个新键；
     - new_node：给出时写入、None 时不写键、gate 复制为新 list、
       非法形状抛 TypeError / ValueError；
     - validate_node：label 非空字符串、gate 数组长度 ≥ 1 且项全为
       非空字符串、max_attempts 整数（bool 不算）1..5；错误前缀
-      node.<字段名> 且聚合不短路。
+      node.<字段名> 且聚合不短路；
+    - validate_node 的 id 格式闸：id 必须匹配
+      ^[A-Za-z0-9][A-Za-z0-9-]*$（与 runtime.state 的 task_id 同一
+      格式、同一写法的错误消息），编译器据其派生无歧义变量名。
 
 基础形状（必填四元组 + 可选数组）的既有覆盖在 tests/test_static_node.py，
 本文件不重复。运行：
@@ -101,6 +104,62 @@ class NewNodeBlockFieldsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             work_unit.new_node("n1", "目标", ownership=("src/**",),
                                max_attempts=6)
+
+
+# —— validate_node：id 格式闸 ——
+
+class ValidateNodeIdFormatTest(unittest.TestCase):
+    """id 必须匹配 ^[A-Za-z0-9][A-Za-z0-9-]*$（与 task_id 同一格式规则、
+    同一写法的错误消息）。"""
+
+    def raw_node(self, node_id):
+        """指定 id 的最小节点 dict（绕过 new_node，直接打 validate_node）。"""
+        return {"id": node_id, "objective": "目标", "depends_on": [],
+                "ownership": ["src/**"]}
+
+    def test_conforming_ids_zero_errors(self):
+        """字母 / 数字开头、只含字母数字与 "-" 的 id 合法。"""
+        for node_id in ("n1", "a", "9x", "a-b", "A9-x", "impl-auth-2"):
+            with self.subTest(node_id=node_id):
+                self.assertEqual(
+                    work_unit.validate_node(self.raw_node(node_id)), [])
+
+    def test_underscore_id_rejected(self):
+        """下划线 id 报格式错误（与 a-b 派生变量名的旧冲突面在此根除）。"""
+        errors = work_unit.validate_node(self.raw_node("a_b"))
+        self.assertEqual(
+            errors,
+            [work_unit.NODE_ID_FORMAT_MESSAGE_TEMPLATE % "a_b"])
+
+    def test_leading_hyphen_and_symbol_ids_rejected(self):
+        """连字符开头 / 含点 / 含空格 / 含斜杠 → 格式错误。"""
+        for node_id in ("-a", "a.b", "a b", "a/b", "a.b-c", "节点"):
+            with self.subTest(node_id=node_id):
+                errors = work_unit.validate_node(self.raw_node(node_id))
+                self.assertIn(
+                    work_unit.NODE_ID_FORMAT_MESSAGE_TEMPLATE % node_id,
+                    errors)
+
+    def test_non_string_id_keeps_shape_message(self):
+        """非字符串 id 仍报形状错误（node.id must be a non-empty string）。"""
+        errors = work_unit.validate_node(self.raw_node(7))
+        self.assertIn("node.id must be a non-empty string", errors)
+
+    def test_id_format_error_aggregates_with_other_errors(self):
+        """id 格式错误与其它字段错误聚合（不短路）。"""
+        node = self.raw_node("a_b")
+        node["objective"] = ""
+        errors = work_unit.validate_node(node)
+        self.assertTrue(
+            any(e.startswith("node.id") for e in errors))
+        self.assertIn("node.objective must be a non-empty string", errors)
+
+    def test_invalid_id_rejected_at_compile(self):
+        """格式非法的 id → 编译器 WorkflowCompileError（validate_node 聚合）。"""
+        node = self.raw_node("a_b")
+        with self.assertRaises(compiler.WorkflowCompileError) as caught:
+            compiler.compile_workflow([node], TASK_CONTEXT)
+        self.assertIn("node.id", str(caught.exception))
 
 
 # —— validate_node：新字段规则 ——
@@ -231,7 +290,7 @@ class CompileIntegrationTest(unittest.TestCase):
         self.assertIn('phase("X 验证")', source)
         self.assertIn('world.run("npm", ["test"], '
                       '{ output: { tail: 16384 } });', source)
-        self.assertIn("attempt_impl_x <= 3", source)
+        self.assertIn("attempt_impl_2dx <= 3", source)
 
     def test_invalid_gate_rejected_at_compile(self):
         """非法 gate 形状 → WorkflowCompileError（聚合消息）。"""

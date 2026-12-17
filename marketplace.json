@@ -1,6 +1,6 @@
 {
   "name": "glm-conductor",
-  "description": "Marketplace for the GLM semantic orchestration plugin: selective routing (solo/delegate/audit/full), Native Workflow execution compiled from canonical DAGs, minimal deterministic assurance (change_id freshness, ownership scope, repository writer guard, completion guard), and optional bounded quota resume",
+  "description": "Marketplace for the GLM Conductor plugin: bounded orchestration for coding agents on ZCode Native Workflows, where the main session analyzes, decides and accepts and a Flash workflow implements, with deterministic gates, one final review per task, a completion guard, resume across quota stops and confirmation-free workflow submission.",
   "plugins": [
     {
       "name": "glm-conductor",
@@ -12,7 +12,7 @@
         "zh-CN": "GLM Conductor"
       },
       "description_i18n": {
-        "zh-CN": "面向 ZCode 中 GLM 编码智能体的选择性路由、原生 Workflow 执行、最小确定性保障与可选有界额度恢复。"
+        "zh-CN": "面向 ZCode 的 GLM Conductor 编排插件：主会话分析、决策与验收，Flash 工作流实施；带确定性门、每任务一次终审、完成守卫、额度中断续跑与工作流免确认提交。"
       },
       "category": "developer-tools"
     }

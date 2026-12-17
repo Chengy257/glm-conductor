@@ -31,16 +31,21 @@
          落在任务 blocks 全节点 ownership scope 并集内
          （task.ownership_scopes + ownership.classify_paths）；越界路径
          逐条列出，并附参与比对的 blocks 节点 id；
-      4. validation：validation.status == "passed" 且
+      4. 无 run 拦截：workflow_runs 为空 → block，check 恒为
+         "validation"（COMPLETION_CHECKS 仍是四查名），detail 为
+         {"no_run": true}——任务还没有任何实施 run，实施必须交给
+         工作流（compile、CreateWorkflow、launch），“主会话不实施”
+         由这一步获得机械保证；
+      5. validation：validation.status == "passed" 且
          validation.change_id 等于当前 change_id.compute_change_id
          （相关改动文件集 = task.relevant_changed_files：ownership
          scope 并集 ∩ git 工作区实际改动，与记录侧同一派生与
          实现——任何 owned 文件变化都会使既有记录过期）；
-      5. 终审：任务的 final_review 为 True 时，review.verdict 必须为
+      6. 终审：任务的 final_review 为 True 时，review.verdict 必须为
          "ship" 且 review.change_id 等于当前 change_id；final_review
          为 False 时跳过本检查。
     fix-first / rethink 永不满足完成；验证 / 评审的新鲜度统一锚定任
-    务级 change_id。
+    务级 change_id；无任何实施 run 的任务同样永不满足（第 4 步拦截）。
 
 触发域：
     账本根 discover_tasks 的 active 桶中 status == "active" 的 v3
@@ -82,8 +87,8 @@
     一致（仅 env 配置值生效）。
 
 v3 拆除面（本钩子不再存在这些概念）：
-    v2.3 遗留任务迁移指引（state.is_legacy_state /
-    LEGACY_STATE_GUIDANCE，随 v3 状态层退役）、waiting_quota 停泊态、
+    v2.3 遗留任务迁移指引（state.is_legacy_state 及其迁移指引文案，
+    随 v3 状态层退役）、waiting_quota 停泊态、
     route.assurance 保障路由块——相关分支与消息一并删除；journal
     终态事件统一为 runtime.task.complete 的 task_finished。
 
@@ -99,9 +104,10 @@ evaluate_completion(repo_root, task_id) 契约：
     任务缺失 → ValueError；实施中放行（第 2 步）返回 allow 且 detail
     为 {"in_flight": True, "last_run_id": <最后一次 run 的 run_id 或
     None>}，放行时若 git 实际改动里有越界路径，stderr 一行英文警告
-    列出这些路径（只提示，不拦截）；change_id 求值 / ownership 匹配
-    的结构性错误原样上抛（ChangeIdError / OwnershipError），由调用
-    方裁决降级方式。
+    列出这些路径（只提示，不拦截）；无 run 拦截（第 4 步）返回 block
+    且 check 为 "validation"、detail 为 {"no_run": true}；change_id
+    求值 / ownership 匹配的结构性错误原样上抛（ChangeIdError /
+    OwnershipError），由调用方裁决降级方式。
     钩子壳消费本函数：block → stdout 决策 JSON；实施中放行 → stderr
     一行提示；异常 → stderr 降级放行该任务。
 
@@ -195,6 +201,17 @@ VALIDATION_STALE_REASON_TEMPLATE = (
     "- Current change_id: %s\n"
     "Re-record a passed validation (`validate %s passed`) and "
     "request completion again.")
+
+# 无 run 拦截理由（检查序第 4 步，check 名复用 "validation"）：任务还
+# 没有任何实施 run——实施必须交给工作流（compile、CreateWorkflow、
+# launch），"主会话不实施"由此获得机械保证
+NO_RUN_REASON_TEMPLATE = (
+    "Completion blocked: task %s has no workflow run at all — "
+    "nothing has been implemented through a workflow yet.\n"
+    "Implementation must be delegated to a workflow, not done by "
+    "the main session: compile the blocks (compile / CreateWorkflow), "
+    "start the run (`launch %s <run_id>`); once it reports, record "
+    "validation (`validate %s passed`) and request completion again.")
 
 # 查 4 失败理由：终审缺失 / 过期
 REVIEW_MISSING_REASON_TEMPLATE = (
@@ -403,6 +420,12 @@ def _validation_missing_reason(task_id, status) -> str:
     return VALIDATION_MISSING_REASON_TEMPLATE % (task_id, status, task_id)
 
 
+def _no_run_reason(task_id) -> str:
+    """无 run 拦截理由：点名任务，给出工作流实施的操作路径（compile /
+    CreateWorkflow / launch），并以 validate 收尾。"""
+    return NO_RUN_REASON_TEMPLATE % (task_id, task_id, task_id)
+
+
 def _validation_stale_reason(task_id, recorded, current) -> str:
     """查 3 失败理由（过期分支）：change_id 不一致，两侧都报。"""
     return VALIDATION_STALE_REASON_TEMPLATE % (
@@ -513,6 +536,15 @@ def evaluate_completion(repo_root, task_id) -> dict:
             "ownership",
             {"out_of_scope": out_of_scope, "block_ids": block_ids},
             _ownership_reason(task_id, out_of_scope, block_ids))
+
+    # 无 run 拦截（检查序第 4 步，check 名复用 "validation"）：
+    # workflow_runs 为空 → 任务还没有任何实施 run，验收与终审都无从
+    # 谈起——实施必须交给工作流（compile、CreateWorkflow、launch），
+    # "主会话不实施"由这一步获得机械保证（COMPLETION_CHECKS 仍是四
+    # 查名，不变）
+    if not has_runs:
+        return _block("validation", {"no_run": True},
+                      _no_run_reason(task_id))
 
     # 查 3：验证通过且新鲜（change_id 与记录侧同一派生与实现：
     # 同调 task.relevant_changed_files——scope 并集 ∩ git 实际改动）

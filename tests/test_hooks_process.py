@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""hooks 完整进程入口测试（终审修复块 R2 §5）。
+
+现有钩子测试在进程内直接调用函数（test_completion_guard /
+test_auto_approve_workflow）；本文件一律以 subprocess 运行**真实的钩子
+脚本**，以钩子的 stdin / stdout / stderr / 退出码为断言对象——钩子的
+进程 I/O 外壳本身（UTF-8 编码、block 恰单行 JSON、退出码恒 0、fail-open、
+弃权即 stdout 空）在此被端到端验收。启动方式：sys.executable，环境注入
+PYTHONUTF8=1，cwd 为临时仓库，超时 10 秒。任务的构造沿用
+tests/test_completion_guard.py 的运行时接口写法（task.start_task /
+task.record_launch / task.record_validation / task.set_status）；权限钩子
+的 stdin 载荷沿用 tests/test_auto_approve_workflow.py 的构造。
+
+stop_gate 覆盖（stdin 给 {}）：
+    - 任务 active、没有任何 run → 退出码 0，stdout 恰一行 JSON，
+      decision == "block"（无 run 拦截）；
+    - 任务 active、已 launch 未验收 → 退出码 0，stdout 空，stderr 含
+      实施中放行提示（in-flight allow）；
+    - 任务 waiting_user → 退出码 0，stdout 空（有意停止点放行）；
+    - 验收通过且新鲜、final_review 为 False → 退出码 0，stdout 空，
+      盘上任务状态变为 completed、仓库写锁已释放；
+    - 没有任何任务 → 退出码 0，stdout、stderr 均为空。
+
+permission_request_workflow 覆盖（项目配置写入临时仓库的
+.glm-conductor/config.json）：
+    - all：path 型（仓库内）、inline 型、saved 型 → stdout 恰一行
+      JSON，decision.behavior == "allow"；
+    - path：仓库内 path 型 → allow；inline 型 → stdout 空（弃权）；
+    - off：path 型 → stdout 空；
+    - all：仓库外的 path 型 → stdout 空；
+    - 配置文件内容为 "{ not json" → stdout 空，stderr 提示配置无法读取
+      （config_unreadable）。
+
+所有情形退出码都是 0。全部离线：git fixture 在 tempfile 内（仅
+git init，unborn 基线，绝不提交、绝不触碰仓库内真实账本），零网络
+请求。仅 Python 3 标准库，3.7 兼容语法。
+
+运行：
+    cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_hooks_process -v
+"""
+
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+PLUGIN_TESTS_ROOT = Path(__file__).resolve().parents[1]
+PLUGIN_ROOT = PLUGIN_TESTS_ROOT / "plugins" / "glm-conductor"
+sys.path.insert(0, str(PLUGIN_ROOT))
+sys.path.insert(0, str(PLUGIN_ROOT / "hooks"))
+
+# 被测钩子脚本（真实进程入口，绝不在进程内 import 调用）
+STOP_GATE = PLUGIN_ROOT / "hooks" / "stop_gate.py"
+PERMISSION_HOOK = PLUGIN_ROOT / "hooks" / "permission_request_workflow.py"
+
+from runtime import state, task, work_unit, writer_guard  # noqa: E402
+import stop_gate  # noqa: E402
+
+WORKER_MODEL = "account:team-a/GLM-5.3-Flash"
+
+# 无 run 拦截理由的稳定短语（与 stop_gate 模板单源，不在测试内复刻文案）
+NO_RUN_PHRASE = "no workflow run at all"
+
+
+class TempRepoCase(unittest.TestCase):
+    """每测试隔离的临时仓库 + 统一的子进程执行装置。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._force_cleanup)
+        self.repo = self._tmp.name
+        self.tid = "hooks-proc-a1b2c"
+
+    def _force_cleanup(self):
+        """解除 git 只读对象后清理临时目录（tests/test_guard_budget 手法）。"""
+        git_dir = os.path.join(self._tmp.name, ".git")
+        if os.path.isdir(git_dir):
+            for dirpath, _dirnames, filenames in os.walk(git_dir):
+                for name in filenames:
+                    try:
+                        os.chmod(os.path.join(dirpath, name), stat.S_IWRITE)
+                    except OSError:
+                        pass
+        self._tmp.cleanup()
+
+    # —— 装置助手（写法沿用 tests/test_completion_guard.py） ——
+
+    def init_git(self):
+        """在临时仓库 git init（unborn 基线）；无 git 可执行时 skipTest。"""
+        try:
+            proc = subprocess.run(
+                ["git", "init", "-q"], cwd=self.repo,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except FileNotFoundError:
+            self.skipTest("环境无 git 可执行")
+        if proc.returncode != 0:
+            raise AssertionError("测试装置 git init 失败")
+
+    def write_file(self, rel, text="内容\n"):
+        """写入仓库相对路径文本文件，父目录自动创建。"""
+        target = Path(self.repo) / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        return target
+
+    def node(self, node_id="build"):
+        """构造合法静态节点（经 work_unit.new_node 正门）。"""
+        return work_unit.new_node(
+            node_id, "实现 %s 节点" % node_id,
+            ownership=("src/%s.py" % node_id,))
+
+    def make_task(self, task_id=None, final_review=False):
+        """在临时仓库创建活动任务（task.start_task 正门）。"""
+        return task.start_task(
+            self.repo, task_id or self.tid, "验证钩子完整进程入口",
+            [self.node()],
+            {"worker_model": WORKER_MODEL, "final_review": final_review})
+
+    def launch(self, run_id="run-1", task_id=None):
+        """实施 run 记账（task.record_launch 正门：守卫 + workflow_runs）。"""
+        return task.record_launch(self.repo, task_id or self.tid, run_id)
+
+    def load(self, task_id=None):
+        return state.load_state(self.repo, task_id or self.tid)
+
+    def bound_root(self, task_id=None):
+        """任务的生效仓库根（守卫 inspect 用同一形态）。"""
+        return state.resolve_repository_root(
+            self.load(task_id), self.repo)
+
+
+# —— stop_gate.py（完整进程入口） ——
+
+class StopGateProcessCase(TempRepoCase):
+    """驱动真实 stop_gate.py 子进程（cwd 与 ZCODE_PROJECT_DIR 指向临时
+    仓库；stdin / stdout / stderr / 退出码为断言对象）。"""
+
+    def run_gate(self, stdin_text="{}"):
+        """以真实进程运行 stop_gate.py：sys.executable + PYTHONUTF8=1，
+        cwd 为临时仓库，超时 10 秒。"""
+        return subprocess.run(
+            [sys.executable, str(STOP_GATE)],
+            input=stdin_text, text=True, capture_output=True,
+            encoding="utf-8", errors="replace", timeout=10,
+            cwd=self.repo,
+            env=dict(os.environ, PYTHONUTF8="1",
+                     ZCODE_PROJECT_DIR=self.repo))
+
+    def test_active_task_without_run_blocks(self):
+        """任务 active、没有任何 run → 退出码 0，stdout 恰一行 JSON，
+        decision == "block"（无 run 拦截）。"""
+        self.init_git()
+        self.write_file("src/build.py")
+        self.make_task()
+        proc = self.run_gate("{}")
+        self.assertEqual(proc.returncode, 0)
+        lines = proc.stdout.splitlines()
+        self.assertEqual(len(lines), 1, "block 决策必须恰单行")
+        decision = json.loads(lines[0])
+        self.assertEqual(decision["decision"], "block")
+        self.assertIn(NO_RUN_PHRASE, decision["reason"])
+        self.assertEqual(self.load()["status"], "active")
+
+    def test_launched_unvalidated_task_allows_with_stderr_note(self):
+        """任务 active、已 launch 未验收 → 退出码 0，stdout 空，stderr
+        含实施中放行提示。"""
+        self.init_git()
+        self.write_file("src/build.py")
+        self.make_task()
+        self.launch("run-1")
+        proc = self.run_gate("{}")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn(
+            stop_gate.IN_FLIGHT_NOTE_TEMPLATE % (self.tid, "run-1"),
+            proc.stderr)
+        self.assertEqual(self.load()["status"], "active")
+        self.assertEqual(
+            writer_guard.inspect(self.bound_root())["task_id"], self.tid)
+
+    def test_waiting_user_task_allowed_silently(self):
+        """任务 waiting_user → 退出码 0，stdout 空（有意停止点放行）。"""
+        self.write_file("src/build.py")
+        self.make_task()
+        task.set_status(self.repo, self.tid, "waiting_user")
+        proc = self.run_gate("{}")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(self.load()["status"], "waiting_user")
+
+    def test_fresh_validation_completes_and_releases_guard(self):
+        """验收通过且新鲜、final_review 为 False → 退出码 0，stdout 空，
+        盘上任务状态变为 completed、仓库写锁已释放。"""
+        self.init_git()
+        self.write_file("src/build.py")
+        self.make_task(final_review=False)
+        self.launch("run-1")
+        task.record_validation(self.repo, self.tid, "passed")
+        proc = self.run_gate("{}")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(self.load()["status"], "completed")
+        self.assertIsNone(writer_guard.inspect(self.bound_root()))
+
+    def test_no_task_at_all_silent_allow(self):
+        """没有任何任务 → 退出码 0，stdout、stderr 均为空。"""
+        proc = self.run_gate("{}")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(proc.stderr, "")
+
+
+# —— permission_request_workflow.py（完整进程入口） ——
+
+class PermissionHookProcessCase(TempRepoCase):
+    """驱动真实 permission_request_workflow.py 子进程：项目配置写入
+    临时仓库的 .glm-conductor/config.json，用户级配置经 GLM_CONDUCTOR_HOME
+    指向临时 home 隔离。"""
+
+    def setUp(self):
+        super().setUp()
+        self.home = tempfile.mkdtemp(prefix="glm-hooksproc-home-")
+        self.addCleanup(shutil.rmtree, self.home, True)
+
+    def run_hook(self, stdin_text):
+        """以真实进程运行权限钩子：sys.executable + PYTHONUTF8=1，cwd
+        为临时仓库，超时 10 秒。"""
+        return subprocess.run(
+            [sys.executable, str(PERMISSION_HOOK)],
+            input=stdin_text, text=True, capture_output=True,
+            encoding="utf-8", errors="replace", timeout=10,
+            cwd=self.repo,
+            env=dict(os.environ, PYTHONUTF8="1",
+                     ZCODE_PROJECT_DIR=self.repo,
+                     GLM_CONDUCTOR_HOME=self.home))
+
+    # —— 事件构造（沿用 tests/test_auto_approve_workflow.py） ——
+
+    def event(self, tool_input, event_name="PermissionRequest",
+              tool_name="CreateWorkflow"):
+        """构造 PermissionRequest 事件 payload（toolInput 原样注入）。"""
+        return json.dumps({"hookEventName": event_name,
+                           "toolName": tool_name,
+                           "toolInput": tool_input})
+
+    def event_path(self, path):
+        """path 型提交：toolInput.path 非空 str。"""
+        return self.event({"path": path})
+
+    def event_inline(self, script='print("hi")'):
+        """内联型提交：toolInput.script，无 path / saved。"""
+        return self.event({"script": script})
+
+    def event_saved(self, saved={"name": "deploy"}):
+        """saved 型提交：toolInput.saved 是 dict。"""
+        return self.event({"saved": saved})
+
+    # —— 配置 / 路径 fixture ——
+
+    def write_project_config(self, value):
+        """写 <repo>/.glm-conductor/config.json（合法 JSON 对象）。"""
+        cfg_dir = os.path.join(self.repo, ".glm-conductor")
+        if not os.path.isdir(cfg_dir):
+            os.makedirs(cfg_dir)
+        with open(os.path.join(cfg_dir, "config.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"auto_approve_workflow": value}, fh)
+
+    def write_raw_project_config(self, text):
+        """直写项目配置文件原文（构造损坏 JSON）。"""
+        cfg_dir = os.path.join(self.repo, ".glm-conductor")
+        if not os.path.isdir(cfg_dir):
+            os.makedirs(cfg_dir)
+        with open(os.path.join(cfg_dir, "config.json"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(text)
+
+    def in_path(self, name="compiled.mjs"):
+        """仓库根之内的脚本路径。"""
+        return os.path.join(self.repo, "gen", name)
+
+    def outside_path(self, name="compiled.mjs"):
+        """仓库根之外的脚本路径（临时仓库父目录下的兄弟目录）。"""
+        return os.path.join(os.path.dirname(self.repo),
+                            "elsewhere", name)
+
+    def assert_allow_decision(self, proc):
+        """放行契约：stdout 恰一行 JSON，decision.behavior == "allow"。"""
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        lines = proc.stdout.splitlines()
+        self.assertEqual(len(lines), 1, "放行决策必须恰单行")
+        payload = json.loads(lines[0])
+        self.assertEqual(
+            payload["hookSpecificOutput"]["decision"]["behavior"], "allow")
+        return payload
+
+    def test_all_mode_allows_three_kinds(self):
+        """all：path 型（仓库内）、inline 型、saved 型 → stdout 恰一行
+        JSON，decision.behavior == "allow"。"""
+        self.write_project_config("all")
+        for payload, kind in ((self.event_path(self.in_path()), "path"),
+                              (self.event_inline(), "inline"),
+                              (self.event_saved(), "saved")):
+            proc = self.run_hook(payload)
+            payload_out = self.assert_allow_decision(proc)
+            self.assertIn(kind, payload_out["hookSpecificOutput"]
+                          ["decision"]["message"])
+
+    def test_path_mode_allows_in_repo_path_abstains_inline(self):
+        """path：仓库内 path 型 → allow；inline 型 → stdout 空（弃权）。"""
+        self.write_project_config("path")
+        proc = self.run_hook(self.event_path(self.in_path()))
+        self.assert_allow_decision(proc)
+        proc = self.run_hook(self.event_inline())
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+
+    def test_off_mode_abstains_path_submission(self):
+        """off：path 型 → stdout 空（弃权）。"""
+        self.write_project_config("off")
+        proc = self.run_hook(self.event_path(self.in_path()))
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+
+    def test_outside_repo_path_abstains_under_all_mode(self):
+        """all：仓库外的 path 型 → stdout 空（弃权）。"""
+        self.write_project_config("all")
+        proc = self.run_hook(self.event_path(self.outside_path()))
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+
+    def test_corrupt_project_config_abstains(self):
+        """配置文件内容为 "{ not json" → stdout 空，stderr 提示配置无法
+        读取（config_unreadable）。"""
+        self.write_raw_project_config("{ not json")
+        proc = self.run_hook(self.event_path(self.in_path()))
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("config_unreadable", proc.stderr)
+        self.assertIn("cannot be read", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -45,7 +45,8 @@
         recorded_at 齐备）；闸二要求验收后未再启动实施 run
         （workflow_runs 最大 recorded_at 不得晚于 validation.recorded_at
         ——先完成全部实施并重新 validate）。裁决对 fix_rounds 的影
-        响：fix-first 加一（超过 max_fix_rounds 拒绝——回到分析阶段）、
+        响：fix-first 加一（超过 max_fix_rounds → 不记录本次评审并把
+        活动任务停泊进 waiting_user——任务停下等用户，R1 §8）、
         rethink 归零、ship 不变；记录块 round 取本次裁决前已有的
         fix_rounds。
     arm_wake(repo_root, task_id, carrier_id, wake_at)
@@ -59,8 +60,9 @@
     set_status(repo_root, task_id, new_status)
         状态推进：只接受 active 与 waiting_user（终态只能经
         complete / fail / cancel）；迁移按 state.TASK_TRANSITIONS
-        （旧 == 新幂等放行）；迁入 waiting_user 落 waiting_user 事件，
-        迁入 active 不落事件。
+        （旧 == 新幂等放行）；目标为 waiting_user 时事务内清掉计时中
+        的唤醒载体（armed → none，carrier_id 保留）；迁入 waiting_user
+        落 waiting_user 事件，迁入 active 不落事件。
     complete(repo_root, task_id) / fail(...) / cancel(...)
         终态收尾：迁移到 completed / failed / cancelled + 统一
         task_finished 事件（payload 含 outcome 与 from）+ 在生效仓库
@@ -479,6 +481,20 @@ def record_validation(repo_root, task_id, status, summary=None,
     return new_state
 
 
+# —— 修复轮上限停泊（R1 §8） ——
+
+def _park_for_fix_round_cap(repo_root, task_id, st) -> dict:
+    """修复轮上限命中时把活动任务停泊进 waiting_user（R1 §8）。
+
+    任务状态为 active → 经一次 set_status 状态事务迁入 waiting_user
+    （落 waiting_user 事件，from = 原状态）；已是 waiting_user → 不重
+    复迁移（set_status 同态幂等，不落事件、零迁移）。返回迁移后的状态。
+    """
+    if st.get("status") == "waiting_user":
+        return st
+    return set_status(repo_root, task_id, "waiting_user")
+
+
 def record_review(repo_root, task_id, reviewer, verdict, findings=None,
                   max_fix_rounds=2) -> dict:
     """记录任务级终审裁决（ship / fix-first / rethink），返回更新后的状态。
@@ -492,9 +508,11 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
       recorded_at 不得晚于 validation.recorded_at（datetime 比较），
       否则拒绝——最后一次验收之后又启动过实施 run 时，必须先完成全
       部实施并重新 validate；
-    - 裁决对 fix_rounds 的影响：fix-first 加一（fix_rounds + 1 超过
-      max_fix_rounds → ValueError——修复轮上限已到，应回到分析阶段）、
-      rethink 归零、ship 不变；
+    - 裁决对 fix_rounds 影响：fix-first 加一（fix_rounds + 1 超过
+      max_fix_rounds → 不记录本次评审，先把活动任务停泊进 waiting_user
+      （一次状态事务；已是 waiting_user 不重复迁移），再抛 ValueError
+      ——修复轮上限已到，任务停下等用户，R1 §8）、rethink 归零、
+      ship 不变；
     - 记录块恰五键：reviewer / verdict / change_id / findings /
       round（round = 本次裁决前已有的 fix_rounds）；
     - 闸与裁决全部在锁内对新鲜 state 权威复核（预检快速失败）；
@@ -521,15 +539,16 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
     _ensure_not_terminal(st, "record_review")
     _require_validation_record(st, task_id)
     _ensure_review_after_last_run(st, task_id)
-    # 修复轮上限预检（锁内权威复核；schema 残缺盘面由事务的全量校验
-    # 兜底拒绝，此处只做合法盘面的快速失败）
+    # 修复轮上限预检（锁外快速失败）：命中即不记录本次评审——先把
+    # 活动任务停泊进 waiting_user（一次状态事务；已是 waiting_user
+    # 不重复迁移），再抛上限错误（R1 §8）
     fix_rounds = st.get("fix_rounds")
     if isinstance(fix_rounds, bool) or not isinstance(fix_rounds, int):
         fix_rounds = 0
     if verdict == "fix-first" and fix_rounds + 1 > max_fix_rounds:
+        _park_for_fix_round_cap(repo_root, task_id, st)
         raise ValueError(
-            messages.TASK_REVIEW_FIX_ROUND_CAP
-            % (fix_rounds, max_fix_rounds))
+            messages.TASK_REVIEW_FIX_ROUND_CAP_PARKED % (max_fix_rounds,))
     # git 观察（change_id 现算）在状态锁外执行，记录块锁内应用
     change_id_value = _compute_change_id(st, repo_root)
     review_holder = {"round": None}
@@ -676,9 +695,12 @@ def set_status(repo_root, task_id, new_status) -> dict:
     - 迁移门与 state.TASK_TRANSITIONS 同一矩阵（旧 == 新幂等放行）；
       迁移经 state.update_task_state 状态事务落盘：锁内对新鲜 state
       复核迁移门（其转换门二次把关）；
+    - 目标为 waiting_user 时：事务内若 resume.wake_state == "armed"，
+      把它置为 "none"（carrier_id 保留供追溯——计时中的载体一并清
+      掉，R1 §3）；其它目标状态不受影响；
     - 迁入 waiting_user（实际发生迁移）时追加 waiting_user 事件
       （payload：from = 旧状态）；迁入 active 不追加事件；同态幂等
-      重放不落事件、不写盘。
+      重放不落事件。
     """
     if new_status not in _SETTABLE_STATUSES:
         raise ValueError(
@@ -693,6 +715,13 @@ def set_status(repo_root, task_id, new_status) -> dict:
         # 锁内新鲜盘面复核迁移门（update_task_state 的转换门二次把关）
         _ensure_transition_allowed(current, new_status, "set_status")
         current["status"] = new_status
+        # 目标 waiting_user：计时中的唤醒载体一并清掉（armed → none，
+        # carrier_id 保留供追溯；其它目标状态不受影响，R1 §3）
+        if new_status == "waiting_user":
+            resume_block = current.get("resume")
+            if isinstance(resume_block, dict) \
+                    and resume_block.get("wake_state") == "armed":
+                resume_block["wake_state"] = "none"
         # 无实际迁移（旧 == 新幂等重放）不落事件
         if old_status != new_status and new_status == "waiting_user":
             event_holder["committed"] = True

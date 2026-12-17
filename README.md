@@ -36,6 +36,8 @@ GLM Conductor is a ZCode plugin that keeps your main session (the strong model) 
 
 Each block is one deliverable with a spec, the files it may touch, and optionally a **gate**: a command the workflow runs by itself. A failing gate hands its output back to the same worker for a bounded retry, so a broken build is caught inside the run instead of at the end of it.
 
+In the examples below, `conductor` stands for `python3 <plugin>/runtime/cli.py`.
+
 ---
 
 ## Highlights
@@ -92,7 +94,7 @@ Defaults live in the plugin. Override them per user (`~/.glm-conductor/config.js
 | `auto_resume` | `true` | Arm a resume timer when a task starts |
 | `max_resumes` | `3` | Automatic resumes per task; a manual continue never counts |
 | `wake_grace_minutes` | `5` | Minutes after the quota reset before the timer fires |
-| `auto_approve_workflow` | `all` | `all`, `path` (in-repository script files only) or `off` |
+| `auto_approve_workflow` | `all` | `all` (in-repository script files, inline and saved submissions), `path` (in-repository script files only) or `off` |
 | `assure` | `standard` | `standard` or `strict` |
 | `final_review` | `true` | Run one `glm-reviewer` review per task |
 | `max_fix_rounds` | `2` | Fix rounds allowed after a `fix-first` verdict |
@@ -116,7 +118,7 @@ Defaults live in the plugin. Override them per user (`~/.glm-conductor/config.js
 
 ## Safety
 
-With `auto_approve_workflow` set to `all`, workflow scripts and the gate commands they declare run without an approval card. The task card lists every gate command before the run starts, and a gate command name must be a plain executable (no shell, no shell metacharacters). Set the key to `off` to approve every submission yourself.
+With `auto_approve_workflow` set to `all`, workflow scripts and the gate commands they declare run without an approval card. The task card and every `compile` output list the gate commands before the run starts; a script file must lie inside the repository, and a gate command name must be a plain executable (no shell, no shell metacharacters). Set the key to `off` to approve every submission yourself.
 
 ## Documentation
 

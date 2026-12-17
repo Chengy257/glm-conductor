@@ -1,6 +1,6 @@
 # Troubleshooting
 
-Start with `conductor doctor` and `conductor status`. Both are read-only.
+Start with `conductor doctor` and `conductor status`; `conductor` stands for `python3 <plugin>/runtime/cli.py`. Both are read-only.
 
 ## The turn is blocked when it ends
 
@@ -10,11 +10,11 @@ The Stop hook blocks the turn with one reason, and the reason names the first fa
 |---|---|---|
 | write reservation held by another task | Another task in this repository still holds the write reservation | Finish or cancel that task with `conductor finish <task> cancel`; the reservation is released with it |
 | missing writer reservation | Runs were launched without a reservation | `conductor status` shows the holder; `conductor launch` records the run and takes the reservation |
-| changed path outside the blocks | A file changed that no block owns | Move the change into a block's ownership with `conductor compile` and a revised block file, or revert it |
+| changed path outside the blocks | A file changed that no block owns | Move the change into a block's ownership with `conductor compile` and a revised block file, or revert it. The guard compares the whole working tree, so files you were already changing before the task started count too: commit or stash them first |
 | validation missing or stale | No acceptance record, or an owned file changed after it | Read the diff, re-run the verification, `conductor validate <task> passed` |
 | review missing, not `ship`, or stale | `final_review` is on and there is no fresh `ship` verdict | Dispatch `glm-reviewer` once and record the verdict with `conductor review` |
 
-- **Stale** means an owned file changed after the record was written. Accept again, and review again when the task has a final review.
+- **Stale** means an owned file changed, or a commit was made, after the record was written: the record is bound to the repository state including HEAD. Commit before `validate` or after the task is complete. Otherwise accept again, and review again when the task has a final review.
 - A task whose last run is newer than its acceptance may end the turn: the workflow is still running, and the host wakes the session with the completion notification.
 - When the main session must end a turn for another reason: `conductor wake <task> --wait`, then `conductor wake <task> --resume` when the work continues.
 
@@ -40,7 +40,9 @@ The hook could not evaluate: not a git repository, a git failure, an invalid own
 
 - A resume timer was armed: the background command exits shortly after the reset and wakes the session with a line starting `[glm-conductor wake]`. The main session runs `conductor wake <task>`, then adds `--resume` when the action is `resume_candidate`.
 - `wake.action` was `none` with `reset_too_far`: the next reset is more than six hours away, so no timer was armed. The task resumes when you come back.
-- The budget is spent: `conductor wake <task>` reports `waiting_user`. Say "continue"; a manual continue does not count against the budget.
+- The budget is spent: `conductor wake <task>` reports `waiting_user`. Say "continue"; a continue you ask for never counts against the budget.
+- The wake line arrives while the task is waiting for you, or in the middle of a turn that was not interrupted: reply one line and do not run `--resume`.
+- `no_reset_at`: the quota window could not be read, so nothing was armed.
 - After an application restart the timer is gone. The first message in the new session lists unfinished tasks with their next action; the main session re-arms from `conductor wake <task>`.
 - Why not a scheduled automation: the host allows one automation per session for its whole lifetime, so a chain of them cannot work.
 

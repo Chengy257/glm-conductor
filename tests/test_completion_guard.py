@@ -10,9 +10,10 @@
       作）：writer_guard（他人持有 → 逐字报持有者 task_id /
       workflow_run_id；已记账实施 run 而守卫缺失 → missing writer
       reservation 拦截）、ownership（越界路径逐条列出 + blocks 节点
-      id）、validation（无通过记录 / failed / 编辑后 change_id 过期）、
-      终审（final_review=True 无 ship / fix-first / ship 但过期）——
-      检查按序首败即返（顺序锚定）；
+      id）、无 run 拦截（workflow_runs 为空 → check="validation" +
+      detail.no_run，验收已记录也拦）、validation（failed / 编辑后
+      change_id 过期）、终审（final_review=True 无 ship / fix-first /
+      ship 但过期）——检查按序首败即返（顺序锚定）；
     - 实施中放行（in-flight allow，先于所有权检查——v3 P1-C2 §7.2）：
       已 launch 且未验收 → 即使带越界文件仍 allow、detail.in_flight
       为 True，任务仍 active、守卫仍由本任务持有（未被完成、未被释
@@ -20,8 +21,9 @@
       launch、验收已过、终审未做 → block review（实施中放行不得越
       过验收后的终审门）；钩子壳对实施中放行输出一行 stderr 提示、
       不输出 block JSON；
-    - 全过 → allow + task.complete（completed + 守卫释放 + journal
-      task_finished 事件）；final_review=False → 无评审也 allow；
+    - 全过（含实施 run 记账）→ allow + task.complete（completed +
+      守卫释放 + journal task_finished 事件）；final_review=False →
+      无评审也 allow；零 run 的任务永不满足完成（无 run 拦截）；
     - 拒绝面：任务缺失 / state.json 损坏 → ValueError；
     - hook 外壳（子进程）：无活跃任务静默放行；waiting_user 停泊态
       放行；失败任务 stdout 恰单行 block JSON（状态不变）；全过任务
@@ -192,9 +194,11 @@ class TestGuardCheck(CompletionGuardCase):
         self.gate_ready(final_review=False)
         self.acquire_guard(self.tid, "run-self")
         result = self.evaluate()
-        # 本任务无 run 记账、无验证记录 → 拦在查 3（而非查 1 的持有者理由）
+        # 本任务零 run、无验证记录 → 拦在无 run 拦截（check 名复用
+        # "validation"，而非查 1 的持有者理由）
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "validation")
+        self.assertEqual(result["detail"], {"no_run": True})
         self.assertNotEqual(result["check"], "writer_guard")
 
     def test_missing_reservation_blocks_when_runs_recorded(self):
@@ -215,16 +219,22 @@ class TestGuardCheck(CompletionGuardCase):
         self.assertEqual(self.load()["status"], "active")
         self.assertIsNone(writer_guard.inspect(self.bound_root()))
 
-    def test_no_runs_passes_missing_guard(self):
-        """无 run 记账（守卫缺失）→ 查 1 放行，验证通过后照常收尾。"""
+    def test_no_runs_blocks_even_with_fresh_validation(self):
+        """零 run 记账 → 无 run 拦截：验收已通过也不放行（原「零 run
+        可以通过」用例改为断言 block）。"""
         self.gate_ready(final_review=False)
         result = self.evaluate()
-        # 查 1 已过（守卫缺失但无 run 记账）：拦在查 3 验证
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "validation")
-        # 验证通过后照常放行收尾——缺失守卫不拦无 run 记账的任务
+        self.assertEqual(result["detail"], {"no_run": True})
+        self.assertIn("no workflow run", result["reason"])
+        # 验证通过也照拦——"主会话不实施"没有任何机械豁免
         task.record_validation(self.repo, self.tid, "passed")
-        self.assertEqual(self.evaluate()["decision"], "allow")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "validation")
+        self.assertEqual(result["detail"], {"no_run": True})
+        self.assertEqual(self.load()["status"], "active")
 
 
 # —— 2. 查 2：ownership ——
@@ -261,29 +271,34 @@ class TestOwnershipCheck(CompletionGuardCase):
 
 class TestValidationCheck(CompletionGuardCase):
 
-    def test_validation_missing_blocks(self):
-        """无验证记录（validation.status=None）→ 阻断且理由点名验证。"""
+    def test_zero_runs_no_validation_lands_on_no_run_block(self):
+        """零 run + 无验证记录 → 首败在无 run 拦截（检查序第 4 步先于
+        验收），不再是验证缺失理由（零 run 的任务永不满足完成）。"""
         self.gate_ready(final_review=False)
         result = self.evaluate()
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "validation")
-        self.assertIn(stop_gate.VALIDATION_MISSING_REASON_TEMPLATE
-                      % (self.tid, None, self.tid), result["reason"])
-        self.assertIn("validate", result["reason"])
-
+        self.assertEqual(result["detail"], {"no_run": True})
+        self.assertIn("no workflow run", result["reason"])
+        self.assertNotIn(
+            stop_gate.VALIDATION_MISSING_REASON_TEMPLATE
+            % (self.tid, None, self.tid), result["reason"])
 
     def test_validation_failed_blocks(self):
         """validation.status=failed 同样不满足「passed」。"""
         self.gate_ready(final_review=False)
+        self.launch("run-1")
         task.record_validation(self.repo, self.tid, "failed")
         result = self.evaluate()
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "validation")
-        self.assertIn("failed", result["reason"])
+        self.assertIn(stop_gate.VALIDATION_MISSING_REASON_TEMPLATE
+                      % (self.tid, "failed", self.tid), result["reason"])
 
     def test_stale_change_id_after_edit_blocks(self):
         """编辑后 change_id 过期 → 阻断（记录与当前 change_id 都在理由里）。"""
         self.gate_ready(final_review=False)
+        self.launch("run-1")
         task.record_validation(self.repo, self.tid, "passed")
         self.write_file("src/build.py", "编辑后的内容\n")
         result = self.evaluate()
@@ -296,12 +311,14 @@ class TestValidationCheck(CompletionGuardCase):
             result["detail"]["current_change_id"])
 
     def gate_with_scope(self, ownership, rel, text="初版内容\n"):
-        """指定 scope 形状的可过门基座：git init + owned 文件 + passed 验证。"""
+        """指定 scope 形状的可过门基座：git init + owned 文件 + 实施
+        run 记账 + passed 验证。"""
         self.init_git()
         self.write_file(rel, text)
         node = work_unit.new_node(
             "build", "实现 build 节点", ownership=ownership)
         self.make_task(blocks=[node], final_review=False)
+        self.launch("run-1")
         task.record_validation(self.repo, self.tid, "passed")
 
     def assert_validation_stale_block(self):
@@ -346,6 +363,7 @@ class TestFinalReviewCheck(CompletionGuardCase):
     def test_final_review_true_without_ship_blocks(self):
         """final_review=True 无 ship 评审（verdict=None）→ 阻断且理由点名 ship。"""
         self.gate_ready(final_review=True)
+        self.launch("run-1")
         task.record_validation(self.repo, self.tid, "passed")
         result = self.evaluate()
         self.assertEqual(result["decision"], "block")
@@ -357,6 +375,7 @@ class TestFinalReviewCheck(CompletionGuardCase):
     def test_final_review_fix_first_blocks(self):
         """fix-first 永不满足完成（词汇内但非 ship）。"""
         self.gate_ready(final_review=True)
+        self.launch("run-1")
         task.record_validation(self.repo, self.tid, "passed")
         task.record_review(self.repo, self.tid, "glm-reviewer", "fix-first")
         result = self.evaluate()
@@ -367,6 +386,7 @@ class TestFinalReviewCheck(CompletionGuardCase):
     def test_final_review_ship_stale_blocks(self):
         """ship 评审后相关文件又有变化（重验不重审）→ 评审过期阻断。"""
         self.gate_ready(final_review=True)
+        self.launch("run-1")
         task.record_validation(self.repo, self.tid, "passed")
         task.record_review(self.repo, self.tid, "glm-reviewer", "ship")
         self.write_file("src/build.py", "评审后编辑\n")
@@ -380,6 +400,7 @@ class TestFinalReviewCheck(CompletionGuardCase):
     def test_ship_fresh_allows_and_completes(self):
         """final_review=True + 新鲜 ship 终审 → allow 并自动完成任务。"""
         self.gate_ready(final_review=True)
+        self.launch("run-1")
         task.record_validation(self.repo, self.tid, "passed")
         task.record_review(self.repo, self.tid, "glm-reviewer", "ship")
         result = self.evaluate()
@@ -391,6 +412,7 @@ class TestFinalReviewCheck(CompletionGuardCase):
     def test_final_review_false_allows_without_review(self):
         """final_review=False → 无评审也 allow 并自动完成任务。"""
         self.gate_ready(final_review=False)
+        self.launch("run-1")
         task.record_validation(self.repo, self.tid, "passed")
         result = self.evaluate()
         self.assertEqual(result["decision"], "allow")
@@ -464,9 +486,10 @@ class TestInFlightAllow(CompletionGuardCase):
 class TestCompletionSuccess(CompletionGuardCase):
 
     def test_all_pass_completes_and_releases_guard(self):
-        """四查全过 → allow + completed + 守卫释放 + task_finished 事件。"""
+        """四查全过（含实施 run 记账）→ allow + completed + 守卫释放 +
+        task_finished 事件。"""
         self.gate_ready(final_review=False)
-        self.acquire_guard(self.tid, "run-self")
+        self.launch("run-1")
         task.record_validation(self.repo, self.tid, "passed")
         result = self.evaluate()
         self.assertEqual(
@@ -476,12 +499,14 @@ class TestCompletionSuccess(CompletionGuardCase):
         self.assertIsNone(writer_guard.inspect(self.bound_root()))
         self.assertEqual(
             [item.get("event") for item in self.events()],
-            ["task_started", "validation_recorded", "task_finished"])
+            ["task_started", "workflow_started", "validation_recorded",
+             "task_finished"])
         self.assertEqual(self.events()[-1]["outcome"], "completed")
 
     def test_all_pass_with_ship_review_completes(self):
         """final_review + 新鲜 ship 终审 → 同样放行收尾。"""
         self.gate_ready(final_review=True)
+        self.launch("run-1")
         task.record_validation(self.repo, self.tid, "passed")
         task.record_review(self.repo, self.tid, "glm-reviewer", "ship")
         result = self.evaluate()
@@ -492,7 +517,7 @@ class TestCompletionSuccess(CompletionGuardCase):
     def test_bookkeeping_only_change_still_completes(self):
         """仅 .glm-conductor/ 记账改动 → 不入相关文件集、记录不过期 → 照常收尾。"""
         self.gate_ready(final_review=False)
-        self.acquire_guard(self.tid, "run-self")
+        self.launch("run-1")
         task.record_validation(self.repo, self.tid, "passed")
         self.write_file(".glm-conductor/notes/cache.json", "{}\n")
         result = self.evaluate()
@@ -553,23 +578,27 @@ class TestHookShell(CompletionGuardCase):
         self.assertEqual(self.load()["status"], "waiting_user")
 
     def test_failing_task_blocks_single_line_json(self):
-        """失败任务 → stdout 恰单行 block JSON（理由为英文文案），状态不变。"""
-        self.gate_ready(final_review=False)  # 无验证记录 → 拦在查 3
+        """失败任务 → stdout 恰单行 block JSON（理由为英文文案），状态不变。
+
+        零 run、无验证记录的任务首败在无 run 拦截（检查序第 4 步先于
+        验收）——理由说明任务还没有任何实施 run、实施必须交给工作流。
+        """
+        self.gate_ready(final_review=False)
         proc = run_gate("", self.repo)
         self.assertEqual(proc.returncode, 0)
         lines = proc.stdout.splitlines()
         self.assertEqual(len(lines), 1)
         decision = json.loads(lines[0])
         self.assertEqual(decision["decision"], "block")
-        self.assertIn(stop_gate.VALIDATION_MISSING_REASON_TEMPLATE
-                      % (self.tid, None, self.tid), decision["reason"])
-        self.assertIn("validate", decision["reason"])
+        self.assertIn("no workflow run at all", decision["reason"])
+        self.assertIn("CreateWorkflow", decision["reason"])
+        self.assertIn("launch", decision["reason"])
         self.assertEqual(self.load()["status"], "active")
 
     def test_all_pass_completes_via_hook(self):
         """全过任务经钩子就地完成：stdout 全空 + completed + 守卫释放。"""
         self.gate_ready(final_review=False)
-        self.acquire_guard(self.tid, "run-self")
+        self.launch("run-1")
         task.record_validation(self.repo, self.tid, "passed")
         proc = run_gate("{}", self.repo)
         self.assertEqual(proc.returncode, 0)
@@ -644,7 +673,8 @@ class TestTwoRootCompletion(CompletionGuardCase):
             "build", "实现 build 节点", ownership=("src/build.py",))
 
     def test_two_root_gate_allows_and_releases_bound_guard(self):
-        """四查全过 → allow + completed；守卫从 B 消失；A 零守卫文件。"""
+        """四查全过（含实施 run 记账）→ allow + completed；守卫从 B 消失；
+        A 零守卫文件。"""
         self.init_git_bound()
         target = Path(self.bound) / "src" / "build.py"
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -654,8 +684,8 @@ class TestTwoRootCompletion(CompletionGuardCase):
             {"worker_model": WORKER_MODEL, "final_review": False})
         state.bind_repository_root(st, self.bound)
         state.save_state(self.ledger, st)
-        self.assertTrue(
-            writer_guard.acquire(self.bound, self.tid, "run-self")["ok"])
+        # 实施 run 记账正门：守卫取得在生效根 B，run 记账在账本根 A
+        task.record_launch(self.ledger, self.tid, "run-self")
         task.record_validation(self.ledger, self.tid, "passed")
         result = stop_gate.evaluate_completion(self.ledger, self.tid)
         self.assertEqual(
@@ -670,7 +700,8 @@ class TestTwoRootCompletion(CompletionGuardCase):
         self.assertEqual(
             [item.get("event")
              for item in journal.read_events(self.ledger, self.tid)],
-            ["task_started", "validation_recorded", "task_finished"])
+            ["task_started", "workflow_started", "validation_recorded",
+             "task_finished"])
 
 
 if __name__ == "__main__":
