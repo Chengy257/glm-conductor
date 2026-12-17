@@ -196,7 +196,7 @@ TASK_TRANSITION_DISALLOWED = (
 
 # —— 创建 / 读取 ——
 
-# —— v3 启动（start_task） ——
+# —— v3.2 启动（start_task） ——
 
 TASK_START_ALREADY_EXISTS = (
     "start_task: task %s already exists (state.json already on "
@@ -205,48 +205,154 @@ TASK_START_ALREADY_EXISTS = (
 TASK_START_STATE_INVALID = (
     "start_task: task state is invalid; refusing to persist: %s")
 TASK_START_OPTIONS_TYPE = "start_task: options must be a dict, got %s"
+TASK_START_OPTIONS_KEYS_INVALID = (
+    "start_task: options must contain exactly the keys (policy, "
+    "roles, resume), got keys (%s)")
+TASK_START_OPTIONS_FIELD_TYPE = (
+    "start_task: options.%s must be a dict, got %s")
+TASK_START_OPTIONS_RESUME_TYPE = (
+    "start_task: options.resume must be a dict or None, got %s")
 
-# —— 实施 run 记账（record_launch） ——
+# —— 批次生命周期（record_batch / reserve / release_reservation /
+#    mark_submit） ——
 
-TASK_LAUNCH_RUN_ID_EMPTY = (
-    "record_launch: run_id must be a non-empty string, got %r")
-TASK_LAUNCH_KIND_INVALID = (
-    "record_launch: kind %r is not in the allowed values (%s)")
-TASK_LAUNCH_RESUMED_FROM_INVALID = (
-    "record_launch: resumed_from must be None or a non-empty "
-    "string, got %r")
-TASK_LAUNCH_GUARD_CONFLICT = (
-    "record_launch: this repository's writer guard is currently "
-    "held by another task "
-    "(task_id=%r, workflow_run_id=%r); task %s must not launch")
+TASK_BATCH_KIND_INVALID = (
+    "record_batch: kind %r is not in the allowed values (%s)")
+TASK_BATCH_SCRIPT_INVALID = (
+    "record_batch: script %r must be an absolute path in "
+    "forward-slash form")
+TASK_BATCH_SCRIPT_REUSED = (
+    "record_batch: script %s is already the script of batch %d; "
+    "a compiled batch script is never overwritten")
+TASK_BATCH_BLOCKS_TYPE = (
+    "record_batch: blocks must be an array of node dicts, got %s")
+TASK_BATCH_BLOCK_INVALID = (
+    "record_batch: blocks[%d] must be a dict with a non-empty "
+    "string \"id\" key, got %r")
+TASK_BATCH_STATE_INVALID = (
+    "record_batch: the merged task state is invalid; refusing to "
+    "persist: %s")
+TASK_BATCH_ARG_INVALID = (
+    "the batch argument must be a positive integer (booleans are "
+    "not integers), got %r")
+TASK_BATCH_DEPS_TYPE = (
+    "record_batch: depends_on_batches must be an array of batch "
+    "numbers, got %s")
+TASK_BATCH_DEP_INVALID = (
+    "record_batch: depends_on_batches[%d] must be a positive "
+    "integer less than this batch number (%d)")
+TASK_BATCH_MISSING = "task %s has no batch %d"
 
-# —— 任务级验证 / 审查 ——
+# —— 预约（reserve / release_reservation / mark_submit） ——
 
-# 零 run 拦截（record_validation / record_review 共用；op = 入口名）：
-# 任务还没有任何实施 run——实施必须交给工作流（compile、
-# CreateWorkflow、launch），主会话不得自施验收 / 终审
+TASK_RESERVE_ALREADY_BOUND = (
+    "reserve: batch %d of task %s already has a bound run "
+    "(run_id=%s); nothing may reserve a batch whose run is "
+    "already bound")
+TASK_BATCH_LIVE_RESERVATION = (
+    "reserve: batch %d of task %s cannot reserve while batch %d "
+    "holds the live reservation; release it first (at most one "
+    "batch of a task may hold an active reservation)")
+TASK_RESERVE_GUARD_CONFLICT = (
+    "reserve: this repository's writer guard is currently held by "
+    "task %s; task %s must not reserve batch %d")
+TASK_RELEASE_PRECONDITION = (
+    "%s: batch %d of task %s must be a reserved batch without a "
+    "bound run (reservation=%r, run=%s); only an unbound reserved "
+    "batch may be released, marked rejected, or marked unknown")
+TASK_MARK_SUBMIT_INVALID = (
+    "mark_submit: submit %r is not in the allowed values "
+    "(rejected, unknown)")
+
+# —— run 绑定与登记（bind_run / record_result） ——
+
+TASK_BIND_RUN_ID_INVALID = (
+    "bind_run: run_id must be a non-empty string, got %r")
+TASK_BATCH_NOT_RESERVED = (
+    "bind_run: batch %d of task %s has reservation=%r; nothing may "
+    "be submitted without a reservation — call `reserve` first")
+TASK_RUN_ID_ALREADY_BOUND = (
+    "bind_run: run_id %r is already bound to batch %d of task %s; "
+    "a run id binds to exactly one batch")
+TASK_RUN_IN_FLIGHT = (
+    "bind_run: batch %d of task %s already has run %r in flight "
+    "(state=%r); record its terminal state with record_result "
+    "before binding another run")
+TASK_RESULT_RUN_MISMATCH = (
+    "record_result: batch %d of task %s has no bound run %r "
+    "(bound run_id=%s); record_result must repeat the bound "
+    "run_id")
+TASK_RESULT_STATE_INVALID = (
+    "run_state %r is not in the allowed values (%s)")
+TASK_RESULT_STOP_REASON_REQUIRED = (
+    "record_result: run_state \"stopped\" requires a stop_reason "
+    "in (%s); got %r")
+TASK_RESULT_STOP_REASON_NULL_REQUIRED = (
+    "record_result: stop_reason must be None unless run_state is "
+    "\"stopped\" (run_state=%r, stop_reason=%r)")
+TASK_RESULT_SOURCE_INVALID = (
+    "record_result: source %r is not in the allowed values (%s)")
+TASK_RESULT_SOURCE_UNKNOWN_REQUIRED = (
+    "record_result: run_state \"unknown\" requires source "
+    "\"unknown\" (got %r)")
+TASK_RESULT_SOURCE_UNKNOWN_FORBIDDEN = (
+    "record_result: source \"unknown\" is only valid together "
+    "with run_state \"unknown\" (run_state=%r)")
+TASK_RESULT_BLOCKS_TYPE = (
+    "record_result: blocks must be a dict or None, got %s")
+TASK_RESULT_BLOCK_UNKNOWN = (
+    "record_result: blocks key %r does not belong to batch %d's "
+    "blocks (%s)")
+TASK_RESULT_BLOCK_INVALID = (
+    "record_result: blocks[%s] must be a dict with exactly the "
+    "keys (status, gate), status in (%s), and gate in (%s); "
+    "got %r")
+
+# —— 验收（record_validation） ——
+
+# 零 run 拦截（record_validation；op = 入口名）：任务还没有任何绑定
+# run 的批次——实施必须先交给工作流（record_batch、reserve、bind_run），
+# 主会话不得自施验收
 TASK_NO_WORKFLOW_RUN = (
-    "%s: task %s has no workflow run yet; implementation must be "
-    "delegated to a workflow first (compile, CreateWorkflow, then "
-    "`launch <task_id> <run_id>`)")
+    "%s: task %s has no batch with a bound run yet; implementation "
+    "must be delegated to a workflow run first (record_batch, "
+    "reserve, then bind_run)")
+TASK_RECORD_VALIDATION_STATUS_INVALID = (
+    "record_validation: status %r is not in the allowed values (%s)")
+TASK_RECORD_VALIDATION_SUMMARY_INVALID = (
+    "record_validation: summary must be a string or None, got %r")
+TASK_VALIDATION_EVIDENCE_INVALID = (
+    "record_validation: evidence %r is not in the allowed values "
+    "(%s)")
+TASK_VALIDATION_CHECKS_TYPE = (
+    "record_validation: checks must be an array of check dicts or "
+    "None, got %s")
+TASK_VALIDATION_CHECK_INVALID = (
+    "record_validation: checks[%d] must be a dict with exactly the "
+    "keys (command, exit_code, note), a non-empty string command, "
+    "an integer or null exit_code, and a string or null note; "
+    "got %r")
+TASK_VALIDATION_RUN_IN_FLIGHT = (
+    "%s: task %s still has a run in flight (batch %d, run_id=%s, "
+    "state=%r); record its terminal state with record_result "
+    "before validating")
+TASK_VALIDATION_OUT_OF_SCOPE = (
+    "record_validation: %d changed path(s) fall outside the task's "
+    "ownership scopes (%s); a passed validation requires every "
+    "change inside the declared scopes; record \"failed\", extend "
+    "the scopes, or revert the changes")
+
+# —— 终审顺序闸与修复轮上限（v3.2 按事实排序闸） ——
+
+# 终审顺序闸一（先验收后终审）
 TASK_REVIEW_NO_VALIDATION = (
     "record_review: task %s has no validation record yet; "
     "refusing to record the review "
     "(validate before review; run record_validation first)")
-TASK_RECORD_VALIDATION_STATUS_INVALID = (
-    "record_validation: status %r is not in the allowed values (%s)")
-TASK_RECORD_VALIDATION_SUMMARY_INVALID = (
-    "record_validation: summary must be a non-empty string or "
-    "None, got %r")
-TASK_RECORD_VALIDATION_COMMANDS_TYPE = (
-    "record_validation: commands must be an array of strings or "
-    "None, "
-    "got %s")
-TASK_RECORD_VALIDATION_COMMAND_ITEM_EMPTY = (
-    "record_validation: every item of commands must be a "
-    "non-empty string")
-
-# —— 终审顺序闸与修复轮上限（v3；R1 §8 新增上限停泊口径） ——
+TASK_REVIEW_VALIDATION_FAILED = (
+    "record_review: the recorded validation of task %s is %r; "
+    "a review requires a passed validation (re-validate after "
+    "fixing)")
 
 TASK_REVIEW_MAX_FIX_ROUNDS_INVALID = (
     "record_review: max_fix_rounds must be an integer >= 0 "
@@ -262,11 +368,13 @@ TASK_REVIEW_FIX_ROUND_CAP_PARKED = (
     "record_review: fix round cap (%d) reached; the task is parked "
     "in waiting_user for the user")
 TASK_REVIEW_STALE_AFTER_LAUNCH = (
-    "record_review: an implementation run was launched after the "
-    "last validation "
-    "(last workflow_run recorded_at=%s > validation.recorded_at=%s)"
-    "; task %s must finish all implementation runs and re-validate "
-    "before the review")
+    "record_review: batches with runs are missing from the "
+    "validation record or still in flight (batches: %s); task %s "
+    "must finish all implementation runs and re-validate before "
+    "the review")
+TASK_REVIEW_DISPATCH_AGENT_INVALID = (
+    "record_review: dispatch_agent must be a string or None, "
+    "got %r")
 TASK_RECORD_REVIEW_REVIEWER_EMPTY = (
     "record_review: reviewer must be a non-empty string, got %r")
 TASK_RECORD_REVIEW_VERDICT_INVALID = (
@@ -305,8 +413,12 @@ TASK_WAKE_BUDGET_EXHAUSTED = (
     "exhausted (resume.count=%d >= resume.max=%d); move the task "
     "to waiting_user for the user to handle")
 
-# —— worker 模型 pin（v2 面已退役）/ 终态收尾 ——
+# —— 终态收尾 ——
 
+TASK_FINISH_RUN_IN_FLIGHT = (
+    "%s: task %s still has run %r in flight (batch %d, state=%r); "
+    "the host workflow must be stopped and its terminal state "
+    "recorded with record_result before finishing the task")
 TASK_FINISH_POST_COMMIT_MISMATCH = (
     "%s: after the state transaction committed, task %s is in "
     "%r, not the target terminal state %r; refusing to "
@@ -656,6 +768,3 @@ STATE_DISCOVER_NEEDS_MIGRATION = (
 WRITER_GUARD_TASK_ID_INVALID = (
     "writer_guard: task_id must be a non-empty string (supplied "
     "by the caller), got %r")
-WRITER_GUARD_RUN_ID_INVALID = (
-    "writer_guard: workflow_run_id must be None or a non-empty "
-    "string, got %r")

@@ -1,42 +1,46 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.task v3 操作面单元测试。
+"""runtime.task v3.2 公共面单元测试。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_task -v
 
-覆盖：
-    - start_task：成功形状与 task_started 事件；已存在拒绝；options
-      非 dict / 缺 worker_model → TypeError；schema 非法拒绝且零落盘；
-    - record_launch：成功写入 workflow_runs 并持有写者守卫；run_id
-      空 / kind 非法 / resumed_from 非法拒绝；写者守卫被其它任务持
-      有时拒绝且零写入；终态冻结；
-    - record_validation：记录含 recorded_at；词汇 / 形状拒绝；终态
-      冻结；
-    - record_review：无 validation 拒绝；手工缺 recorded_at 的
-      validation 拒绝；验收后又 launch 新 run 时拒绝；再次 validate
-      后放行；fix-first 累加 fix_rounds 且到上限不记录评审并停泊
-      waiting_user（R1 §8）；rethink 归零；ship 不变；round 字段正确；
-      终态冻结；形状拒绝；
-    - arm_wake：成功形状与 wake_armed 事件；manual 模式拒绝；空
-      carrier_id / 空 wake_at 拒绝；
-    - record_wake_resumed：count 递增、waiting_user → active、
-      wake_state 变 "fired"（carrier_id 保留）、事件 payload；预算
-      耗尽拒绝；manual 拒绝；终态冻结；
-    - set_status：active ↔ waiting_user 双向与同态幂等；终态词汇拒
-      绝；迁入 waiting_user 落事件、迁入 active 不落事件；终态迁移
-      拒绝；
-    - complete / fail / cancel：状态迁移、task_finished payload、写
-      锁释放、跨终态拒绝、同终态重放幂等；
-    - load_task：存在返回 dict，不存在返回 None，JSON 损坏抛
-      ValueError。
+覆盖（规格逐项）：
+    - start_task：成功形状（十五键 / repository 基线 / 绝不取预约）与
+      task_started 事件 payload；已存在拒绝（含 pre-3.2 旧账本）；
+      options 恰三键形状闸；validate_state 拒绝且零落盘；脏基线记录；
+    - record_batch：批次形状（恰九键）与 batch_compiled payload；按
+      id 合并块；批号递增；kind / script（绝对正斜杠）/ deps 形状闸
+      与 script 复用拒绝；
+    - reserve → bind_run 顺序强制（未预约不能绑定）；同 run_id 幂等、
+      冲突拒绝、在途不可替换、终态后可替换；reserve 守卫冲突、补偿
+      释放、journal 追加失败时状态已提交且预约一致；mark_submit
+      unknown 保留预约 / rejected 释放；release_reservation 只对未绑
+      定预约有效、可重入 reserve；
+    - record_result：run_id 一致性、词汇闸（state / stop_reason /
+      source / unknown 配对）、blocks 键归属与整体替换；
+    - request_cancel：幂等且不改状态；terminal 拒绝；
+    - record_validation（真实 git 场景）：无 run 拒绝、在途拒绝、越
+      界（含已提交的越界改动）拒绝 passed 而 failed 可记、既有改动豁
+      免、checks / evidence / summary 形状闸；
+    - record_review：failed 拒绝、验收后又有新 run 拒绝、fix-first
+      计数与上限停泊、pending 记 dispatch、round 与事件 payload、终
+      态冻结、形状拒绝；
+    - fail / cancel 在途拒绝、记到终态后成功且 cancel.confirmed_at
+      有值；complete 不加在途闸（判定归 completion.evaluate）；
+    - 派生助手（live_reservation_batches / in_flight_batches /
+      ownership_scopes / merge_blocks）。
 
-全部离线：record_validation / record_review 的 change_id git 现算以
-mock 注入固定值（被测不变式是操作面闸与状态事务，与 change_id 派生
-无关）。adapter 的关联单据落账本根（repo_root 锚定，与 CWD 无关）。
+全部离线：验收的 git 场景用真实临时仓库（git init + config + 初始
+提交，写法参照 tests/test_delivery.py 的 fixture），绝不触碰仓库内
+真实账本；部分失败注入用 unittest.mock 包住 state.update_task_state。
 仅 Python 3 标准库（unittest + tempfile），零第三方依赖。
 """
 
+import os
+import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -45,124 +49,271 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 
-from runtime import journal, messages, state, task, writer_guard  # noqa: E402
+from runtime import journal, state, task, writer_guard  # noqa: E402
 from runtime.durable_io import atomic_write_json  # noqa: E402
-from runtime.workflow import adapter as workflow_adapter  # noqa: E402
+from runtime.work_unit import new_node  # noqa: E402
 
-FIXED_CHANGE_ID = "sha256:" + "0" * 64
-
-# 终态冻结拒绝的辨识锚（messages.TASK_TERMINAL_FROZEN 占位符间的稳
-# 定段，单源派生、不在测试内复刻文案）
-TERMINAL_FROZEN_MARKER = (
-    messages.TASK_TERMINAL_FROZEN.split("%r")[0].split("%s", 2)[-1].strip())
+VALID_MODEL = "account:team-a/GLM-5.3-Flash"
+COMMIT = "0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e"
+TS = "2026-12-17T00:00:00.000+00:00"
 
 
-class TaskCase(unittest.TestCase):
-    """每测试隔离的临时仓库根 + change_id mock。"""
+def run_git(repo, *args):
+    """在 fixture 仓库里执行 git 子命令（测试装置专用，失败即断言错误）。"""
+    proc = subprocess.run(
+        ["git"] + list(args), cwd=str(repo),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        raise AssertionError(
+            "git fixture %s failed (returncode=%d): %s"
+            % (" ".join(args), proc.returncode,
+               proc.stderr.decode("utf-8", errors="replace")))
+    return proc.stdout.decode("utf-8", errors="replace")
+
+
+def valid_policy(**overrides):
+    """构造合法 policy 块（十四键 + sources，overrides 逐键覆盖）。"""
+    policy = {
+        "assure": "standard",
+        "final_review": True,
+        "max_fix_rounds": 2,
+        "max_resumes": 3,
+        "max_parallel_workers": None,
+        "max_gate_attempts": 5,
+        "max_workflow_runs": None,
+        "allow_real_execution": True,
+        "allow_downloads": False,
+        "allow_hpc_submit": False,
+        "git_commit": True,
+        "git_push": False,
+        "git_merge": False,
+        "spec_required": False,
+        "sources": {key: "default" for key in state.POLICY_KEYS},
+    }
+    policy.update(overrides)
+    return policy
+
+
+def valid_roles():
+    """构造合法 roles 块（恰五键）。"""
+    return {
+        "worker_model": VALID_MODEL,
+        "scout_model": None,
+        "reviewer_model": None,
+        "effective": {"worker": VALID_MODEL, "scout": "unknown",
+                      "reviewer": "unknown"},
+        "sources": {"worker": "task", "scout": "default",
+                    "reviewer": "default"},
+    }
+
+
+class TempRepoCase(unittest.TestCase):
+    """提供每测试隔离的临时仓库根 + Windows 安全清理的测试基类。"""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(self._force_cleanup)
         self.repo = self._tmp.name
-        patcher = mock.patch.object(
-            task, "_compute_change_id", lambda st, root: FIXED_CHANGE_ID)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+
+    def _force_cleanup(self):
+        """解除 git 只读对象后清理临时目录（Windows 只读位会导致
+        TemporaryDirectory.cleanup() PermissionError）。"""
+        git_dir = os.path.join(self._tmp.name, ".git")
+        if os.path.isdir(git_dir):
+            for dirpath, _dirnames, filenames in os.walk(git_dir):
+                for name in filenames:
+                    try:
+                        os.chmod(os.path.join(dirpath, name), stat.S_IWRITE)
+                    except OSError:
+                        pass
+        self._tmp.cleanup()
+
+
+GIT_MISSING = shutil.which("git") is None
+
+
+class GitTaskCase(TempRepoCase):
+    """git init + 身份配置 + core.autocrlf=false + 初始提交（含 base.txt）。"""
+
+    def setUp(self):
+        TempRepoCase.setUp(self)
+        if GIT_MISSING:
+            self.skipTest("no git executable; skip git fixture tests")
+        run_git(self.repo, "init")
+        for key, value in (("user.email", "task@example.com"),
+                           ("user.name", "Task Layer"),
+                           ("core.autocrlf", "false")):
+            run_git(self.repo, "config", key, value)
+        self.write("base.txt", b"base content\n")
+        run_git(self.repo, "add", ".")
+        run_git(self.repo, "commit", "-m", "init")
 
     # —— 夹具助手 ——
 
-    def start(self, task_id="t-main", **option_overrides):
-        """正门启动一个 standard 保障级任务。"""
-        options = {"worker_model": "account:team-a/GLM-5.3-Flash"}
-        options.update(option_overrides)
-        return task.start_task(self.repo, task_id, "v3 操作面测试任务", [],
-                               options)
+    def write(self, rel, data):
+        """写入仓库相对路径文件（bytes 内容），父目录自动创建。"""
+        target = Path(self.repo) / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+    def head(self):
+        """当前 HEAD 修订号（测试装置自取，不经被测模块）。"""
+        return run_git(self.repo, "rev-parse", "HEAD").strip()
+
+    def canonical(self):
+        """仓库规范根（测试装置自取）。"""
+        return writer_guard.canonical_root(self.repo)
+
+    def script_for(self, task_id, number):
+        """第 number 批的合法 script（绝对路径正斜杠形式，批间不重复）。"""
+        return (Path(self.repo) / ".glm-conductor"
+                / ("workflow-%s-%d.ts" % (task_id, number))).as_posix()
+
+    def state_bytes(self, task_id):
+        """读取任务 state.json 当前原始字节。"""
+        return state.state_path(self.repo, task_id).read_bytes()
 
     def write_state_bytes(self, payload, task_id):
-        """绕过全部写入口直接落盘原始字节（构造损坏盘面用）。"""
+        """绕过全部写入口直接落盘原始字节（构造损坏 / 旧账本盘面用）。"""
         path = state.state_path(self.repo, task_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(payload)
         return path
-
-    def load_state_bytes(self, task_id):
-        """读取任务 state.json 当前原始字节。"""
-        return state.state_path(self.repo, task_id).read_bytes()
 
     def journal_names(self, task_id="t-main"):
         """任务 journal 全部事件名的有序清单。"""
         return [event.get("event")
                 for event in journal.read_events(self.repo, task_id)]
 
+    def node(self, node_id, deps=()):
+        """构造合法静态节点（经 work_unit.new_node 正门）。"""
+        return new_node(node_id, "实现 %s 节点" % node_id,
+                        depends_on=deps, ownership=("src/%s.py" % node_id,))
 
-# —— 1. start_task ——
+    def start(self, task_id="t-main", blocks=(), **option_overrides):
+        """正门启动一个 standard 保障级任务（options 恰三键）。"""
+        options = {"policy": valid_policy(), "roles": valid_roles(),
+                   "resume": None}
+        options.update(option_overrides)
+        return task.start_task(self.repo, task_id, "v3.2 任务层测试任务",
+                               list(blocks), options)
 
-class TestStartTask(TaskCase):
+    def make_batch(self, task_id="t-main", nodes=("b1",), number=None,
+                   kind="implement", deps=()):
+        """正门登记一个批次（script 由夹具按批号生成）。"""
+        if number is None:
+            st = state.load_state(self.repo, task_id)
+            number = (len(st["batches"]) + 1) if st else 1
+        return task.record_batch(
+            self.repo, task_id, [self.node(n) for n in nodes],
+            self.script_for(task_id, number), kind=kind,
+            depends_on_batches=deps)
+
+    def run_batch(self, task_id="t-main", nodes=("b1",), number=None,
+                  run_id="run-1", run_state="completed", **result_kwargs):
+        """正门走完 reserve → bind_run → record_result 一条龙。"""
+        self.make_batch(task_id, nodes=nodes, number=number)
+        st = task.reserve(self.repo, task_id, number or 1)
+        task.bind_run(self.repo, task_id, number or 1, run_id)
+        task.record_result(self.repo, task_id, number or 1, run_id,
+                           run_state, **result_kwargs)
+        return st
+
+    def validated_task(self, task_id="t-main"):
+        """正门构造「一批已绑定 run 并验收通过」的任务。"""
+        self.run_batch(task_id, run_id="run-1", run_state="completed")
+        return task.record_validation(self.repo, task_id, "passed")
+
+
+class TestStartTask(GitTaskCase):
 
     def test_start_writes_state_and_event(self):
         st = self.start()
+        self.assertEqual(st["schema"], 3)
         self.assertEqual(st["status"], "active")
-        self.assertEqual(st["assure"], "standard")
-        self.assertIs(st["final_review"], True)
-        self.assertEqual(st["worker_model"], "account:team-a/GLM-5.3-Flash")
-        self.assertEqual(st["workflow_runs"], [])
+        self.assertEqual(st["batches"], [])
         self.assertEqual(st["fix_rounds"], 0)
+        self.assertIsNone(st["delivery"])
+        self.assertIsNone(st["validation"])
+        self.assertIsNone(st["review"])
+        self.assertIsNone(st["cancel"])
+        self.assertEqual(sorted(st.keys()), sorted(state._REQUIRED_TOP_KEYS))
+        repository = st["repository"]
+        self.assertEqual(sorted(repository.keys()),
+                         sorted(("root", "branch", "start_head",
+                                 "dirty_at_start", "worktree")))
+        self.assertEqual(repository["root"], self.canonical())
+        self.assertEqual(repository["start_head"], self.head())
+        self.assertEqual(repository["branch"], "master")
+        self.assertEqual(repository["dirty_at_start"], [])
+        self.assertIsNone(repository["worktree"])
+        # 本函数绝不取预约
+        self.assertIsNone(writer_guard.inspect(self.canonical()))
         loaded = state.load_state(self.repo, "t-main")
         self.assertEqual(loaded, st)
         self.assertEqual(self.journal_names(), ["task_started"])
         started = journal.read_events(self.repo, "t-main")[0]
         self.assertEqual(started["assure"], "standard")
         self.assertIs(started["final_review"], True)
-        self.assertEqual(started["worker_model"],
-                         "account:team-a/GLM-5.3-Flash")
+        self.assertEqual(started["worker_model"], VALID_MODEL)
 
-    def test_start_rejects_existing(self):
+    def test_start_rejects_existing_including_pre32(self):
         self.start()
         with self.assertRaises(ValueError):
             self.start()
+        # pre-3.2 旧账本也算已存在（绝不覆盖）
+        self.write_state_bytes(
+            b'{"task_id": "t-legacy", "worker_model": "x"}', "t-legacy")
+        with self.assertRaises(ValueError) as cm:
+            self.start(task_id="t-legacy")
+        self.assertIn("already exists", str(cm.exception))
         # 损坏文件也算已存在（load_state 抛 ValueError）
-        self.write_state_bytes(b'{"task_id": "t-main", broken', "t-main")
+        self.write_state_bytes(b'{"task_id": "t-corrupt", broken', "t-corrupt")
         with self.assertRaises(ValueError):
-            self.start()
+            self.start(task_id="t-corrupt")
 
-    def test_start_options_type_and_worker_model_required(self):
-        for bad_options in (None, "x", 42, ["worker_model"]):
+    def test_start_options_shape(self):
+        for bad_options in (None, "x", 42, ["policy"]):
             with self.assertRaises(TypeError):
                 task.start_task(self.repo, "t-opt", "g", [], bad_options)
-        # options 为 dict 但缺 worker_model → TypeError
+        # 恰三键：缺键 / 多键都拒绝（直接调 start_task，绕过夹具补键）
         with self.assertRaises(TypeError):
-            task.start_task(self.repo, "t-nomodel", "g", [], {})
+            task.start_task(self.repo, "t-opt2", "g", [],
+                            {"policy": valid_policy(),
+                             "roles": valid_roles()})
+        with self.assertRaises(TypeError):
+            task.start_task(self.repo, "t-opt3", "g", [],
+                            {"policy": valid_policy(), "roles": valid_roles(),
+                             "resume": None, "extra": 1})
+        # policy / roles 必须 dict；resume 必须 dict 或 None
+        with self.assertRaises(TypeError):
+            self.start(task_id="t-opt4", policy="nope")
+        with self.assertRaises(TypeError):
+            self.start(task_id="t-opt5", resume="nope")
 
-    def test_start_schema_invalid_rejected_zero_disk_writes(self):
+    def test_start_invalid_state_rejected_zero_disk(self):
+        bad_policy = valid_policy(final_review="yes")
+        with self.assertRaises(ValueError):
+            self.start(task_id="t-bad", policy=bad_policy)
+        self.assertIsNone(state.load_state(self.repo, "t-bad"))
+        # blocks 非 list → new_task_state TypeError（零落盘）
+
+    def test_start_invalid_state_blocks_typeerror(self):
         # blocks 非 list → new_task_state TypeError（零落盘）
         with self.assertRaises(TypeError):
-            task.start_task(self.repo, "t-bad", "g", "not-a-list",
-                            {"worker_model": "a/b"})
-        self.assertIsNone(state.load_state(self.repo, "t-bad"))
-        # assure 词汇非法 → validate 拒绝且零落盘
-        with self.assertRaises(ValueError):
-            self.start(task_id="t-bad2", assure="high")
+            task.start_task(self.repo, "t-bad2", "g", "not-a-list",
+                            {"policy": valid_policy(),
+                             "roles": valid_roles(), "resume": None})
         self.assertIsNone(state.load_state(self.repo, "t-bad2"))
 
-    def test_start_passes_resume_option(self):
-        st = self.start(task_id="t-resume-opt",
-                        resume={"mode": "auto", "max": 3})
-        self.assertEqual(st["resume"]["mode"], "auto")
-        self.assertEqual(st["resume"]["max"], 3)
-        st = self.start(task_id="t-resume-opt2", resume=None)
-        self.assertEqual(st["resume"]["mode"], "manual")
-
-    def test_start_flags_and_strict_cross_constraint(self):
-        st = self.start(task_id="t-flags", final_review=False)
-        self.assertIs(st["final_review"], False)
-        # v3 P1-C：auto_approve_workflow 不再是任务字段（options 中的
-        # 同名项不再被读取）
-        self.assertNotIn("auto_approve_workflow", st)
-        # strict + final_review=False → validate 拒绝（交叉约束）
-        with self.assertRaises(ValueError):
-            self.start(task_id="t-strict-bad", assure="strict",
-                       final_review=False)
-        self.assertIsNone(state.load_state(self.repo, "t-strict-bad"))
+    def test_start_records_dirty_baseline(self):
+        self.write("dirty.txt", b"pre-existing\n")
+        st = self.start()
+        paths = [fact["path"] for fact in st["repository"]["dirty_at_start"]]
+        self.assertIn("dirty.txt", paths)
+        layers = set(fact["layer"]
+                     for fact in st["repository"]["dirty_at_start"])
+        self.assertEqual(layers, {"untracked"})
 
     def test_start_lock_recheck_concurrent_create(self):
         """锁内复核：外部预检读到空盘、锁内读到并发写入的盘面即拒绝。"""
@@ -172,10 +323,12 @@ class TestStartTask(TaskCase):
         def spy_load(repo_root, tid):
             calls["n"] += 1
             if calls["n"] == 1:
-                # 外部预检（返回 None），此刻并发创建者抢先直接落盘
                 racer = state.new_task_state(
-                    tid, "并发", repository_root=self.repo,
-                    worker_model="account:x/m")
+                    tid, "concurrent", repository={
+                        "root": self.repo, "branch": "main",
+                        "start_head": COMMIT, "dirty_at_start": [],
+                        "worktree": None},
+                    policy=valid_policy(), roles=valid_roles())
                 atomic_write_json(
                     state.state_path(repo_root, tid), racer,
                     sort_keys=False)
@@ -188,261 +341,751 @@ class TestStartTask(TaskCase):
         self.assertIsNotNone(state.load_state(self.repo, "t-race"))
 
 
-# —— 2. record_launch ——
+class TestRecordBatch(GitTaskCase):
 
-class TestRecordLaunch(TaskCase):
-
-    def test_launch_writes_run_and_acquires_guard(self):
+    def test_record_batch_shape_and_event(self):
         self.start()
-        new_state = task.record_launch(self.repo, "t-main", "run-1")
-        self.assertEqual(len(new_state["workflow_runs"]), 1)
-        entry = new_state["workflow_runs"][0]
-        self.assertEqual(entry["run_id"], "run-1")
-        self.assertEqual(entry["kind"], "implement")
-        self.assertIsNone(entry["resumed_from"])
-        self.assertIsInstance(entry["recorded_at"], str)
-        self.assertTrue(entry["recorded_at"])
-        holder = writer_guard.inspect(self.repo)
-        self.assertEqual(holder["task_id"], "t-main")
-        self.assertEqual(holder["workflow_run_id"], "run-1")
+        st = self.make_batch()
+        batch = st["batches"][0]
+        self.assertEqual(batch["batch"], 1)
+        self.assertEqual(batch["kind"], "implement")
+        self.assertEqual(batch["blocks"], ["b1"])
+        self.assertEqual(batch["script"], self.script_for("t-main", 1))
+        self.assertTrue(batch["compiled_at"])
+        self.assertEqual(batch["depends_on_batches"], [])
+        self.assertEqual(batch["reservation"], "none")
+        self.assertEqual(batch["submit"], "not_submitted")
+        self.assertIsNone(batch["run"])
         self.assertEqual(self.journal_names(),
-                         ["task_started", "workflow_started"])
+                         ["task_started", "batch_compiled"])
         event = journal.read_events(self.repo, "t-main")[1]
-        self.assertEqual(event["workflow_run_id"], "run-1")
-        kind = "kind"
-        self.assertEqual(event[kind], "implement")
-        self.assertIsNone(event["resumed_from"])
-        # adapter 关联单据落账本根
-        record = workflow_adapter.load_run("t-main", repo_root=self.repo)
-        self.assertEqual(record["workflow_run_id"], "run-1")
+        self.assertEqual(event["batch"], 1)
+        self.assertEqual(event["blocks"], ["b1"])
+        self.assertEqual(event["kind"], "implement")
 
-    def test_launch_shape_rejections_zero_writes(self):
+    def test_record_batch_merges_blocks_and_increments_number(self):
         self.start()
-        for run_id in ("", None, 42):
-            with self.assertRaises(ValueError):
-                task.record_launch(self.repo, "t-main", run_id)
-        for bad_kind in ("deploy", "", None):
-            with self.assertRaises(ValueError):
-                task.record_launch(self.repo, "t-main", "r9", kind=bad_kind)
-        for bad_resumed in ("", 42):
-            with self.assertRaises(ValueError):
-                task.record_launch(self.repo, "t-main", "r9",
-                                   resumed_from=bad_resumed)
-        # 全部拒绝后零写入
-        st = state.load_state(self.repo, "t-main")
-        self.assertEqual(st["workflow_runs"], [])
+        self.make_batch(nodes=("b1",))
+        st = self.make_batch(nodes=("b1", "b2"))
+        batch = st["batches"][1]
+        self.assertEqual(batch["batch"], 2)
+        self.assertEqual(batch["blocks"], ["b1", "b2"])
+        ids = [node["id"] for node in st["blocks"]]
+        self.assertEqual(ids, ["b1", "b2"])
+        # 同 id 替换：节点内容换成第二次登记的版本
+        self.assertEqual(st["blocks"][0]["objective"],
+                         self.node("b1")["objective"])
+
+    def test_record_batch_shape_rejections(self):
+        self.start()
+        before = self.state_bytes("t-main")
+        with self.assertRaises(ValueError):
+            self.make_batch(kind="deploy")
+        with self.assertRaises(ValueError):
+            task.record_batch(self.repo, "t-main", [self.node("b9")],
+                              "rel/script.ts")
+        with self.assertRaises(ValueError):
+            task.record_batch(self.repo, "t-main", [self.node("b9")],
+                              self.script_for("t-main", 9).replace("/", "\\"))
+        with self.assertRaises(ValueError):
+            task.record_batch(self.repo, "t-main", "not-a-list",
+                              self.script_for("t-main", 9))
+        with self.assertRaises(ValueError):
+            task.record_batch(self.repo, "t-main", [self.node("b9")],
+                              self.script_for("t-main", 9),
+                              depends_on_batches=["1"])
+        with self.assertRaises(ValueError):
+            task.record_batch(self.repo, "t-main", ["no-id-dict"],
+                              self.script_for("t-main", 9))
+        with self.assertRaises(ValueError):
+            self.make_batch(nodes=("b9",), deps=("ghost",))
+        # 全部拒绝后零写入、零事件
+        self.assertEqual(self.state_bytes("t-main"), before)
         self.assertEqual(self.journal_names(), ["task_started"])
 
-    def test_launch_guard_conflict_zero_writes(self):
+    def test_record_batch_dep_bounds_rejected(self):
+        self.start()
+        self.make_batch(nodes=("b1",))
+        before = self.state_bytes("t-main")
+        for bad_deps in ((0,), (True,), (2,), ("1",)):
+            with self.assertRaises(ValueError):
+                self.make_batch(nodes=("b9",), deps=bad_deps)
+        self.assertEqual(self.state_bytes("t-main"), before)
+
+    def test_record_batch_script_reuse_rejected(self):
+        self.start()
+        script = self.script_for("t-main", 1)
+        self.make_batch(nodes=("b1",))
+        before = self.state_bytes("t-main")
+        with self.assertRaises(ValueError) as cm:
+            task.record_batch(self.repo, "t-main", [self.node("b2")], script)
+        self.assertIn("already the script of batch 1", str(cm.exception))
+        self.assertEqual(self.state_bytes("t-main"), before)
+
+    def test_record_batch_missing_task_and_terminal(self):
+        with self.assertRaises(ValueError):
+            self.make_batch(task_id="ghost")
+        self.start(task_id="t-term")
+        task.complete(self.repo, "t-term")
+        with self.assertRaises(ValueError) as cm:
+            self.make_batch(task_id="t-term")
+        self.assertIn("terminal state", str(cm.exception))
+
+
+class TestReserve(GitTaskCase):
+
+    def test_reserve_sets_reserved_and_holds_guard(self):
+        self.start()
+        self.make_batch()
+        st = task.reserve(self.repo, "t-main", 1)
+        self.assertEqual(st["batches"][0]["reservation"], "reserved")
+        self.assertEqual(
+            [b["batch"] for b in task.live_reservation_batches(st)], [1])
+        holder = writer_guard.inspect(self.canonical())
+        self.assertEqual(holder["task_id"], "t-main")
+        self.assertEqual(sorted(holder.keys()),
+                         sorted(writer_guard.RECORD_FIELDS))
+        self.assertEqual(self.journal_names(),
+                         ["task_started", "batch_compiled",
+                          "batch_reserved"])
+        event = journal.read_events(self.repo, "t-main")[2]
+        self.assertEqual(event["batch"], 1)
+
+    def test_reserve_idempotent(self):
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        created_at = writer_guard.inspect(self.canonical())["created_at"]
+        st = task.reserve(self.repo, "t-main", 1)
+        self.assertEqual(st["batches"][0]["reservation"], "reserved")
+        self.assertEqual(
+            writer_guard.inspect(self.canonical())["created_at"], created_at)
+        # 幂等重放不落新事件
+        self.assertEqual(self.journal_names().count("batch_reserved"), 1)
+
+    def test_reserve_already_bound_rejected(self):
+        self.start()
+        self.run_batch(run_id="run-1", run_state="completed")
+        with self.assertRaises(ValueError) as cm:
+            task.reserve(self.repo, "t-main", 1)
+        self.assertIn("already has a bound run", str(cm.exception))
+
+    def test_reserve_live_reservation_conflict(self):
+        self.start()
+        self.make_batch(nodes=("b1",))     # batch 1
+        self.make_batch(nodes=("b2",))     # batch 2
+        task.reserve(self.repo, "t-main", 1)
+        before = self.state_bytes("t-main")
+        with self.assertRaises(ValueError) as cm:
+            task.reserve(self.repo, "t-main", 2)
+        self.assertIn("while batch 1 holds", str(cm.exception))
+        self.assertEqual(self.state_bytes("t-main"), before)
+
+    def test_reserve_guard_conflict_zero_writes(self):
         self.start("t-main")
         self.start("t-other")
-        outcome = writer_guard.acquire(self.repo, "t-other",
-                                       workflow_run_id="other-run")
-        self.assertTrue(outcome["ok"])
-        before = self.load_state_bytes("t-main")
+        self.make_batch(task_id="t-main")
+        self.make_batch(task_id="t-other")
+        writer_guard.acquire(self.canonical(), "t-other")
+        before = self.state_bytes("t-main")
+        guard_before = writer_guard.inspect(self.canonical())
         with self.assertRaises(ValueError) as cm:
-            task.record_launch(self.repo, "t-main", "run-9")
-        self.assertIn("t-other", str(cm.exception))
-        self.assertEqual(self.load_state_bytes("t-main"), before)
-        self.assertEqual(len(state.load_state(self.repo, "t-main")
-                             ["workflow_runs"]), 0)
-        # 守卫释放（还原夹具）
-        writer_guard.release(self.repo, "t-other")
+            task.reserve(self.repo, "t-main", 1)
+        self.assertIn("held by task t-other", str(cm.exception))
+        self.assertEqual(self.state_bytes("t-main"), before)
+        self.assertEqual(writer_guard.inspect(self.canonical()), guard_before)
+        writer_guard.release(self.canonical(), "t-other")
 
-    def test_launch_terminal_freeze(self):
+    def test_reserve_compensation_releases_guard(self):
+        """部分失败：锁内复核抛错（mock 包住 state.update_task_state）→
+        预约被补偿释放（writer_guard.inspect 为 None）。"""
         self.start()
-        task.complete(self.repo, "t-main")
-        with self.assertRaises(ValueError) as cm:
-            task.record_launch(self.repo, "t-main", "run-9")
-        self.assertIn(TERMINAL_FROZEN_MARKER, str(cm.exception))
-
-    def test_launch_missing_task(self):
-        with self.assertRaises(ValueError):
-            task.record_launch(self.repo, "ghost", "run-1")
-
-
-# —— 3. record_validation / record_review ——
-
-class TestRecordValidation(TaskCase):
-
-    def test_validation_record_contains_recorded_at(self):
-        self.start()
-        # 零 run 拦截（S1 §2）之后：验收记账必须先有一次实施 run
-        task.record_launch(self.repo, "t-main", "run-1")
-        st = task.record_validation(self.repo, "t-main", "passed",
-                                    summary="ok",
-                                    commands=["python3 -m unittest"])
-        validation = st["validation"]
-        self.assertEqual(validation["status"], "passed")
-        self.assertEqual(validation["change_id"], FIXED_CHANGE_ID)
-        self.assertEqual(validation["summary"], "ok")
-        self.assertEqual(validation["commands"],
-                         ["python3 -m unittest"])
-        self.assertIsInstance(validation["recorded_at"], str)
-        self.assertTrue(validation["recorded_at"])
-        self.assertEqual(self.journal_names(),
-                         ["task_started", "workflow_started",
-                          "validation_recorded"])
-
-    def test_validation_status_vocabulary(self):
-        self.start()
-        for bad in ("skipped", "", None):
+        self.make_batch()
+        with mock.patch.object(state, "update_task_state",
+                               side_effect=ValueError("boom")):
             with self.assertRaises(ValueError):
-                task.record_validation(self.repo, "t-main", bad)
+                task.reserve(self.repo, "t-main", 1)
+        # 本次是新取得（prior 非本任务）→ 补偿释放
+        self.assertIsNone(writer_guard.inspect(self.canonical()))
         st = state.load_state(self.repo, "t-main")
-        self.assertIsNone(st["validation"]["status"])
-        # 拒绝后零写入、零事件
-        self.assertEqual(self.journal_names(), ["task_started"])
+        self.assertEqual(st["batches"][0]["reservation"], "none")
 
-    def test_validation_terminal_freeze_and_missing(self):
+    def test_reserve_journal_failure_state_consistent(self):
+        """journal 追加失败时状态已提交且预约与状态一致。"""
         self.start()
+        self.make_batch()
+        with mock.patch.object(journal, "append_event",
+                               side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                task.reserve(self.repo, "t-main", 1)
+        st = state.load_state(self.repo, "t-main")
+        self.assertEqual(st["batches"][0]["reservation"], "reserved")
+        self.assertEqual(
+            writer_guard.inspect(self.canonical())["task_id"], "t-main")
+        # 还原夹具：journal 正常，补一笔释放（保持其它测试隔离）
+        journal.append_event(self.repo, "t-main",
+                             {"event": "batch_reserved", "batch": 1})
+        task.release_reservation(self.repo, "t-main", 1)
+
+    def test_reserve_missing_task_batch_and_terminal(self):
+        with self.assertRaises(ValueError):
+            task.reserve(self.repo, "ghost", 1)
+        self.start(task_id="t-term")
+        self.make_batch(task_id="t-term")
+        task.complete(self.repo, "t-term")
+        with self.assertRaises(ValueError) as cm:
+            task.reserve(self.repo, "t-term", 1)
+        self.assertIn("terminal state", str(cm.exception))
+        with self.assertRaises(ValueError):
+            task.reserve(self.repo, "t-main", 99)
+        with self.assertRaises(ValueError):
+            task.reserve(self.repo, "t-main", 0)
+        with self.assertRaises(ValueError):
+            task.reserve(self.repo, "t-main", "1")
+
+    def test_release_reservation_releases_batch_and_guard(self):
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        st = task.release_reservation(self.repo, "t-main", 1)
+        self.assertEqual(st["batches"][0]["reservation"], "released")
+        self.assertIsNone(writer_guard.inspect(self.canonical()))
+        event = journal.tail_events(self.repo, "t-main",
+                                    event="batch_reserved")[-1]
+        self.assertEqual(event["batch"], 1)
+        self.assertIs(event["released"], True)
+
+    def test_release_preconditions(self):
+        self.start()
+        self.make_batch()
+        # 未预约的批次不能释放
+        with self.assertRaises(ValueError) as cm:
+            task.release_reservation(self.repo, "t-main", 1)
+        self.assertIn("must be a reserved batch", str(cm.exception))
+        # 释放后可再次 reserve（任务保持可重试）
+        task.reserve(self.repo, "t-main", 1)
+        task.release_reservation(self.repo, "t-main", 1)
+        task.reserve(self.repo, "t-main", 1)
+        # 已绑定 run 的预约不能这样释放
+        task.bind_run(self.repo, "t-main", 1, "run-1")
+        with self.assertRaises(ValueError) as cm2:
+            task.release_reservation(self.repo, "t-main", 1)
+        self.assertIn("must be a reserved batch", str(cm2.exception))
+        # 收尾：记到终态并取消（释放守卫，还原夹具）
+        task.record_result(self.repo, "t-main", 1, "run-1", "completed")
+        task.cancel(self.repo, "t-main")
+
+    def test_mark_submit_unknown_keeps_reservation(self):
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        st = task.mark_submit(self.repo, "t-main", 1, "unknown")
+        batch = st["batches"][0]
+        self.assertEqual(batch["submit"], "unknown")
+        self.assertEqual(batch["reservation"], "reserved")
+        self.assertIsNotNone(writer_guard.inspect(self.canonical()))
+        event = journal.tail_events(self.repo, "t-main",
+                                    event="batch_reserved")[-1]
+        self.assertEqual(event["submit"], "unknown")
+
+    def test_mark_submit_rejected_releases(self):
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        st = task.mark_submit(self.repo, "t-main", 1, "rejected")
+        batch = st["batches"][0]
+        self.assertEqual(batch["submit"], "rejected")
+        self.assertEqual(batch["reservation"], "released")
+        self.assertIsNone(writer_guard.inspect(self.canonical()))
+
+    def test_mark_submit_shape_gates(self):
+        self.start()
+        self.make_batch()
+        for bad in ("accepted", "not_submitted", "", None):
+            with self.assertRaises(ValueError):
+                task.mark_submit(self.repo, "t-main", 1, bad)
+        # 非 reserved 批次上 mark_submit 也拒绝
+        with self.assertRaises(ValueError):
+            task.mark_submit(self.repo, "t-main", 1, "unknown")
+
+
+
+class TestBindRun(GitTaskCase):
+
+    def test_bind_requires_reservation(self):
+        self.start()
+        self.make_batch()
+        before = self.state_bytes("t-main")
+        with self.assertRaises(ValueError) as cm:
+            task.bind_run(self.repo, "t-main", 1, "run-1")
+        self.assertIn("without a reservation", str(cm.exception))
+        self.assertIn("reserve", str(cm.exception))
+        self.assertEqual(self.state_bytes("t-main"), before)
+        self.assertEqual(self.journal_names(),
+                         ["task_started", "batch_compiled"])
+
+    def test_bind_run_success_shape_and_event(self):
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        st = task.bind_run(self.repo, "t-main", 1, "run-1")
+        batch = st["batches"][0]
+        self.assertEqual(batch["submit"], "accepted")
+        run = batch["run"]
+        self.assertEqual(sorted(run.keys()),
+                         sorted(("run_id", "bound_at", "state",
+                                 "stop_reason", "source", "observed_at",
+                                 "blocks")))
+        self.assertEqual(run["run_id"], "run-1")
+        self.assertEqual(run["state"], "running")
+        self.assertIsNone(run["stop_reason"])
+        self.assertEqual(run["source"], "agent_attested")
+        self.assertEqual(run["blocks"], {})
+        self.assertEqual(self.journal_names()[-1], "run_bound")
+        event = journal.tail_events(self.repo, "t-main",
+                                    event="run_bound")[0]
+        self.assertEqual(event["batch"], 1)
+        self.assertEqual(event["run_id"], "run-1")
+
+    def test_bind_run_idempotent(self):
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        first = task.bind_run(self.repo, "t-main", 1, "run-1")
+        bound_at = first["batches"][0]["run"]["bound_at"]
+        second = task.bind_run(self.repo, "t-main", 1, "run-1")
+        self.assertEqual(second["batches"][0]["run"]["bound_at"], bound_at)
+        # 幂等重放不落新事件
+        self.assertEqual(self.journal_names().count("run_bound"), 1)
+
+    def test_bind_run_id_conflict_across_batches(self):
+        self.start()
+        self.run_batch(nodes=("b1",), run_id="run-1",
+                       run_state="completed")
+        self.make_batch(nodes=("b2",), number=2)
+        task.reserve(self.repo, "t-main", 2)
+        with self.assertRaises(ValueError) as cm:
+            task.bind_run(self.repo, "t-main", 2, "run-1")
+        self.assertIn("already bound to batch 1", str(cm.exception))
+
+    def test_bind_in_flight_replacement_gates(self):
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        task.bind_run(self.repo, "t-main", 1, "run-1")
+        before = self.state_bytes("t-main")
+        # 在途 run 不可替换
+        with self.assertRaises(ValueError) as cm:
+            task.bind_run(self.repo, "t-main", 1, "run-1b")
+        self.assertIn("in flight", str(cm.exception))
+        self.assertEqual(self.state_bytes("t-main"), before)
+        # 记到终态后可替换（AmendWorkflow 修订情形）
+        task.record_result(self.repo, "t-main", 1, "run-1", "stopped",
+                           stop_reason="user")
+        st = task.bind_run(self.repo, "t-main", 1, "run-1b")
+        run = st["batches"][0]["run"]
+        self.assertEqual(run["run_id"], "run-1b")
+        self.assertEqual(run["state"], "running")
+
+    def test_bind_run_shape_and_missing_gates(self):
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        for bad_run_id in ("", None, 42):
+            with self.assertRaises(ValueError):
+                task.bind_run(self.repo, "t-main", 1, bad_run_id)
+        with self.assertRaises(ValueError):
+            task.bind_run(self.repo, "t-main", 99, "run-9")
+        with self.assertRaises(ValueError):
+            task.bind_run(self.repo, "t-main", True, "run-9")
         task.complete(self.repo, "t-main")
+        writer_guard.release(self.canonical(), "t-main")
+
+    def test_bind_run_terminal_freeze(self):
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        task.complete(self.repo, "t-main")
+        writer_guard.release(self.canonical(), "t-main")
+        with self.assertRaises(ValueError) as cm:
+            task.bind_run(self.repo, "t-main", 1, "run-9")
+        self.assertIn("terminal state", str(cm.exception))
+
+
+class TestRecordResult(GitTaskCase):
+
+    def setUp(self):
+        GitTaskCase.setUp(self)
+        # 公共前置：一批已绑定 run-1（在途）
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        task.bind_run(self.repo, "t-main", 1, "run-1")
+
+    def test_record_result_updates_facts_and_event(self):
+        blocks = {"b1": {"status": "complete", "gate": "passed"}}
+        st = task.record_result(self.repo, "t-main", 1, "run-1",
+                                "completed", source="host_observed",
+                                blocks=blocks)
+        run = st["batches"][0]["run"]
+        self.assertEqual(run["state"], "completed")
+        self.assertEqual(run["source"], "host_observed")
+        self.assertIsNone(run["stop_reason"])
+        self.assertEqual(run["blocks"], blocks)
+        event = journal.tail_events(self.repo, "t-main",
+                                    event="run_recorded")[0]
+        self.assertEqual(event["state"], "completed")
+        self.assertEqual(event["source"], "host_observed")
+        self.assertEqual(event["stop_reason"], None)
+        # 在途清零后验收放行
+        task.record_validation(self.repo, "t-main", "passed")
+
+    def test_record_result_run_mismatch(self):
+        for wrong in ("run-x",):
+            with self.assertRaises(ValueError) as cm:
+                task.record_result(self.repo, "t-main", 1, wrong,
+                                   "completed")
+            self.assertIn("no bound run", str(cm.exception))
+        with self.assertRaises(ValueError):
+            task.record_result(self.repo, "t-main", 2, "run-1", "completed")
+
+    def test_record_result_vocabulary_gates(self):
+        with self.assertRaises(ValueError):
+            task.record_result(self.repo, "t-main", 1, "run-1", "done")
+        with self.assertRaises(ValueError):
+            task.record_result(self.repo, "t-main", 1, "run-1", "stopped")
+        with self.assertRaises(ValueError):
+            task.record_result(self.repo, "t-main", 1, "run-1", "running",
+                               stop_reason="user")
+        with self.assertRaises(ValueError):
+            task.record_result(self.repo, "t-main", 1, "run-1", "completed",
+                               source="magic")
+        with self.assertRaises(ValueError):
+            task.record_result(self.repo, "t-main", 1, "run-1", "unknown",
+                               source="host_observed")
+        with self.assertRaises(ValueError):
+            task.record_result(self.repo, "t-main", 1, "run-1", "completed",
+                               source="unknown")
+        st = state.load_state(self.repo, "t-main")
+        self.assertEqual(st["batches"][0]["run"]["state"], "running")
+
+    def test_record_result_blocks_gates_and_replace(self):
+        blocks = {"b1": {"status": "complete", "gate": "passed"}}
+        st = task.record_result(self.repo, "t-main", 1, "run-1",
+                                "completed", blocks=blocks)
+        # 未知键拒绝
+        with self.assertRaises(ValueError) as cm:
+            task.record_result(self.repo, "t-main", 1, "run-1", "running",
+                               blocks={"ghost": {"status": "complete",
+                                                 "gate": "passed"}})
+        self.assertIn("does not belong to batch 1", str(cm.exception))
+        # 形状 / 词汇拒绝
+        for bad in ({"b1": {"status": "complete"}},
+                    {"b1": {"status": "done", "gate": "passed"}},
+                    {"b1": {"status": "complete", "gate": "maybe"}},
+                    {"b1": "complete"}):
+            with self.assertRaises(ValueError):
+
+                task.record_result(self.repo, "t-main", 1, "run-1",
+                                   "completed", blocks=bad)
+        # 给出即整体替换（旧键消失）
+        replaced = {"b1": {"status": "partial", "gate": "failed"}}
+        st = task.record_result(self.repo, "t-main", 1, "run-1", "running",
+                                blocks=replaced)
+        self.assertEqual(st["batches"][0]["run"]["blocks"], replaced)
+        task.record_result(self.repo, "t-main", 1, "run-1", "completed")
+        task.record_validation(self.repo, "t-main", "passed")
+
+
+class TestRequestCancel(GitTaskCase):
+
+    def test_request_cancel_records_and_idempotent(self):
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        outcome = task.request_cancel(self.repo, "t-main")
+        st = outcome["state"]
+        self.assertEqual(st["status"], "active")
+        self.assertEqual(st["cancel"]["confirmed_at"], None)
+        self.assertTrue(st["cancel"]["requested_at"])
+        self.assertEqual(
+            [b["batch"] for b in outcome["in_flight"]], [])
+        self.assertEqual(self.journal_names()[-1], "cancel_requested")
+        # 幂等：第二次不改 requested_at、不落新事件
+        requested_at = st["cancel"]["requested_at"]
+        outcome2 = task.request_cancel(self.repo, "t-main")
+        self.assertEqual(outcome2["state"]["cancel"]["requested_at"],
+                         requested_at)
+        self.assertEqual(self.journal_names().count("cancel_requested"), 1)
+
+    def test_request_cancel_reports_in_flight(self):
+        self.start()
+        self.run_batch(run_id="run-1", run_state="running")
+        outcome = task.request_cancel(self.repo, "t-main")
+        self.assertEqual([b["batch"] for b in outcome["in_flight"]], [1])
+        st = state.load_state(self.repo, "t-main")
+        self.assertEqual(st["status"], "active")
+        task.record_result(self.repo, "t-main", 1, "run-1", "completed")
+        task.cancel(self.repo, "t-main")
+
+    def test_request_cancel_terminal_rejected(self):
+        self.start(task_id="t-term")
+        task.complete(self.repo, "t-term")
+        with self.assertRaises(ValueError):
+            task.request_cancel(self.repo, "t-term")
+
+
+class TestRecordValidation(GitTaskCase):
+
+    def test_validation_requires_run(self):
+        self.start()
+        self.make_batch()
+        before = self.state_bytes("t-main")
         with self.assertRaises(ValueError) as cm:
             task.record_validation(self.repo, "t-main", "passed")
-        self.assertIn(TERMINAL_FROZEN_MARKER, str(cm.exception))
+        self.assertIn("no batch with a bound run", str(cm.exception))
+        self.assertEqual(self.state_bytes("t-main"), before)
+        self.assertEqual(self.journal_names(),
+                         ["task_started", "batch_compiled"])
+
+    def test_validation_in_flight_rejected(self):
+        self.start()
+        self.run_batch(run_id="run-1", run_state="running")
+        before = self.state_bytes("t-main")
+        with self.assertRaises(ValueError) as cm:
+            task.record_validation(self.repo, "t-main", "passed")
+        self.assertIn("still has a run in flight", str(cm.exception))
+        self.assertIn("run-1", str(cm.exception))
+        self.assertEqual(self.state_bytes("t-main"), before)
+
+    def test_validation_passed_with_in_scope_change(self):
+        self.start()
+        self.run_batch(run_id="run-1", run_state="completed")
+        self.write("src/b1.py", b"print('b1')\n")
+        st = task.record_validation(self.repo, "t-main", "passed",
+                                    checks=[{"command": "python3 -m unittest",
+                                             "exit_code": 0, "note": None}],
+                                    summary="ok")
+        validation = st["validation"]
+        self.assertEqual(sorted(validation.keys()),
+                         sorted(("status", "delivery", "checks", "evidence",
+                                 "batches", "summary", "recorded_at")))
+        self.assertEqual(validation["status"], "passed")
+        self.assertEqual(validation["batches"], [1])
+        self.assertEqual(validation["evidence"], "run")
+        self.assertEqual(validation["summary"], "ok")
+        # delivery = 一次真实观测
+        self.assertIn("head", validation["delivery"])
+        self.assertTrue(validation["delivery"]["observed_at"])
+        # 顶层 delivery 同步为同一份观测
+        self.assertEqual(st["delivery"], validation["delivery"])
+        event = journal.tail_events(self.repo, "t-main",
+                                    event="validation_recorded")[0]
+        self.assertEqual(event["status"], "passed")
+        self.assertEqual(event["batches"], [1])
+        self.assertEqual(event["evidence"], "run")
+
+    def test_validation_out_of_scope_rejected_for_passed(self):
+        self.start()
+        self.run_batch(run_id="run-1", run_state="completed")
+        self.write("rogue.txt", b"out of scope\n")
+        before = self.state_bytes("t-main")
+        with self.assertRaises(ValueError) as cm:
+            task.record_validation(self.repo, "t-main", "passed")
+        self.assertIn("outside the task's ownership scopes", str(cm.exception))
+        self.assertIn("rogue.txt", str(cm.exception))
+        self.assertEqual(self.state_bytes("t-main"), before)
+        # failed 不受范围检查阻挡
+        st = task.record_validation(self.repo, "t-main", "failed",
+                                    evidence="not_run")
+        self.assertEqual(st["validation"]["status"], "failed")
+        self.assertEqual(st["validation"]["evidence"], "not_run")
+
+    def test_validation_committed_out_of_scope_rejected(self):
+        self.start()
+        self.run_batch(run_id="run-1", run_state="completed")
+        self.write("rogue.txt", b"committed rogue\n")
+        run_git(self.repo, "add", ".")
+        run_git(self.repo, "commit", "-m", "rogue")
+        with self.assertRaises(ValueError) as cm:
+            task.record_validation(self.repo, "t-main", "passed")
+        self.assertIn("rogue.txt", str(cm.exception))
+
+    def test_validation_dirty_baseline_exempt(self):
+        self.write("rogue.txt", b"pre-existing rogue\n")
+        self.start()
+        self.run_batch(run_id="run-1", run_state="completed")
+        # 既有改动保持原样 → pre_existing 豁免 → passed 放行
+        st = task.record_validation(self.repo, "t-main", "passed")
+        self.assertEqual(st["validation"]["status"], "passed")
+
+    def test_validation_dirty_baseline_change_not_exempt(self):
+        self.write("rogue.txt", b"pre-existing rogue\n")
+        self.start()
+        self.run_batch(run_id="run-1", run_state="completed")
+        # 既有改动在启动后被修改 → 不再豁免 → out_of_scope → passed 拒绝
+        self.write("rogue.txt", b"changed after start\n")
+        with self.assertRaises(ValueError) as cm:
+            task.record_validation(self.repo, "t-main", "passed")
+        self.assertIn("rogue.txt", str(cm.exception))
+
+    def test_validation_shape_gates(self):
+        self.start()
+        self.run_batch(run_id="run-1", run_state="completed")
+        before = self.state_bytes("t-main")
+        with self.assertRaises(ValueError):
+            task.record_validation(self.repo, "t-main", "skipped")
+        with self.assertRaises(ValueError):
+            task.record_validation(self.repo, "t-main", "passed",
+                                   evidence="magic")
+        with self.assertRaises(ValueError):
+            task.record_validation(self.repo, "t-main", "passed",
+                                   checks="not-a-list")
+        for bad_checks in (
+                [{"command": "", "exit_code": 0, "note": None}],
+                [{"command": "ls", "exit_code": True, "note": None}],
+                [{"command": "ls", "exit_code": 0, "note": 1}],
+                [{"command": "ls", "exit_code": 0}],
+                [{"command": "ls", "exit_code": 0, "note": None, "extra": 1}],
+        ):
+            with self.assertRaises(ValueError):
+                task.record_validation(self.repo, "t-main", "passed",
+                                       checks=bad_checks)
+        self.assertEqual(self.state_bytes("t-main"), before)
+
+    def test_validation_terminal_and_missing(self):
+        self.start(task_id="t-term")
+        self.run_batch(task_id="t-term", run_id="run-1",
+                       run_state="completed")
+        task.complete(self.repo, "t-term")
+        with self.assertRaises(ValueError) as cm:
+            task.record_validation(self.repo, "t-term", "passed")
+        self.assertIn("terminal state", str(cm.exception))
         with self.assertRaises(ValueError):
             task.record_validation(self.repo, "ghost", "passed")
 
-    def test_validation_zero_run_rejected(self):
-        """零 run 任务的验收记账被拒（S1 §2）：实施必须先交给工作流。"""
+
+class TestRecordReview(GitTaskCase):
+
+    def test_review_requires_passed_validation(self):
         self.start()
-        before = self.load_state_bytes("t-main")
+        self.make_batch()
+        # 无验收记录 → 顺序闸一
         with self.assertRaises(ValueError) as cm:
-            task.record_validation(self.repo, "t-main", "passed")
-        self.assertIn("no workflow run", str(cm.exception))
-        self.assertIn("workflow", str(cm.exception))
-        # 拒绝后零写入、零事件
-        self.assertEqual(self.load_state_bytes("t-main"), before)
-        self.assertEqual(self.journal_names(), ["task_started"])
-        # 检查序：词汇外 status 仍在零 run 检查之前拒绝
+            task.record_review(self.repo, "t-main", "glm-reviewer", "ship")
+        self.assertIn("no validation record", str(cm.exception))
+        # 验收 failed → 顺序闸一 b
+        self.run_batch(run_id="run-1", run_state="completed")
+        task.record_validation(self.repo, "t-main", "failed",
+                               evidence="not_run")
         with self.assertRaises(ValueError) as cm2:
-            task.record_validation(self.repo, "t-main", "skipped")
-        self.assertIn("allowed values", str(cm2.exception))
+            task.record_review(
+                self.repo, "t-main", "glm-reviewer", "ship")
+        self.assertIn("requires a passed validation", str(cm2.exception))
 
-
-# —— 3b. record_review ——
-class TestRecordReview(TaskCase):
-
-    def _validated_task(self):
-        """正门构造「已 launch + 已 validate」任务（零 run 拦截之后验收
-        必须先有一次实施 run）。"""
+    def test_review_stale_after_new_run(self):
         self.start()
-        task.record_launch(self.repo, "t-main", "run-1")
-        task.record_validation(self.repo, "t-main", "passed")
-
-    def test_review_requires_validation(self):
-        self.start()
-        with self.assertRaises(ValueError):
-            task.record_review(self.repo, "t-main", "glm-reviewer", "ship")
-        st = state.load_state(self.repo, "t-main")
-        self.assertIsNone(st["review"]["verdict"])
-        self.assertEqual(self.journal_names(), ["task_started"])
-
-    def test_review_requires_complete_validation_record(self):
-        """手工缺 recorded_at 的 validation（账本漂移盘面）→ 闸一拒绝。"""
-        self.start()
-        st = state.load_state(self.repo, "t-main")
-        st["validation"] = {"status": "passed",
-                            "change_id": FIXED_CHANGE_ID,
-                            "summary": None, "commands": None,
-                            "recorded_at": ""}
-        # 账本漂移盘面绕过校验直写（save_state 会拒绝该形状）
-        atomic_write_json(state.state_path(self.repo, "t-main"), st,
-                          sort_keys=False)
-        with self.assertRaises(ValueError):
-            task.record_review(self.repo, "t-main", "glm-reviewer", "ship")
-
-    def test_review_rejects_launch_after_validation(self):
-        """验收后又 launch 新 run 时拒绝；再次 validate 后放行。"""
-        self.start()
-        task.record_launch(self.repo, "t-main", "run-1")
-        task.record_validation(self.repo, "t-main", "passed")
-        task.record_launch(self.repo, "t-main", "run-2")
+        self.validated_task()
+        # 验收后又有新 run（在途）→ 顺序闸二（点名批次）
+        self.make_batch(nodes=("b2",), number=2)
+        task.reserve(self.repo, "t-main", 2)
+        task.bind_run(self.repo, "t-main", 2, "run-2")
         with self.assertRaises(ValueError) as cm:
             task.record_review(self.repo, "t-main", "glm-reviewer", "ship")
-        self.assertIn("launched after the last validation",
+        self.assertIn("missing from the validation record or still in",
                       str(cm.exception))
+        self.assertIn("2", str(cm.exception))
+        # 记到终态后仍拒绝：带 run 但不在 validation.batches 里
+        task.record_result(self.repo, "t-main", 2, "run-2", "completed")
+        with self.assertRaises(ValueError) as cm2:
+            task.record_review(self.repo, "t-main", "glm-reviewer", "ship")
+        self.assertIn("missing from the validation record or still in",
+                      str(cm2.exception))
+        # 重新验收（batches=[1,2]）后放行
         task.record_validation(self.repo, "t-main", "passed")
         st = task.record_review(self.repo, "t-main", "glm-reviewer", "ship")
         self.assertEqual(st["review"]["verdict"], "ship")
 
-    def test_review_fix_first_accumulates_and_cap(self):
+    def test_review_fix_first_counting_and_cap_park(self):
         self.start()
-        task.record_launch(self.repo, "t-main", "run-1")
-        task.record_validation(self.repo, "t-main", "passed")
+        self.validated_task()
         s1 = task.record_review(self.repo, "t-main", "glm-reviewer",
                                 "fix-first", max_fix_rounds=2)
         self.assertEqual(s1["fix_rounds"], 1)
         self.assertEqual(s1["review"]["round"], 0)
-        # ship 不改变 fix_rounds
+        # ship 不变
         s2 = task.record_review(self.repo, "t-main", "glm-reviewer", "ship")
         self.assertEqual(s2["fix_rounds"], 1)
+        # 重新验收后 fix-first 加一
+        task.record_validation(self.repo, "t-main", "passed")
         s3 = task.record_review(self.repo, "t-main", "glm-reviewer",
                                 "fix-first", max_fix_rounds=2)
         self.assertEqual(s3["fix_rounds"], 2)
-        # fix_rounds=2 时 max=2 上限命中（2+1 > 2）：不记录评审，任务
-        # 停泊 waiting_user（R1 §8）
-        st = state.load_state(self.repo, "t-main")
-        review_before = st["review"]
-        with self.assertRaises(ValueError) as cap_cm:
+        # 上限命中：不记录评审，任务停泊 waiting_user
+        task.record_validation(self.repo, "t-main", "passed")
+        with self.assertRaises(ValueError) as cm:
             task.record_review(self.repo, "t-main", "glm-reviewer",
                                "fix-first", max_fix_rounds=2)
-        self.assertIn("fix round cap (2) reached", str(cap_cm.exception))
-        self.assertIn("parked in waiting_user", str(cap_cm.exception))
+        self.assertIn("fix round cap (2) reached", str(cm.exception))
+        self.assertIn("parked in waiting_user", str(cm.exception))
         st = state.load_state(self.repo, "t-main")
         self.assertEqual(st["status"], "waiting_user")
         self.assertEqual(st["fix_rounds"], 2)
-        self.assertEqual(st["review"], review_before)
         # 停泊恰好落一次 waiting_user 事件
         self.assertEqual(self.journal_names().count("waiting_user"), 1)
-        # max_fix_rounds 形状拒绝
-        for bad in (-1, True, "2", None):
-            with self.assertRaises(ValueError):
-                task.record_review(self.repo, "t-main", "r", "ship",
-                                   max_fix_rounds=bad)
 
-    def test_review_rethink_resets_fix_rounds(self):
+    def test_review_pending_dispatch_and_shape(self):
         self.start()
-        task.record_launch(self.repo, "t-main", "run-1")
-        task.record_validation(self.repo, "t-main", "passed")
-        s1 = task.record_review(self.repo, "t-main", "glm-reviewer",
-                                "fix-first")
-        self.assertEqual(s1["fix_rounds"], 1)
+        self.validated_task()
+        st = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                "pending", dispatch_agent="agent-7")
+        review = st["review"]
+        self.assertEqual(sorted(review.keys()),
+                         sorted(("reviewer", "verdict", "delivery",
+                                 "findings", "round", "dispatch",
+                                 "recorded_at")))
+        self.assertEqual(review["verdict"], "pending")
+        self.assertIsNone(review["findings"])
+        self.assertEqual(review["round"], 0)
+        self.assertEqual(review["dispatch"],
+                         {"agent_id": "agent-7", "state": "dispatched"})
+        self.assertEqual(st["fix_rounds"], 0)
+        self.assertEqual(st["status"], "active")
+        # pending + findings 拒绝
+        with self.assertRaises(ValueError) as cm:
+            task.record_review(self.repo, "t-main", "glm-reviewer",
+                               "pending", findings="no findings on pending")
+        self.assertIn("records no findings", str(cm.exception))
+        # ship 覆盖 pending；dispatch.state 回 none
+        st2 = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                 "ship")
+        self.assertEqual(st2["review"]["dispatch"]["state"], "none")
+        self.assertIsNone(st2["review"]["findings"])
+        # delivery 是验收观测的深拷贝（与 validation.delivery 同值）
+        self.assertEqual(st2["review"]["delivery"],
+                         st2["validation"]["delivery"])
+        # 顶层 delivery 不动
+        self.assertEqual(st2["delivery"], st2["validation"]["delivery"])
+
+    def test_review_round_and_event_payload(self):
+        self.start()
+        self.validated_task()
+        task.record_review(self.repo, "t-main", "glm-reviewer",
+                           "fix-first")
         task.record_validation(self.repo, "t-main", "passed")
         s2 = task.record_review(self.repo, "t-main", "glm-reviewer",
                                 "rethink")
         self.assertEqual(s2["fix_rounds"], 0)
-        self.assertEqual(s2["review"]["verdict"], "rethink")
-        # round = 裁决前已有的 fix_rounds
-        self.assertEqual(s2["review"]["round"], 1)
-
-    def test_review_round_field_and_event_payload(self):
-        self.start()
-        task.record_launch(self.repo, "t-main", "run-1")
-        task.record_validation(self.repo, "t-main", "passed")
-        s1 = task.record_review(self.repo, "t-main", "glm-reviewer",
-                                "fix-first")
-        self.assertEqual(s1["review"]["round"], 0)
-        task.record_validation(self.repo, "t-main", "passed")
-        s2 = task.record_review(self.repo, "t-main", "glm-reviewer",
-                                "fix-first")
         self.assertEqual(s2["review"]["round"], 1)
         review_events = journal.tail_events(self.repo, "t-main",
                                             event="review_recorded")
         self.assertEqual([e["round"] for e in review_events], [0, 1])
         self.assertEqual(review_events[0]["reviewer"], "glm-reviewer")
         self.assertEqual(review_events[0]["verdict"], "fix-first")
-        self.assertEqual(review_events[0]["change_id"], FIXED_CHANGE_ID)
 
-    def test_review_terminal_freeze(self):
-        self._validated_task()
-        task.complete(self.repo, "t-main")
-        with self.assertRaises(ValueError) as cm:
-            task.record_review(self.repo, "t-main", "glm-reviewer", "ship")
-        self.assertIn(TERMINAL_FROZEN_MARKER, str(cm.exception))
-
-    def test_review_shape_rejections(self):
-        self._validated_task()
+    def test_review_shape_gates(self):
+        self.start()
+        self.validated_task()
         for reviewer in ("", None, 42):
             with self.assertRaises(ValueError):
                 task.record_review(self.repo, "t-main", reviewer, "ship")
@@ -453,110 +1096,110 @@ class TestRecordReview(TaskCase):
             with self.assertRaises(ValueError):
                 task.record_review(self.repo, "t-main", "r", "ship",
                                    findings=bad_findings)
+        for bad in (-1, True, "2", None):
+            with self.assertRaises(ValueError):
+                task.record_review(self.repo, "t-main", "r", "ship",
+                                   max_fix_rounds=bad)
+        with self.assertRaises(ValueError):
+            task.record_review(self.repo, "t-main", "r", "ship",
+                               dispatch_agent=42)
         st = state.load_state(self.repo, "t-main")
-        self.assertIsNone(st["review"]["verdict"])
+        self.assertEqual(st["review"], None)
 
-    def test_review_pending_records_without_changing_fix_rounds(self):
-        """pending（终审进行中）只登记事实（S1 §1）：记录块五键齐备、
-        findings 恒 None、round 取当前 fix_rounds；fix_rounds 不变、
-        状态不停泊；落 review_recorded 事件；随后的 ship 覆盖此记录。"""
-        self._validated_task()
-        st = task.record_review(self.repo, "t-main", "glm-reviewer",
-                                "pending")
-        review = st["review"]
-        self.assertEqual(review["verdict"], "pending")
-        self.assertEqual(review["reviewer"], "glm-reviewer")
-        self.assertEqual(review["change_id"], FIXED_CHANGE_ID)
-        self.assertIsNone(review["findings"])
-        self.assertEqual(review["round"], 0)
-        self.assertEqual(st["fix_rounds"], 0)
-        self.assertEqual(st["status"], "active")
-        self.assertEqual(self.journal_names()[-1], "review_recorded")
+    def test_review_terminal_freeze(self):
+        self.start()
+        self.validated_task()
+        task.complete(self.repo, "t-main")
+        with self.assertRaises(ValueError) as cm:
+            task.record_review(self.repo, "t-main", "glm-reviewer", "ship")
+        self.assertIn("terminal state", str(cm.exception))
+
+
+class TestFinish(GitTaskCase):
+
+    def test_fail_cancel_in_flight_rejected(self):
+        self.start()
+        self.run_batch(run_id="run-1", run_state="running")
+        before = self.state_bytes("t-main")
+        for finisher, name in ((task.fail, "fail"), (task.cancel, "cancel")):
+            with self.assertRaises(ValueError) as cm:
+                finisher(self.repo, "t-main")
+            self.assertIn("run-1", str(cm.exception))
+            self.assertIn("batch 1", str(cm.exception))
+            self.assertIn("record_result", str(cm.exception))
+            self.assertIn(name, str(cm.exception))
+        self.assertEqual(self.state_bytes("t-main"), before)
+        # 记到终态后放行
+        task.record_result(self.repo, "t-main", 1, "run-1", "completed")
+        st = task.cancel(self.repo, "t-main")
+        self.assertEqual(st["status"], "cancelled")
+
+    def test_cancel_sets_confirmed_at(self):
+        self.start(task_id="t-c1")
+        self.make_batch(task_id="t-c1")
+        task.reserve(self.repo, "t-c1", 1)
+        task.request_cancel(self.repo, "t-c1")
+        st = task.cancel(self.repo, "t-c1")
+        self.assertEqual(st["status"], "cancelled")
+        self.assertTrue(st["cancel"]["requested_at"])
+        self.assertTrue(st["cancel"]["confirmed_at"])
+        self.assertEqual(self.journal_names("t-c1")[-1], "task_finished")
+        event = journal.tail_events(self.repo, "t-c1",
+                                    event="task_finished")[0]
+        self.assertEqual(event["outcome"], "cancelled")
+        self.assertEqual(event["from"], "active")
+        # 写者守卫已释放
+        self.assertIsNone(writer_guard.inspect(self.canonical()))
+
+    def test_cancel_without_request_creates_block(self):
+        self.start(task_id="t-c2")
+        task.cancel(self.repo, "t-c2")
+        st = state.load_state(self.repo, "t-c2")
+        self.assertTrue(st["cancel"]["requested_at"])
+        self.assertTrue(st["cancel"]["confirmed_at"])
+
+    def test_fail_terminal_path(self):
+        self.start(task_id="t-fail")
+        self.run_batch(task_id="t-fail", run_id="run-1",
+                       run_state="completed")
+        st = task.fail(self.repo, "t-fail")
+        self.assertEqual(st["status"], "failed")
+        self.assertIsNone(writer_guard.inspect(self.canonical()))
+
+    def test_complete_has_no_in_flight_gate(self):
+        """complete 不加在途闸（判定归 completion.evaluate）；迁移 +
+        事件 + 守卫释放。"""
+        self.start()
+        self.run_batch(run_id="run-1", run_state="running")
+        st = task.complete(self.repo, "t-main")
+        self.assertEqual(st["status"], "completed")
+        self.assertEqual(self.journal_names()[-1], "task_finished")
         event = journal.tail_events(self.repo, "t-main",
-                                    event="review_recorded")[0]
-        self.assertEqual(event["verdict"], "pending")
-        self.assertEqual(event["round"], 0)
-        # 随后的 ship 再调用覆盖 pending 记录（fix_rounds 仍不变）
-        st2 = task.record_review(self.repo, "t-main", "glm-reviewer",
-                                 "ship")
-        self.assertEqual(st2["review"]["verdict"], "ship")
-        self.assertEqual(st2["fix_rounds"], 0)
+                                    event="task_finished")[0]
+        self.assertEqual(event["outcome"], "completed")
+        self.assertEqual(event["from"], "active")
+        self.assertIsNone(writer_guard.inspect(self.canonical()))
 
-    def test_review_pending_rejects_findings(self):
-        """pending + findings → ValueError（发现归最终裁决）。"""
-        self._validated_task()
-        before = self.load_state_bytes("t-main")
-        with self.assertRaises(ValueError) as cm:
-            task.record_review(self.repo, "t-main", "glm-reviewer",
-                               "pending", findings="some findings")
-        self.assertIn("pending", str(cm.exception))
-        self.assertEqual(self.load_state_bytes("t-main"), before)
+    def test_cross_terminal_rejected_and_replay_idempotent(self):
+        self.start(task_id="t-cross")
+        task.complete(self.repo, "t-cross")
+        for finisher in (task.fail, task.cancel):
+            with self.assertRaises(ValueError):
+                finisher(self.repo, "t-cross")
+        # 同终态重放幂等成功
+        st = task.complete(self.repo, "t-cross")
+        self.assertEqual(st["status"], "completed")
+        before = self.state_bytes("t-cross")
+        again = task.complete(self.repo, "t-cross")
+        self.assertEqual(again["status"], "completed")
+        self.assertEqual(self.state_bytes("t-cross"), before)
 
-    def test_review_pending_ordering_gates_still_apply(self):
-        """pending 走同样的两道顺序闸：无验收记录拒绝；验收后又
-        launch 新 run 拒绝。"""
-        self.start()
-        task.record_launch(self.repo, "t-main", "run-1")
+    def test_finish_missing_task(self):
         with self.assertRaises(ValueError):
-            task.record_review(self.repo, "t-main", "glm-reviewer",
-                               "pending")
-        task.record_validation(self.repo, "t-main", "passed")
-        task.record_launch(self.repo, "t-main", "run-2")
-        with self.assertRaises(ValueError):
-            task.record_review(self.repo, "t-main", "glm-reviewer",
-                               "pending")
-
-    def test_review_pending_does_not_trigger_cap_park(self):
-        """修复轮上限只对 fix-first 生效：pending 不停泊、不触上限。"""
-        self._validated_task()
-        s1 = task.record_review(self.repo, "t-main", "glm-reviewer",
-                                "fix-first", max_fix_rounds=1)
-        self.assertEqual(s1["fix_rounds"], 1)
-        # fix_rounds=1：下一次 fix-first 命中上限（1+1 > 1）→ 停泊
-        with self.assertRaises(ValueError) as cm:
-            task.record_review(self.repo, "t-main", "glm-reviewer",
-                               "fix-first", max_fix_rounds=1)
-        self.assertIn("fix round cap", str(cm.exception))
-        self.assertEqual(
-            state.load_state(self.repo, "t-main")["status"],
-            "waiting_user")
-        # pending 不受上限影响：回 active 后照常登记、不停泊
-        task.set_status(self.repo, "t-main", "active")
-        st = task.record_review(self.repo, "t-main", "glm-reviewer",
-                                "pending", max_fix_rounds=1)
-        self.assertEqual(st["status"], "active")
-        self.assertEqual(st["review"]["verdict"], "pending")
-        self.assertEqual(st["fix_rounds"], 1)
-
-    def test_review_zero_run_rejected(self):
-        """零 run 任务的终审记账被拒（S1 §2）；检查序：顺序闸在零 run
-        检查之前——无验收记录时先拒顺序闸一。"""
-        self.start()
-        with self.assertRaises(ValueError) as cm:
-            task.record_review(self.repo, "t-main", "r", "ship")
-        self.assertIn("no validation record", str(cm.exception))
-        # 已验收（validation 完整记录经状态事务直写）但零 run → 零 run
-        # 拦截拒绝
-        def _mutate(current):
-            current["validation"] = {
-                "status": "passed",
-                "change_id": FIXED_CHANGE_ID,
-                "summary": None,
-                "commands": None,
-                "recorded_at": "2026-01-01T00:00:00+00:00",
-            }
-            return current
-        state.update_task_state(self.repo, "t-main", _mutate)
-        with self.assertRaises(ValueError) as cm2:
-            task.record_review(self.repo, "t-main", "r", "ship")
-        self.assertIn("no workflow run", str(cm2.exception))
-        # 拒绝后零写入、零事件
-        self.assertEqual(self.journal_names(), ["task_started"])
+            task.complete(self.repo, "ghost")
 
 
-# —— 4. arm_wake / record_wake_resumed ——
-
-class TestArmWake(TaskCase):
+class TestWakeAndStatus(GitTaskCase):
 
     def test_arm_wake_success_shape_and_event(self):
         self.start(task_id="t-auto", resume={"mode": "auto", "max": 2})
@@ -565,85 +1208,61 @@ class TestArmWake(TaskCase):
         block = st["resume"]
         self.assertEqual(block["carrier_id"], "carrier-bg-1")
         self.assertEqual(block["wake_at"], "2026-01-02T00:00:00+00:00")
-        self.assertIsInstance(block["armed_at"], str)
         self.assertTrue(block["armed_at"])
         self.assertEqual(block["wake_state"], "armed")
-        self.assertEqual(self.journal_names("t-auto"),
-                         ["task_started", "wake_armed"])
-        event = journal.read_events(self.repo, "t-auto")[1]
+        self.assertEqual(self.journal_names("t-auto")[-1], "wake_armed")
+        event = journal.tail_events(self.repo, "t-auto",
+                                    event="wake_armed")[0]
         self.assertEqual(event["carrier_id"], "carrier-bg-1")
-        self.assertEqual(event["wake_at"], "2026-01-02T00:00:00+00:00")
         self.assertEqual(event["count"], 0)
 
-    def test_arm_wake_manual_rejected(self):
+    def test_arm_wake_gates(self):
         self.start(task_id="t-manual")
         with self.assertRaises(ValueError) as cm:
             task.arm_wake(self.repo, "t-manual", "carrier-bg", "w")
         self.assertIn('resume.mode "auto"', str(cm.exception))
-
-    def test_arm_wake_waiting_user_rejected(self):
-        """waiting_user 任务拒绝武装（v3.1 q1 §2）：等用户期间不给计
-        时器——错误消息指引先 `wake <task_id> --resume`；拒绝后状态与
-        resume 块零写入。"""
         self.start(task_id="t-auto", resume={"mode": "auto", "max": 2})
         task.set_status(self.repo, "t-auto", "waiting_user")
-        before = self.load_state_bytes("t-auto")
-        with self.assertRaises(ValueError) as cm:
+        with self.assertRaises(ValueError) as cm2:
             task.arm_wake(self.repo, "t-auto", "carrier-bg", "w")
-        message = str(cm.exception)
-        self.assertIn("waiting_user", message)
-        self.assertIn("--resume", message)
-        self.assertEqual(self.load_state_bytes("t-auto"), before)
-
-    def test_arm_wake_empty_id_and_wake_at_rejected(self):
+        self.assertIn("waiting_user", str(cm2.exception))
         for carrier_id in ("", None, 42):
             with self.assertRaises(ValueError):
                 task.arm_wake(self.repo, "t-x", carrier_id, "w")
         for wake_at in ("", None, 42):
             with self.assertRaises(ValueError):
                 task.arm_wake(self.repo, "t-x", "a", wake_at)
-
-    def test_arm_wake_missing_task(self):
         with self.assertRaises(ValueError):
             task.arm_wake(self.repo, "ghost", "a", "w")
 
-
-class TestRecordWakeResumed(TaskCase):
-
-    def test_wake_resume_counts_and_transitions(self):
+    def test_record_wake_resumed_budget_and_transitions(self):
         self.start(task_id="t-auto", resume={"mode": "auto", "max": 2})
         task.arm_wake(self.repo, "t-auto", "carrier-bg-1", "w")
         task.set_status(self.repo, "t-auto", "waiting_user")
         st = task.record_wake_resumed(self.repo, "t-auto")
         self.assertEqual(st["resume"]["count"], 1)
         self.assertEqual(st["resume"]["wake_state"], "fired")
-        # carrier_id 保留供追溯
         self.assertEqual(st["resume"]["carrier_id"], "carrier-bg-1")
         self.assertEqual(st["status"], "active")
         names = self.journal_names("t-auto")
-        self.assertEqual(names, ["task_started", "wake_armed", "waiting_user",
-                                 "wake_resumed"])
-        resumed_events = journal.tail_events(self.repo, "t-auto",
-                                             event="wake_resumed")
-        self.assertEqual(resumed_events[0]["count"], 1)
-        self.assertEqual(resumed_events[0]["max"], 2)
-        # 第二次唤醒（预算还剩 1）合法
-        st = task.record_wake_resumed(self.repo, "t-auto")
-        self.assertEqual(st["resume"]["count"], 2)
-        # 预算耗尽拒绝（count=2 >= max=2）
+        self.assertEqual(names, ["task_started", "wake_armed",
+                                 "waiting_user", "wake_resumed"])
+        resumed = journal.tail_events(self.repo, "t-auto",
+                                      event="wake_resumed")[0]
+        self.assertEqual(resumed["count"], 1)
+        self.assertEqual(resumed["max"], 2)
+        # 预算耗尽拒绝
+        task.record_wake_resumed(self.repo, "t-auto")
         with self.assertRaises(ValueError) as cm:
             task.record_wake_resumed(self.repo, "t-auto")
         self.assertIn("budget", str(cm.exception))
-        # 拒绝后计数不变
-        st = state.load_state(self.repo, "t-auto")
-        self.assertEqual(st["resume"]["count"], 2)
+        self.assertEqual(
+            state.load_state(self.repo, "t-auto")["resume"]["count"], 2)
 
-    def test_wake_resume_manual_rejected(self):
+    def test_record_wake_resumed_gates(self):
         self.start(task_id="t-manual")
         with self.assertRaises(ValueError):
             task.record_wake_resumed(self.repo, "t-manual")
-
-    def test_wake_resume_terminal_freeze_and_missing(self):
         self.start(task_id="t-term")
         task.complete(self.repo, "t-term")
         with self.assertRaises(ValueError):
@@ -651,134 +1270,115 @@ class TestRecordWakeResumed(TaskCase):
         with self.assertRaises(ValueError):
             task.record_wake_resumed(self.repo, "ghost")
 
-
-# —— 5. set_status ——
-
-class TestSetStatus(TaskCase):
-
-    def test_active_to_waiting_and_back(self):
-        self.start()
-        st = task.set_status(self.repo, "t-main", "waiting_user")
+    def test_set_status_matrix_and_events(self):
+        self.start(task_id="t-st")
+        st = task.set_status(self.repo, "t-st", "waiting_user")
         self.assertEqual(st["status"], "waiting_user")
-        st = task.set_status(self.repo, "t-main", "active")
+        st = task.set_status(self.repo, "t-st", "active")
         self.assertEqual(st["status"], "active")
         # 迁入 waiting_user 落事件、迁回 active 不落事件
-        self.assertEqual(self.journal_names(),
+        self.assertEqual(self.journal_names("t-st"),
                          ["task_started", "waiting_user"])
-
-    def test_same_state_idempotent_no_event(self):
-        self.start()
-        task.set_status(self.repo, "t-main", "waiting_user")
-        names_after_first = self.journal_names()
-        st = task.set_status(self.repo, "t-main", "waiting_user")
-        self.assertEqual(st["status"], "waiting_user")
-        self.assertEqual(self.journal_names(), names_after_first)
-        # active→active 同态重放亦不落事件
-        st = task.set_status(self.repo, "t-main", "active")
-        self.assertEqual(st["status"], "active")
-        self.assertEqual(self.journal_names(), names_after_first)
-
-    def test_terminal_vocabulary_rejected(self):
-        self.start()
+        # 同态幂等重放不落事件
+        task.set_status(self.repo, "t-st", "active")
+        task.set_status(self.repo, "t-st", "waiting_user")
+        task.set_status(self.repo, "t-st", "waiting_user")
+        # 再迁一次 waiting_user 恰好新增一次事件；同态重放与转 active 不落事件
+        self.assertEqual(self.journal_names("t-st").count("waiting_user"), 2)
+        self.assertEqual(self.journal_names("t-st").count("active"), 0)
+        # 词汇外拒绝；终态迁移拒绝
         for bad in ("completed", "cancelled", "failed", "waiting_quota",
                     "blocked", "", None):
             with self.assertRaises(ValueError):
-                task.set_status(self.repo, "t-main", bad)
-
-    def test_terminal_migration_rejected(self):
-        self.start(task_id="t-term")
-        task.complete(self.repo, "t-term")
+                task.set_status(self.repo, "t-st", bad)
+        task.complete(self.repo, "t-st")
         with self.assertRaises(ValueError):
-            task.set_status(self.repo, "t-term", "active")
+            task.set_status(self.repo, "t-st", "active")
 
-    def test_waiting_user_clears_armed_wake_state(self):
-        # R1 §3：目标 waiting_user 时事务内清掉计时中的载体
-        #（armed → none；carrier_id 保留供追溯）
+    def test_set_status_clears_armed_wake(self):
         self.start(task_id="t-auto", resume={"mode": "auto", "max": 2})
         task.arm_wake(self.repo, "t-auto", "carrier-bg-1", "w")
         st = task.set_status(self.repo, "t-auto", "waiting_user")
-        self.assertEqual(st["status"], "waiting_user")
         self.assertEqual(st["resume"]["wake_state"], "none")
         self.assertEqual(st["resume"]["carrier_id"], "carrier-bg-1")
-        # 其它目标状态不受影响：等用户期间不武装（v3.1 q1 §2），先转
-        # 回 active 再武装；此后同态转 active 不被误清
+        # 其它目标状态不受影响：回 active 后再武装，同态转 active 不被误清
         task.set_status(self.repo, "t-auto", "active")
         task.arm_wake(self.repo, "t-auto", "carrier-bg-2", "w2")
         st = task.set_status(self.repo, "t-auto", "active")
         self.assertEqual(st["resume"]["wake_state"], "armed")
 
 
-# —— 6. complete / fail / cancel ——
+class TestDerivedHelpers(unittest.TestCase):
+    """派生助手：纯 dict 单元测试（无仓库 / 无 git）。"""
 
-class TestFinish(TaskCase):
+    def test_live_reservation_batches(self):
+        st = {"batches": [
+            {"batch": 1, "reservation": "reserved", "run": None},
+            {"batch": 2, "reservation": "reserved",
+             "run": {"state": "running"}},
+            {"batch": 3, "reservation": "reserved",
+             "run": {"state": "completed"}},
+            {"batch": 4, "reservation": "released", "run": None},
+        ]}
+        self.assertEqual(
+            [b["batch"] for b in task.live_reservation_batches(st)],
+            [1, 2])
+        self.assertEqual(task.live_reservation_batches({}), [])
+        self.assertEqual(task.live_reservation_batches(None), [])
 
-    def test_complete_transition_event_and_guard_release(self):
-        self.start()
-        task.record_launch(self.repo, "t-main", "run-1")
-        self.assertIsNotNone(writer_guard.inspect(self.repo))
-        st = task.complete(self.repo, "t-main")
-        self.assertEqual(st["status"], "completed")
-        self.assertEqual(self.journal_names(),
-                         ["task_started", "workflow_started",
-                          "task_finished"])
-        event = journal.read_events(self.repo, "t-main")[2]
-        self.assertEqual(event["outcome"], "completed")
-        self.assertEqual(event["from"], "active")
-        self.assertIsNone(writer_guard.inspect(self.repo))
+    def test_in_flight_batches(self):
+        st = {"batches": [
+            {"batch": 1, "run": {"state": "running"}},
+            {"batch": 2, "run": {"state": "completed"}},
+            {"batch": 3, "run": {"state": "unknown"}},
+            {"batch": 4, "run": None},
+            {"batch": 5, "run": {"state": "errored"}},
+            {"batch": 6, "run": {"state": "stopped"}},
+        ]}
+        self.assertEqual(
+            [b["batch"] for b in task.in_flight_batches(st)], [1, 3])
+        self.assertEqual(task.in_flight_batches({}), [])
 
-    def test_fail_and_cancel_paths(self):
-        self.start(task_id="t-fail")
-        st = task.fail(self.repo, "t-fail")
-        self.assertEqual(st["status"], "failed")
-        self.start(task_id="t-cancel")
-        st = task.cancel(self.repo, "t-cancel")
-        self.assertEqual(st["status"], "cancelled")
+    def test_ownership_scopes(self):
+        st = {"blocks": [
+            {"id": "a", "ownership": ["src/a/**", "src/shared.py"]},
+            {"id": "b", "ownership": ["src/shared.py"]},
+            {"id": "c", "ownership": []},
+            {"id": "d", "ownership": "not-a-list"},
+            "not-a-dict",
+        ]}
+        self.assertEqual(task.ownership_scopes(st),
+                         ["src/a/**", "src/shared.py"])
+        self.assertEqual(task.ownership_scopes({}), [])
+        self.assertEqual(task.ownership_scopes(None), [])
 
-    def test_finish_payload_from_waiting_user(self):
-        self.start(task_id="t-wait")
-        task.set_status(self.repo, "t-wait", "waiting_user")
-        st = task.cancel(self.repo, "t-wait")
-        self.assertEqual(st["status"], "cancelled")
-        event = journal.tail_events(self.repo, "t-wait",
-                                    event="task_finished")[0]
-        self.assertEqual(event["outcome"], "cancelled")
-        self.assertEqual(event["from"], "waiting_user")
-
-    def test_cross_terminal_rejected(self):
-        self.start(task_id="t-cross")
-        task.complete(self.repo, "t-cross")
-        # 跨终态迁移一律拒绝
-        for finisher in (task.fail, task.cancel):
-            with self.assertRaises(ValueError):
-                finisher(self.repo, "t-cross")
-        # 同终态重放幂等成功
-        st = task.complete(self.repo, "t-cross")
-        self.assertEqual(st["status"], "completed")
-
-    def test_terminal_replay_idempotent(self):
-        self.start(task_id="t-replay")
-        first = task.complete(self.repo, "t-replay")
-        self.assertEqual(first["status"], "completed")
-        before = self.load_state_bytes("t-replay")
-        second = task.complete(self.repo, "t-replay")
-        self.assertEqual(second["status"], "completed")
-        self.assertEqual(self.load_state_bytes("t-replay"), before)
-
-    def test_finish_missing_task(self):
+    def test_merge_blocks(self):
+        existing = [{"id": "a", "v": 1}, {"id": "b", "v": 2}]
+        merged = task.merge_blocks(existing, [{"id": "b", "v": 3},
+                                              {"id": "c", "v": 4}])
+        self.assertEqual(merged, [{"id": "a", "v": 1}, {"id": "b", "v": 3},
+                                  {"id": "c", "v": 4}])
+        # 入参不被改动
+        self.assertEqual(existing, [{"id": "a", "v": 1},
+                                    {"id": "b", "v": 2}])
+        # 非 list / 条目缺 id / 非 dict 条目 → ValueError
         with self.assertRaises(ValueError):
-            task.complete(self.repo, "ghost")
+            task.merge_blocks([], "not-a-list")
+        with self.assertRaises(ValueError):
+            task.merge_blocks([], [{"objective": "no id"}])
+        with self.assertRaises(ValueError):
+            task.merge_blocks([], ["junk"])
 
 
-# —— 7. load_task ——
-
-class TestLoadTask(TaskCase):
+class TestLoadTask(GitTaskCase):
 
     def test_load_task_contract(self):
         self.assertIsNone(task.load_task(self.repo, "ghost"))
         st = self.start()
         loaded = task.load_task(self.repo, "t-main")
         self.assertEqual(loaded, st)
-        self.write_state_bytes(b'{"task_id": "t-corrupt", broken', "t-corrupt")
+        self.write_state_bytes(b'{"task_id": "t-corrupt", broken',
+                               "t-corrupt")
         with self.assertRaises(ValueError):
             task.load_task(self.repo, "t-corrupt")
 

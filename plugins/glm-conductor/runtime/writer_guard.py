@@ -1,43 +1,49 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""GLM Conductor v2.4 Phase 1 仓库写者守卫（工作包 P1-E，单元 U5）。
+"""GLM Conductor v3.2 仓库写者守卫（writer guard）。
 
 职责：
-    粗粒度仓库级写预约——不变式：一个 Git 仓库至多一个活跃 Conductor
-    写 Workflow。预约是仓库内单条持久记录
-    `.glm-conductor/writer_guard.json`（恰四字段，见 RECORD_FIELDS），
-    acquire / release / inspect 三个函数即全部公共面。
+    粗粒度仓库级写预约——不变式：一个规范仓库根至多一条活跃预约。
+    预约是仓库内单条持久记录 `.glm-conductor/writer_guard.json`（恰三
+    键 {"repo_identity", "task_id", "created_at"}），acquire / release /
+    inspect 三个函数即全部公共面；守卫记录只回答「哪个任务持有」——
+    批次与 run 的绑定只有 state.json 这一处出处（runtime.task.bind_run）。
+
+规范仓库根（canonical root）：
+    三个函数内部先 canonical_root(repo_root) 规范化：以 repo_root 为
+    cwd 跑 git rev-parse --show-toplevel，成功取 os.path.realpath(顶层)；
+    失败（非 git 仓库 / 无 git / 预算耗尽）回退
+    os.path.realpath(os.path.abspath(repo_root))。预约记录恒落在
+    <规范根>/.glm-conductor/writer_guard.json，repo_identity 记规范根。
+    于是子目录别名、大小写变体（Windows）、指向同一 worktree 的链接
+    路径共用同一条预约；不同 worktree（含 git worktree）各有一条。
 
 永不自动过期（规格红线）：
     全代码无任何 TTL / generation / heartbeat / 按时间过期的逻辑。
-    created_at 仅为诊断信息（供 inspect 与冲突报告人工判读残留的新旧），
-    守卫判定绝不读取它——残留记录无论多旧、created_at 哪怕不可解析，
-    acquire 一律冲突；恢复只经两条路：关联任务/Workflow 到达终态后由
-    主会话显式对账释放，或用户/操作者在 inspect 之后显式清除（U6 CLI
-    --force 的接线在 U6，本模块不设旁路）。
+    created_at 仅为诊断信息（供 inspect 与冲突报告人工判读残留的新
+    旧），守卫判定绝不读取它——残留记录无论多旧、created_at 哪怕不可
+    解析，acquire 一律冲突；恢复只经两条路：持有任务到达终态后由主
+    会话显式释放，或用户/操作者在 inspect 之后显式对账清除。
 
-接口（id 一律由调用方供给——U6 CLI 或主会话——本模块不生成 id）：
-    acquire(repo_root, task_id, workflow_run_id=None) -> dict
-        成功：{"ok": True, "conflict": None}；
-        冲突：{"ok": False, "conflict": {task_id, workflow_run_id,
-               created_at}}——报出冲突方（当前持有者）的 id；
-        同 task 重复 acquire 幂等成功：workflow_run_id 非 None 时更新
-        记录，传 None 时保留记录原值（避免无参重入意外清掉已知 run
-        id）；created_at 保持首次 acquire 时刻不变（预约创建时刻语义：
-        重入不改创建时刻）。
-    release(repo_root, task_id, workflow_run_id=None) -> dict
-        {"ok": ..., "released": bool, "conflict": ...}；
-        幂等：无预约（缺失 / 归零 / 不可解析）→ ok 且 released=False；
-        预约属其它 task → 拒绝（ok=False）且 conflict 报当前持有者；
-        释放权威键是 task_id——workflow_run_id 仅诊断信息，不参与比对
-        （规格只要求按 task 拒绝非持有者）。
+接口：
+    acquire(repo_root, task_id) -> dict
+        成功：{"ok": True, "conflict": None}；同任务重入幂等成功
+        （created_at 保持首次 acquire 时刻不变）；冲突：{"ok": False,
+        "conflict": {task_id, created_at}}——报出冲突方（当前持有者）
+        的 task_id。
+    release(repo_root, task_id) -> dict
+        {"ok", "released", "conflict"}；幂等：无预约（缺失 / 归零 /
+        不可解析）→ ok 且 released=False；预约属其它 task → 拒绝
+        （ok=False）且 conflict 报当前持有者（绝不代删他人预约）。
     inspect(repo_root) -> dict | None
-        有有效预约 → 归一后的四字段 dict（缺失字段以 None 补位）；
-        无预约 → None。只读、零锁、零写入。
+        有有效预约 → 恰三键 dict；无预约 → None。只读、零锁、零写入。
+
+兼容口径：
+    读侧只要求非空 task_id，记录里的其它键一律忽略——旧版本写出的
+    四键记录照样可读、可冲突、可释放，无需迁移代码；新写入恒为恰三
+    键。
 
 持久记录（.glm-conductor/writer_guard.json，sort_keys JSON）：
-    {"repo_identity": 绝对仓库根（os.path.abspath）, "task_id": ...,
-     "workflow_run_id": ... | None, "created_at": ISO8601 UTC 毫秒 Z}
     释放以「写回空 dict」归零记录（读侧一律经 _holder_record 归一，{}
     即无预约），不物理删除文件——规避 Windows 并发读句柄的删除竞态，
     语义与删除等价（inspect / acquire / release 对 {} 均视同无预约）。
@@ -47,33 +53,30 @@
 并发与原子性：
     acquire / release 的读-改-写全程走 runtime.durable_io 的
     atomic_update_json（<记录名>.lock 独占锁 + 原子读 + os.replace
-    原子写）：两个并发 acquire 必有一方看到另一方落盘的持有者，单
-    仓库不变式在并发下成立；读侧永不见撕裂文件。
+    原子写）：两个并发 acquire 必有一方看到另一方落盘的持有者，单仓
+    库不变式在并发下成立；读侧永不见撕裂文件。
 
 依赖：
-    仅 Python 3 标准库 + runtime.durable_io
-    + runtime.messages（v2.6.1 W3a 单源：结构校验消息常量）；
-    3.7 兼容语法（注解引号形式）；无 per-unit 语义、无 scheduler /
-    epoch 概念。
-
-来源：
-    v2.4 Phase 1 工作包 P1-E（docs/roadmap/V2_4_PHASE_1_*.md，单元 U5）。
+    仅 Python 3 标准库 + runtime.durable_io + runtime.delivery（仅取
+    effective_git_timeout 作子进程超时）+ runtime.messages（结构校验
+    消息常量）；3.7 兼容语法（注解引号形式）。
 """
 
 import os
+import subprocess
 from datetime import datetime, timezone
 
-from runtime import durable_io, messages
+from runtime import delivery, durable_io, messages
 
 
 class WriterGuardError(Exception):
-    """仓库写者守卫的结构性错误（非法 task_id / workflow_run_id 等）。"""
+    """仓库写者守卫的结构性错误（非法 task_id 等）。"""
 
 
 STATE_DIR_NAME = ".glm-conductor"      # 仓库内运行时状态目录（既有约定）
-RECORD_FILENAME = "writer_guard.json"  # 持久预约记录（恰四字段）
-RECORD_FIELDS = ("repo_identity", "task_id", "workflow_run_id", "created_at")
-CONFLICT_FIELDS = ("task_id", "workflow_run_id", "created_at")
+RECORD_FILENAME = "writer_guard.json"  # 持久预约记录（恰三键）
+RECORD_FIELDS = ("repo_identity", "task_id", "created_at")
+CONFLICT_FIELDS = ("task_id", "created_at")
 
 
 # —— 小助手（时间仅诊断用，守卫判定绝不读取） ——
@@ -85,9 +88,42 @@ def _utc_now_iso() -> str:
         timespec="milliseconds").replace("+00:00", "Z")
 
 
+def canonical_root(repo_root) -> str:
+    """规范化仓库根：git 顶层优先，非 git 目录回退 realpath(abspath)。
+
+    - 以 repo_root 为 cwd 跑 `git rev-parse --show-toplevel`（参数数
+      组、不经 shell；单次超时取 runtime.delivery.effective_git_timeout
+      ——与交付观测共用同一预算与共享截止期纪律）；成功且输出非空 →
+      os.path.realpath(顶层)；
+    - 失败（非 git 目录、无 git 可执行、超时、预算耗尽等）→ 回退
+      os.path.realpath(os.path.abspath(repo_root))——本函数绝不抛。
+    """
+    root = os.path.abspath(os.fspath(repo_root))
+    timeout = delivery.effective_git_timeout()
+    if timeout > 0:
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"], cwd=root,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            proc = None
+        if proc is not None and proc.returncode == 0:
+            toplevel = proc.stdout.decode(
+                "utf-8", errors="replace").strip()
+            if toplevel:
+                return os.path.realpath(toplevel)
+    return os.path.realpath(root)
+
+
 def record_path(repo_root) -> str:
-    """仓库内持久预约记录路径：<repo_root>/.glm-conductor/writer_guard.json。"""
-    return os.path.join(os.fspath(repo_root), STATE_DIR_NAME, RECORD_FILENAME)
+    """仓库内持久预约记录路径：<规范根>/.glm-conductor/writer_guard.json。"""
+    return _record_path(canonical_root(repo_root))
+
+
+def _record_path(root) -> str:
+    """已规范根的记录路径（内部用；不再二次 canonical_root）。"""
+    return os.path.join(root, STATE_DIR_NAME, RECORD_FILENAME)
 
 
 def _validate_task_id(task_id) -> None:
@@ -97,20 +133,13 @@ def _validate_task_id(task_id) -> None:
             messages.WRITER_GUARD_TASK_ID_INVALID % (task_id,))
 
 
-def _validate_workflow_run_id(workflow_run_id) -> None:
-    """workflow_run_id 结构校验：None 或非空字符串。"""
-    if workflow_run_id is not None and (
-            not isinstance(workflow_run_id, str) or workflow_run_id == ""):
-        raise WriterGuardError(
-            messages.WRITER_GUARD_RUN_ID_INVALID % (workflow_run_id,))
-
-
 def _holder_record(current):
     """把读到的当前内容归一为「持有记录」；无有效持有者 → None。
 
     非 dict（JSON 不可解析时 atomic_read_json 的 default 产物 / 手写
     垃圾）或缺非空 task_id（含 {} 归零记录 / 字段残缺垃圾）→ None。
-    除 task_id 外的其余字段容忍缺失——手写残留记录照常冲突。
+    除 task_id 外的其余键一律忽略——旧版本写出的四键记录（带多余
+    workflow_run_id 键）照样可读、可冲突、可释放，无需迁移代码。
     """
     if not isinstance(current, dict):
         return None
@@ -121,37 +150,34 @@ def _holder_record(current):
 
 
 def _conflict_view(record) -> dict:
-    """从持有记录提炼冲突方信息（恰 CONFLICT_FIELDS 三键；缺失字段以
+    """从持有记录提炼冲突方信息（恰 CONFLICT_FIELDS 两键；缺失字段以
     None 补位，兼容手写残留记录）。"""
     return {
         "task_id": record.get("task_id"),
-        "workflow_run_id": record.get("workflow_run_id"),
         "created_at": record.get("created_at"),
     }
 
 
 # —— 公共面 ——
 
-def acquire(repo_root, task_id, workflow_run_id=None) -> dict:
-    """为 task_id 取得 repo_root 的仓库级写预约，返回 {"ok", "conflict"}。
+def acquire(repo_root, task_id) -> dict:
+    """为 task_id 取得规范仓库根的仓库级写预约，返回 {"ok", "conflict"}。
 
-    - 成功：{"ok": True, "conflict": None}，记录四字段落盘；
-    - 冲突（记录属其它 task）：{"ok": False, "conflict": 冲突方三键视图}
+    - 成功：{"ok": True, "conflict": None}，记录恰三键落盘；
+      repo_identity 记规范仓库根（canonical_root）；
+    - 冲突（记录属其它 task）：{"ok": False, "conflict": 冲突方两键视图}
       ——零写入（记录原样保留）；
-    - 同 task 重复 acquire 幂等成功：workflow_run_id 非 None 时更新记录，
-      传 None 时保留原值；created_at 保持首次 acquire 时刻不变；
-    - repo_identity 记 os.path.abspath(repo_root)（绝对仓库根）；
-    - task_id / workflow_run_id 结构非法 → WriterGuardError（结构性
-      错误，不静默转换）。
+    - 同 task 重复 acquire 幂等成功：created_at 保持首次 acquire 时刻
+      不变（预约创建时刻语义：重入不改创建时刻）；
+    - task_id 结构非法 → WriterGuardError（结构性错误，不静默转换）。
 
     读-改-写在 durable_io 独占锁保护下完成；锁基础设施故障（10 秒有界
     忙等耗尽等）以 durable_io.LockBusyError 原样上抛——那是基础设施
     错误，不是预约冲突。
     """
     _validate_task_id(task_id)
-    _validate_workflow_run_id(workflow_run_id)
-    repo_identity = os.path.abspath(os.fspath(repo_root))
-    path = record_path(repo_root)
+    root = canonical_root(repo_root)
+    path = _record_path(root)
     outcome = {}
 
     def _updater(current):
@@ -162,12 +188,8 @@ def acquire(repo_root, task_id, workflow_run_id=None) -> dict:
             return current  # 冲突零写入：目标记录不被触碰
         prior_created_at = holder.get("created_at") if holder is not None else None
         record = {
-            "repo_identity": repo_identity,
+            "repo_identity": root,
             "task_id": task_id,
-            # 同 task 重入传 None → 保留已知 run id，绝不意外清掉
-            "workflow_run_id": (holder.get("workflow_run_id")
-                                if holder is not None and workflow_run_id is None
-                                else workflow_run_id),
             # 预约创建时刻语义：仅首次 acquire 写入，重入不改写
             "created_at": (prior_created_at
                            if isinstance(prior_created_at, str)
@@ -182,25 +204,24 @@ def acquire(repo_root, task_id, workflow_run_id=None) -> dict:
     return {"ok": outcome["ok"], "conflict": outcome["conflict"]}
 
 
-def release(repo_root, task_id, workflow_run_id=None) -> dict:
-    """释放 task_id 在 repo_root 的写预约，返回 {"ok", "released",
+def release(repo_root, task_id) -> dict:
+    """释放 task_id 在规范仓库根的写预约，返回 {"ok", "released",
     "conflict"}。
 
     - 无预约（记录缺失 / {} 归零 / 不可解析）：{"ok": True,
       "released": False, "conflict": None}——幂等，重复释放不报错；
     - 预约属其它 task：拒绝——{"ok": False, "released": False,
-      "conflict": 当前持有者三键视图}，记录零改动（绝不代删他人预约；
+      "conflict": 当前持有者两键视图}，记录零改动（绝不代删他人预约；
       操作者显式清除走「先 inspect 拿持有者 task_id，再由该 id 释放」
-      的 U6 --force 接线，本函数不设绕过持有者的旁路）；
+      的路径，本函数不设绕过持有者的旁路）；
     - 属该 task：{"ok": True, "released": True, "conflict": None}，记录
       以写回空 dict 归零（读侧视同无预约，见模块 docstring）。
 
-    释放权威键是 task_id；workflow_run_id 仅诊断信息，不参与比对。
     结构非法输入 → WriterGuardError；锁基础设施故障同 acquire。
     """
     _validate_task_id(task_id)
-    _validate_workflow_run_id(workflow_run_id)
-    path = record_path(repo_root)
+    root = canonical_root(repo_root)
+    path = _record_path(root)
     outcome = {}
 
     def _updater(current):
@@ -226,19 +247,19 @@ def release(repo_root, task_id, workflow_run_id=None) -> dict:
 
 
 def inspect(repo_root):
-    """读 repo_root 当前写预约 → 归一四字段 dict | None。
+    """读规范仓库根当前写预约 → 恰三键 dict | None。
 
-    None = 无预约（记录缺失 / {} 归零 / 损坏不可解析 / 缺有效 task_id）。
-    只读：不加锁、零写入——读侧原子性由 durable_io.atomic_write_json
-    的 os.replace 保证（读方永不见撕裂文件）。
+    None = 无预约（记录缺失 / {} 归零 / 损坏不可解析 / 缺有效
+    task_id）。只读：不加锁、零写入——读侧原子性由 durable_io.
+    atomic_write_json 的 os.replace 保证（读方永不见撕裂文件）。
     """
-    current = durable_io.atomic_read_json(record_path(repo_root), default=None)
+    current = durable_io.atomic_read_json(record_path(repo_root),
+                                          default=None)
     holder = _holder_record(current)
     if holder is None:
         return None
     return {
         "repo_identity": holder.get("repo_identity"),
         "task_id": holder.get("task_id"),
-        "workflow_run_id": holder.get("workflow_run_id"),
         "created_at": holder.get("created_at"),
     }

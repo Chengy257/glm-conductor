@@ -26,25 +26,20 @@
     - persona：v3 人设锚点（含门重试纪律、零 "routing decisions"）与
       禁词；build_ask 含 gate 小节（声明与未声明两种）；build_retry_ask
       返回三键且含节点 id 与命令全文；
-    - adapter：record_run / load_run 往返；原子写行为；缺失 / 损坏 /
-      task_ref 错配 → None；记录字段白名单——零子代理状态镜像；
-    - 导入冒烟：runtime.workflow 及三个子模块可独立导入，包级重导出
+    - 导入冒烟：runtime.workflow 及两个子模块可独立导入，包级重导出
       与子模块同源。
 
-全部离线：adapter 测试经整替换模块级 RUNS_DIR 注入临时目录（绝不触碰
-仓库内真实 .glm-conductor/ 账本）；生成源只做静态断言、绝不执行。
+全部离线：生成源只做静态断言、绝不执行。
 """
 
 import json
-import os
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
-from runtime import durable_io, ownership, work_unit
-from runtime.workflow import adapter, compiler, persona
+from runtime import ownership, work_unit
+from runtime.workflow import compiler, persona
 
 
 # —— 测试夹具 ——
@@ -699,171 +694,6 @@ class PersonaTest(unittest.TestCase):
             persona.build_retry_ask("not-a-dict", TASK_CONTEXT)
 
 
-# —— adapter ——
-
-class AdapterFixture(unittest.TestCase):
-    """公共夹具：临时目录 + 整替换 RUNS_DIR（绝不触碰真实账本）。"""
-
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.runs_dir = os.path.join(self._tmp.name, ".glm-conductor",
-                                     "workflow-runs")
-        self._original_runs_dir = adapter.RUNS_DIR
-        adapter.RUNS_DIR = self.runs_dir
-        self.addCleanup(setattr, adapter, "RUNS_DIR",
-                        self._original_runs_dir)
-
-    def record_names(self):
-        """记录目录内的全部文件名（目录未创建 → 空表；残留断言用）。"""
-        if not os.path.isdir(self.runs_dir):
-            return []
-        return sorted(os.listdir(self.runs_dir))
-
-
-class AdapterRoundtripTest(AdapterFixture):
-    """record / load 往返与可选字段。"""
-
-    def test_roundtrip_minimal_record(self):
-        stored = adapter.record_run("T-1", "run-1")
-        self.assertEqual(sorted(stored.keys()),
-                         sorted(adapter.RECORD_FIXED_FIELDS))
-        self.assertEqual(stored["task_ref"], "T-1")
-        self.assertEqual(stored["workflow_run_id"], "run-1")
-        self.assertTrue(stored["created_at"].endswith("Z"))
-        self.assertEqual(adapter.load_run("T-1"), stored)
-
-    def test_optional_fields_persisted(self):
-        stored = adapter.record_run(
-            "T-2", "run-2", artifact_path=".zcode/workflow-runs/r2.mjs",
-            node_map={"impl-auth": "node-impl-auth"})
-        self.assertEqual(sorted(stored.keys()),
-                         sorted(adapter.RECORD_FIXED_FIELDS
-                                + adapter.RECORD_OPTIONAL_FIELDS))
-        loaded = adapter.load_run("T-2")
-        self.assertEqual(loaded["artifact_path"],
-                         ".zcode/workflow-runs/r2.mjs")
-        self.assertEqual(loaded["node_map"],
-                         {"impl-auth": "node-impl-auth"})
-
-    def test_optional_fields_omitted_when_none(self):
-        stored = adapter.record_run("T-3", "run-3", artifact_path=None,
-                                    node_map=None)
-        self.assertNotIn("artifact_path", stored)
-        self.assertNotIn("node_map", stored)
-
-    def test_missing_record_returns_none(self):
-        self.assertIsNone(adapter.load_run("never-recorded"))
-
-    def test_corrupt_record_returns_none(self):
-        adapter.record_run("T-bad", "run-bad")
-        Path(adapter.record_path("T-bad")).write_bytes(b"this is not json")
-        self.assertIsNone(adapter.load_run("T-bad"))
-
-    def test_task_ref_mismatch_returns_none(self):
-        # 防手挪文件错配：记录内 task_ref 与请求不符 → None
-        adapter.record_run("T-real", "run-real")
-        path = adapter.record_path("T-real")
-        with open(path, "r", encoding="utf-8") as handle:
-            record = json.load(handle)
-        record["task_ref"] = "T-other"
-        Path(path).write_bytes(json.dumps(record).encode("utf-8"))
-        self.assertIsNone(adapter.load_run("T-real"))
-
-
-class AdapterAtomicWriteTest(AdapterFixture):
-    """原子写行为：无临时残留、整条替换、单文件。"""
-
-    def test_no_temp_residue_after_write(self):
-        adapter.record_run("T-atom", "run-a")
-        for name in self.record_names():
-            self.assertNotIn(durable_io.TEMP_MARKER, name)
-
-    def test_rewrite_replaces_single_file(self):
-        adapter.record_run("T-atom", "run-first")
-        adapter.record_run("T-atom", "run-second")
-        self.assertEqual(self.record_names(),
-                         [os.path.basename(adapter.record_path("T-atom"))])
-        self.assertEqual(adapter.load_run("T-atom")["workflow_run_id"],
-                         "run-second")
-
-    def test_directory_auto_created(self):
-        self.assertFalse(os.path.isdir(self.runs_dir))
-        adapter.record_run("T-atom", "run-a")
-        self.assertTrue(os.path.isdir(self.runs_dir))
-
-
-class AdapterNoStateMirroringTest(AdapterFixture):
-    """白名单字段之外零落盘：零子代理状态镜像。"""
-
-    def test_record_keys_within_whitelist(self):
-        stored = adapter.record_run(
-            "T-m", "run-m", artifact_path="a.mjs",
-            node_map={"n": "node-n"})
-        self.assertEqual(
-            sorted(stored.keys()),
-            sorted(adapter.RECORD_FIXED_FIELDS
-                   + adapter.RECORD_OPTIONAL_FIELDS))
-
-    def test_no_subagent_state_words(self):
-        adapter.record_run("T-m", "run-m", node_map={"n": "node-n"})
-        with open(adapter.record_path("T-m"), "r", encoding="utf-8") as handle:
-            raw = handle.read()
-        for banned in ("running", "retry", "token", "health",
-                       "attempt", "quota"):
-            self.assertNotIn(banned, raw.lower())
-
-
-class AdapterNamingTest(AdapterFixture):
-    """文件名编码：特殊字符不逃逸记录目录、不互相碰撞。"""
-
-    def test_special_chars_stay_inside_runs_dir(self):
-        stored = adapter.record_run("../..\\evil/t-ref", "run-x")
-        self.assertEqual(self.record_names(),
-                         [os.path.basename(adapter.record_path(
-                             "../..\\evil/t-ref"))])
-        self.assertEqual(adapter.load_run("../..\\evil/t-ref"), stored)
-
-    def test_encoded_refs_do_not_collide(self):
-        first = adapter.record_run("a/b", "run-ab")
-        second = adapter.record_run("a%2Fb", "run-quoted")
-        self.assertNotEqual(adapter.record_path("a/b"),
-                            adapter.record_path("a%2Fb"))
-        self.assertEqual(len(self.record_names()), 2)
-        self.assertEqual(adapter.load_run("a/b"), first)
-        self.assertEqual(adapter.load_run("a%2Fb"), second)
-
-    def test_overlong_task_ref_roundtrips(self):
-        long_ref = "T-" + "很长的任务引用" * 30
-        stored = adapter.record_run(long_ref, "run-long")
-        self.assertLessEqual(
-            len(os.path.basename(adapter.record_path(long_ref))), 128)
-        self.assertEqual(adapter.load_run(long_ref), stored)
-
-
-class AdapterValidationTest(AdapterFixture):
-    """非法输入 → WorkflowRunError，且不产生任何文件。"""
-
-    def test_invalid_inputs_rejected(self):
-        with self.assertRaises(adapter.WorkflowRunError):
-            adapter.record_run("", "run-1")
-        with self.assertRaises(adapter.WorkflowRunError):
-            adapter.record_run(None, "run-1")
-        with self.assertRaises(adapter.WorkflowRunError):
-            adapter.record_run("T-1", "")
-        with self.assertRaises(adapter.WorkflowRunError):
-            adapter.record_run("T-1", None)
-        with self.assertRaises(adapter.WorkflowRunError):
-            adapter.record_run("T-1", "run-1", artifact_path="")
-        with self.assertRaises(adapter.WorkflowRunError):
-            adapter.record_run("T-1", "run-1", node_map=["x"])
-        with self.assertRaises(adapter.WorkflowRunError):
-            adapter.record_run("T-1", "run-1", node_map={1: "node-1"})
-        with self.assertRaises(adapter.WorkflowRunError):
-            adapter.load_run("")
-        self.assertEqual(self.record_names(), [])
-
-
 # —— 导入冒烟 ——
 
 class ImportSmokeTest(unittest.TestCase):
@@ -871,7 +701,6 @@ class ImportSmokeTest(unittest.TestCase):
 
     def test_package_and_submodules_importable(self):
         import runtime.workflow as package
-        from runtime.workflow import adapter as adapter_module
         from runtime.workflow import compiler as compiler_module
         from runtime.workflow import persona as persona_module
         self.assertIs(package.compile_workflow,
@@ -881,10 +710,6 @@ class ImportSmokeTest(unittest.TestCase):
         self.assertIs(package.TEXT_WORKER_PERSONA,
                       persona_module.TEXT_WORKER_PERSONA)
         self.assertIs(package.build_ask, persona_module.build_ask)
-        self.assertIs(package.record_run, adapter_module.record_run)
-        self.assertIs(package.load_run, adapter_module.load_run)
-        self.assertIs(package.WorkflowRunError,
-                      adapter_module.WorkflowRunError)
 
 
 if __name__ == "__main__":
