@@ -14,5 +14,6 @@
     "glm",
     "quota-resume"
   ],
-  "skills": "./skills/"
+  "skills": "./skills/",
+  "commands": "commands"
 }

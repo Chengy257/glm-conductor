@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """提示面契约测试(v3 P2-J):三技能+四直派角色+四问访谈 → 一个技能、
-两个参考文件、两个命令、两个角色(glm-reviewer、conductor-scout)。
+两个参考文件、三个命令、两个角色(glm-reviewer、conductor-scout)。
 
 纯文件断言,零网络。以仓库根(tests/ 的上一级)为基准定位;
 `import cli` 引导与 tests/test_contracts.py 同款。逐字一致性由主会话
@@ -49,6 +49,7 @@ CLI_SCAN_FILES = (
     "skills/conductor/references/contracts.md",
     "skills/conductor/references/runbook.md",
     "commands/run.md",
+    "commands/glm-conductor.md",
 )
 
 # 3.1.0 旧词汇黑名单(统一小写后做子串匹配):启动访谈与路由体系的
@@ -134,9 +135,10 @@ class PromptSurfaceLayoutTest(unittest.TestCase):
         entries = sorted(p.name for p in AGENTS_DIR.iterdir())
         self.assertEqual(entries, ["conductor-scout.md", "glm-reviewer.md"])
 
-    def test_commands_are_exactly_run_and_status(self):
+    def test_commands_exact_set(self):
         entries = sorted(p.name for p in COMMANDS_DIR.iterdir())
-        self.assertEqual(entries, ["run.md", "status.md"])
+        self.assertEqual(entries,
+                         ["glm-conductor.md", "run.md", "status.md"])
 
 
 class PromptSurfaceCliCallTest(unittest.TestCase):
@@ -244,6 +246,45 @@ class PromptSurfaceManifestTest(unittest.TestCase):
         self.assertNotIn(
             "solo/delegate", description,
             "plugin.json description 不得再提 solo/delegate 路由")
+
+
+class EntryCommandTests(unittest.TestCase):
+    """统一入口命令文件 commands/glm-conductor.md:frontmatter、裸名
+    命令名与插件同名、清单显式声明 commands 目录、正文恰一处
+    $ARGUMENTS。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.entry_text = _read("commands/glm-conductor.md")
+        cls.entry_meta = _parse_frontmatter(cls.entry_text)
+        cls.entry_body = cls.entry_text.split("---", 2)[2]
+        with io.open(str(PLUGIN_ROOT / ".zcode-plugin" / "plugin.json"),
+                     encoding="utf-8") as fh:
+            cls.plugin = json.load(fh)
+
+    def test_entry_file_frontmatter(self):
+        self.assertIsNotNone(self.entry_meta)
+        self.assertEqual(
+            sorted(self.entry_meta.keys()),
+            ["argument-hint", "description", "skills"])
+        self.assertEqual(self.entry_meta.get("skills"),
+                         "glm-conductor:conductor")
+        hint = self.entry_meta.get("argument-hint", "")
+        self.assertIn("goal", hint)
+        self.assertIn("help", hint)
+
+    def test_entry_file_name_is_plugin_name(self):
+        # 宿主以「去扩展名文件名 == 插件名」注册裸名斜杠命令
+        self.assertEqual((COMMANDS_DIR / "glm-conductor.md").stem,
+                         self.plugin.get("name"))
+
+    def test_manifest_declares_commands(self):
+        self.assertEqual(self.plugin.get("commands"), "commands")
+        self.assertTrue(COMMANDS_DIR.is_dir())
+
+    def test_entry_body_substitutes_arguments_once(self):
+        self.assertEqual(self.entry_body.count("$ARGUMENTS"), 1)
+        self.assertIn("glm-conductor:conductor", self.entry_body)
 
 
 if __name__ == "__main__":
