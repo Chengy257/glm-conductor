@@ -37,20 +37,24 @@ from pathlib import Path
 
 JOURNAL_FILENAME = "events.jsonl"
 
-# 任务级事件封闭词汇表（恰八名）：append_event 在任何 I/O 之前强制
-# 成员资格——词汇外事件名抛 JournalError（绝不写入半条非法事件）。
-# 词汇收紧由 v3 任务状态机定稿驱动：七态路由 / 配额续跑 / 链式块 /
-# 终态三分事件（task_completed / task_failed / task_cancelled）随
-# v2 schema 一并退役，终态统一为 task_finished（outcome 三值）。
+# 任务级事件封闭词汇表（恰十二名，v3.2）：append_event 在任何 I/O 之前
+# 强制成员资格——词汇外事件名抛 JournalError（绝不写入半条非法事件）。
+# 旧事件名 workflow_started（实施 run 记账）随批次事实模型退役：
+# run 记账拆为 batch_compiled / batch_reserved / run_bound /
+# run_recorded，取消请求拆出 cancel_requested。
 TASK_EVENTS = (
-    "task_started",         # 任务创建落盘（runtime.task.start_task）
-    "workflow_started",     # 实施 run 记账（task.record_launch）
-    "validation_recorded",  # 任务级验证记录（task.record_validation）
-    "review_recorded",      # 任务级审查记录（task.record_review）
-    "wake_armed",           # auto 模式唤醒武装（task.arm_wake）
-    "wake_resumed",         # 定时唤醒恢复记账（task.record_wake_resumed）
-    "waiting_user",         # 迁入 waiting_user（task.set_status）
-    "task_finished",        # 终态收尾（task.complete / fail / cancel）
+    "task_started",         # 任务创建落盘
+    "batch_compiled",       # 批次编译产物落盘
+    "batch_reserved",       # 批次取得预约（--release 释放同记此事件）
+    "run_bound",            # run 绑定到批次
+    "run_recorded",         # run 终态事实登记
+    "validation_recorded",  # 验收检查记录
+    "review_recorded",      # 终审裁决记录
+    "wake_armed",           # auto 模式唤醒武装
+    "wake_resumed",         # 定时唤醒恢复记账
+    "waiting_user",         # 迁入 waiting_user
+    "cancel_requested",     # 取消请求登记
+    "task_finished",        # 终态收尾（complete / fail / cancel）
 )
 
 

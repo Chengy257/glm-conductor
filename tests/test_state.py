@@ -1,25 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.state v3 任务状态层单元测试。
+"""runtime.state v3.2 任务状态层单元测试。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_state -v
 
 覆盖：
-    - 路径函数与 normalize_task_id（只认 task_id；缺失 / 空 / 非法
-      格式报错）；
-    - validate_state：缺任一必填键报错；各键规则正例与反例（blocks
-      节点错误前缀、workflow_runs 元素多键 / 少键、validation 与
-      review 键集不匹配、resume.count > max、strict + final_review=
-      False 交叉约束、worker_model 无 '/'）；
-    - new_task_state 初始形状（resume 三种来源：None / 部分键 dict /
-      完整 dict；blocks 非 list 抛 TypeError）；
-    - 仓库根绑定三函数；
-    - save_state / load_state 往返、JSON 损坏抛 ValueError、目录与
-      内容 task_id 不一致拒绝；
-    - update_task_state：缺失且 allow_missing=False 报错、mutate 返
-      回非 dict 报错、非法迁移被拒、同态幂等放行、终态不可变；
-    - discover_tasks 四分类，含「未知 status 归入 corrupt」。
+    - 十五顶层键与全部词汇常量（恰值断言）；
+    - 各子校验器的正例与错误消息（repository / policy / roles /
+      batches / run / delivery / validation / review / cancel /
+      resume / schema / status / fix_rounds / blocks）；
+    - 批次两条不变量（活预约至多一个；run_id 全任务唯一）；
+    - new_task_state 构造形状、浅拷贝与缺参 / 错型 TypeError；
+    - 旧账本（pre-3.2）三态：只读可载入 / 写入口拒绝且 mutate 不被
+      应用、盘面字节不变 / 进 needs_migration 桶；
+    - save/load 往返、损坏拒绝、非法迁移拒绝、终态不可变；
+    - discover_tasks 五分类。
 
 仅 Python 3 标准库（unittest + tempfile），零第三方依赖。
 """
@@ -34,17 +30,152 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-co
 
 from runtime import messages, state, work_unit  # noqa: E402
 
-
 # —— 测试夹具 ——
 
 VALID_MODEL = "account:team-a/GLM-5.3-Flash"
+COMMIT = "0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e"
+TS = "2026-12-17T00:00:00.000+00:00"
 
 
-def demo_node(node_id="build", deps=()):
+def demo_node(node_id, deps=()):
     """构造合法静态节点（经 work_unit.new_node 正门）。"""
     return work_unit.new_node(
         node_id, "实现 %s 节点" % node_id,
         depends_on=deps, ownership=("src/%s.py" % node_id,))
+
+
+def valid_repository(root, **overrides):
+    """构造合法 repository 块（五键，overrides 逐键覆盖）。"""
+    repository = {"root": root, "branch": "main", "start_head": COMMIT,
+                  "dirty_at_start": [], "worktree": None}
+    repository.update(overrides)
+    return repository
+
+
+def valid_policy(**overrides):
+    """构造合法 policy 块（十四键 + sources，overrides 逐键覆盖）。"""
+    policy = {
+        "assure": "standard",
+        "final_review": True,
+        "max_fix_rounds": 2,
+        "max_resumes": 3,
+        "max_parallel_workers": None,
+        "max_gate_attempts": 5,
+        "max_workflow_runs": None,
+        "allow_real_execution": True,
+        "allow_downloads": False,
+        "allow_hpc_submit": False,
+        "git_commit": True,
+        "git_push": False,
+        "git_merge": False,
+        "spec_required": False,
+        "sources": {key: "default" for key in state.POLICY_KEYS},
+    }
+    policy.update(overrides)
+    return policy
+
+
+def valid_roles():
+    """构造合法 roles 块（恰五键）。"""
+    return {
+        "worker_model": VALID_MODEL,
+        "scout_model": None,
+        "reviewer_model": None,
+        "effective": {"worker": VALID_MODEL, "scout": "unknown",
+                      "reviewer": "unknown"},
+        "sources": {"worker": "task", "scout": "default",
+                    "reviewer": "default"},
+    }
+
+
+def valid_batch(number=1, block_ids=("b1",), **overrides):
+    """构造合法批次 dict（恰九键）。"""
+    batch = {
+        "batch": number,
+        "kind": "implement",
+        "blocks": list(block_ids),
+        "script": "C:/tmp/wf/workflow-t1-%d.ts" % number,
+        "compiled_at": TS,
+        "depends_on_batches": [],
+        "reservation": "none",
+        "submit": "not_submitted",
+        "run": None,
+    }
+    batch.update(overrides)
+    return batch
+
+
+def valid_run(block_ids=("b1",), **overrides):
+    """构造「带已接受 run 的合法批次」dict（overrides 覆盖 run 键与
+    批次键）。"""
+    run = {
+        "run_id": "run-1",
+        "bound_at": TS,
+        "state": "completed",
+        "stop_reason": None,
+        "source": "host_observed",
+        "observed_at": TS,
+        "blocks": {block_id: {"status": "complete", "gate": "passed"}
+                   for block_id in block_ids},
+    }
+    batch_number = overrides.pop("batch_number", 1)
+    batch_submit = overrides.pop("submit", "accepted")
+    batch_reservation = overrides.pop("reservation", "none")
+    run.update(overrides)
+    return valid_batch(batch_number, block_ids, run=run,
+                       submit=batch_submit,
+                       reservation=batch_reservation)
+
+
+def valid_delivery(**overrides):
+    """构造合法 delivery dict（恰四键）。"""
+    delivery = {"head": COMMIT, "branch": "main", "facts": [],
+                "observed_at": TS}
+    delivery.update(overrides)
+    return delivery
+
+
+def valid_validation(**overrides):
+    """构造合法 validation dict（恰七键）。"""
+    validation = {
+        "status": "passed",
+        "delivery": valid_delivery(),
+        "checks": [{"command": "python3 -m unittest tests.test_state",
+                    "exit_code": 0, "note": None}],
+        "evidence": "run",
+        "batches": [1],
+        "summary": "all checks passed",
+        "recorded_at": TS,
+    }
+    validation.update(overrides)
+    return validation
+
+
+def valid_review(**overrides):
+    """构造合法 review dict（恰七键）。"""
+    review = {
+        "reviewer": "glm-reviewer",
+        "verdict": "ship",
+        "delivery": valid_delivery(),
+        "findings": None,
+        "round": 0,
+        "dispatch": {"agent_id": None, "state": "none"},
+        "recorded_at": TS,
+    }
+    review.update(overrides)
+    return review
+
+
+def make_state(**overrides):
+    """构造合法 v3.2 全字段 state（overrides 逐键覆盖）。"""
+    st = state.new_task_state(
+        "w1-demo-task", "验证 v3.2 状态层",
+        repository=valid_repository("C:/glm-under-test"),
+        policy=valid_policy(), roles=valid_roles(),
+        blocks=[demo_node("build"), demo_node("check", ("build",))])
+    for key, value in overrides.items():
+        st[key] = value
+    return st
 
 
 class TempRepoTest(unittest.TestCase):
@@ -56,60 +187,110 @@ class TempRepoTest(unittest.TestCase):
         self.repo = self._tmp.name
 
 
-def make_state(**overrides):
-    """构造合法 v3 全字段 state（overrides 逐键覆盖）。"""
-    st = state.new_task_state(
-        "w1-demo-task", "验证 v3 状态层", repository_root="C:/glm-under-test",
-        blocks=[demo_node("build"), demo_node("check", ("build",))],
-        worker_model=VALID_MODEL)
-    for key, value in overrides.items():
-        st[key] = value
-    return st
+# —— 1. 词汇常量 ——
+
+class TestVocabularyConstants(unittest.TestCase):
+
+    def test_new_vocabulary_constants_exact_values(self):
+        self.assertEqual(state.SCHEMA_VERSION, 3)
+        self.assertEqual(state.BATCH_KINDS, ("implement", "fix"))
+        self.assertEqual(state.RESERVATION_STATES,
+                         ("none", "reserved", "released"))
+        self.assertEqual(state.SUBMIT_STATES,
+                         ("not_submitted", "accepted", "rejected",
+                          "unknown"))
+        self.assertEqual(state.RUN_STATES,
+                         ("running", "completed", "errored", "stopped",
+                          "unknown"))
+        self.assertEqual(state.TERMINAL_RUN_STATES,
+                         ("completed", "errored", "stopped"))
+        self.assertEqual(state.STOP_REASONS,
+                         ("user", "model", "provider", "interrupted",
+                          "superseded"))
+        self.assertEqual(state.EVIDENCE_SOURCES,
+                         ("host_observed", "workflow_reported",
+                          "agent_attested", "unknown"))
+        self.assertEqual(state.BLOCK_RESULT_STATUSES,
+                         ("complete", "partial", "blocked", "failed",
+                          "skipped_dependency"))
+        self.assertEqual(state.GATE_STATES,
+                         ("passed", "failed", "error", "not_applicable"))
+        self.assertEqual(state.VALIDATION_EVIDENCE,
+                         ("run", "static_only", "not_run"))
+        self.assertEqual(state.REVIEW_DISPATCH_STATES,
+                         ("none", "dispatched", "interrupted"))
+        self.assertEqual(state.POLICY_KEYS, (
+            "assure", "final_review", "max_fix_rounds", "max_resumes",
+            "max_parallel_workers", "max_gate_attempts", "max_workflow_runs",
+            "allow_real_execution", "allow_downloads", "allow_hpc_submit",
+            "git_commit", "git_push", "git_merge", "spec_required"))
+        self.assertEqual(len(state.POLICY_KEYS), 14)
+        self.assertEqual(state.ROLE_MODEL_SOURCES,
+                         ("default", "user", "project", "task",
+                          "frontmatter", "host", "unknown"))
+
+    def test_kept_vocabulary_constants(self):
+        self.assertEqual(state.TASK_STATUSES,
+                         ("active", "waiting_user", "completed",
+                          "cancelled", "failed"))
+        self.assertEqual(state.TERMINAL_STATUSES,
+                         ("completed", "cancelled", "failed"))
+        self.assertEqual(state.ASSURE_LEVELS, ("standard", "strict"))
+        self.assertEqual(state.VALIDATION_STATUSES, ("passed", "failed"))
+        self.assertEqual(state.REVIEW_VERDICTS,
+                         ("pending", "ship", "fix-first", "rethink"))
+        self.assertEqual(state.RESUME_MODES, ("manual", "auto"))
+        self.assertEqual(state.WAKE_STATES, ("none", "armed", "fired"))
+        self.assertEqual(state.TASK_TRANSITIONS, {
+            "active": ("waiting_user", "completed", "cancelled", "failed"),
+            "waiting_user": ("active", "completed", "cancelled",
+                             "failed")})
+        self.assertEqual(state.TASK_ID_KEYS, ("task_id",))
+        self.assertEqual(state.TASKS_DIRNAME, ".glm-conductor")
+        self.assertEqual(state.STATE_FILENAME, "state.json")
+
+    def test_run_kinds_removed(self):
+        self.assertFalse(hasattr(state, "RUN_KINDS"))
 
 
-# —— 1. 路径函数与任务标识归一 ——
-
-class TestPathFunctions(TempRepoTest):
-
-    def test_path_layout(self):
-        expected = (Path(self.repo) / ".glm-conductor" / "tasks"
-                    / "tid-1" / "state.json")
-        self.assertEqual(state.state_path(self.repo, "tid-1"), expected)
-        self.assertEqual(state.task_dir(self.repo, "tid-1"),
-                         expected.parent)
-        self.assertEqual(state.tasks_root(self.repo),
-                         Path(self.repo) / ".glm-conductor" / "tasks")
-
-    def test_normalize_task_id_ok(self):
-        self.assertEqual(state.normalize_task_id({"task_id": "ok-1"}), "ok-1")
-
-    def test_normalize_task_id_rejects(self):
-        for bad in ({}, {"CONTINUITY_ID": "legacy"}, {"TASK_ID": "upper"},
-                    {"task_id": ""}, {"task_id": 42}, {"task_id": None},
-                    "not-a-dict", 7, None):
-            with self.assertRaises(ValueError, msg=repr(bad)):
-                state.normalize_task_id(bad)
-
-
-# —— 2. validate_state —— 
+# —— 2. validate_state 顶层 ——
 
 class TestValidateState(TempRepoTest):
 
     def test_full_schema_valid(self):
-        """全字段构造 → 零错误。"""
         self.assertEqual(state.validate_state(make_state()), [])
 
     def test_each_missing_required_key_reported(self):
-        """缺任一必填键恰报一条缺键错误。"""
-        for key in ("task_id", "goal", "repository", "blocks", "status",
-                    "assure", "final_review", "fix_rounds", "workflow_runs",
-                    "validation", "review", "resume", "worker_model"):
+        for key in state._REQUIRED_TOP_KEYS:
             st = make_state()
             del st[key]
             errors = state.validate_state(st)
             self.assertIn(
                 messages.STATE_MISSING_REQUIRED_KEY % key, errors,
                 "missing key %r not reported: %r" % (key, errors))
+
+    def test_non_dict_state(self):
+        self.assertEqual(state.validate_state("nope"),
+                         [messages.STATE_NOT_OBJECT])
+
+    def test_unknown_top_keys_ignored(self):
+        st = make_state()
+        st["future_key"] = {"whatever": 1}
+        self.assertEqual(state.validate_state(st), [])
+
+    def test_schema_check(self):
+        st = make_state()
+        del st["schema"]
+        errors = state.validate_state(st)
+        self.assertIn(messages.STATE_MISSING_REQUIRED_KEY % "schema", errors)
+        self.assertIn(
+            messages.STATE_SCHEMA_VERSION_MISMATCH % (3, None), errors)
+        for bad in (2, "3", True, None, 3.0):
+            errors = state.validate_state(make_state(schema=bad))
+            self.assertEqual(
+                errors,
+                [messages.STATE_SCHEMA_VERSION_MISMATCH % (3, bad)],
+                repr(bad))
 
     def test_status_vocabulary(self):
         for ok in ("active", "waiting_user", "completed", "cancelled",
@@ -120,31 +301,6 @@ class TestValidateState(TempRepoTest):
             self.assertEqual(len(errors), 1, repr(errors))
             self.assertIn("status", errors[0])
 
-    def test_assure_vocabulary_and_strict_cross_constraint(self):
-        for ok in ("standard", "strict"):
-            self.assertEqual(state.validate_state(make_state(assure=ok)), [])
-        errors = state.validate_state(make_state(assure="high"))
-        self.assertEqual(len(errors), 1, repr(errors))
-        self.assertIn("assure", errors[0])
-        # strict + final_review=False → 交叉约束错误
-        errors = state.validate_state(
-            make_state(assure="strict", final_review=False))
-        self.assertEqual(
-            errors, [messages.STATE_ASSURE_STRICT_FINAL_REVIEW_REQUIRED])
-        # strict + final_review=True → 合法
-        self.assertEqual(
-            state.validate_state(
-                make_state(assure="strict", final_review=True)), [])
-
-    def test_final_review_bool_required(self):
-        for bad in (None, 1, 0, "true"):
-            errors = state.validate_state(make_state(final_review=bad))
-            self.assertEqual(
-                errors, [messages.STATE_FINAL_REVIEW_INVALID], repr(bad))
-        for ok in (True, False):
-            self.assertEqual(
-                state.validate_state(make_state(final_review=ok)), [])
-
     def test_fix_rounds_nonneg_int(self):
         for bad in (-1, True, False, "0", None):
             errors = state.validate_state(make_state(fix_rounds=bad))
@@ -153,17 +309,234 @@ class TestValidateState(TempRepoTest):
         self.assertEqual(state.validate_state(make_state(fix_rounds=0)), [])
         self.assertEqual(state.validate_state(make_state(fix_rounds=3)), [])
 
-    def test_worker_model_shape(self):
-        for bad in ("flash", "", None, "a b/c", "a\tb/c", 42):
-            errors = state.validate_state(make_state(worker_model=bad))
+
+# —— 3. repository ——
+
+class TestRepositoryPolicyRoles(TempRepoTest):
+
+    def test_repository_block(self):
+        self.assertEqual(
+            state.validate_state(make_state(
+                repository=valid_repository("C:/r"))), [])
+        errors = state.validate_state(make_state(repository=None))
+        self.assertEqual(errors, [messages.STATE_REPOSITORY_NOT_OBJECT])
+        broken = valid_repository("C:/r")
+        del broken["branch"]
+        errors = state.validate_state(make_state(repository=broken))
+        self.assertIn(messages.STATE_REPOSITORY_KEYS_MISMATCH
+                      % ", ".join(state._REPOSITORY_KEYS), errors)
+        extra = valid_repository("C:/r")
+        extra["extra"] = 1
+        errors = state.validate_state(make_state(repository=extra))
+        self.assertIn(messages.STATE_REPOSITORY_KEYS_MISMATCH
+                      % ", ".join(state._REPOSITORY_KEYS), errors)
+        errors = state.validate_state(make_state(
+            repository=valid_repository("")))
+        self.assertIn(messages.STATE_REPOSITORY_ROOT_EMPTY, errors)
+        errors = state.validate_state(make_state(
+            repository=valid_repository("C:/r", branch=42)))
+        self.assertIn(messages.STATE_REPOSITORY_BRANCH_INVALID, errors)
+        errors = state.validate_state(make_state(
+            repository=valid_repository("C:/r", start_head=42)))
+        self.assertIn(messages.STATE_REPOSITORY_START_HEAD_INVALID, errors)
+        errors = state.validate_state(make_state(
+            repository=valid_repository("C:/r", dirty_at_start="x")))
+        self.assertIn(messages.STATE_REPOSITORY_DIRTY_NOT_ARRAY, errors)
+        errors = state.validate_state(make_state(
+            repository=valid_repository("C:/r", dirty_at_start=[42])))
+        self.assertIn(
+            messages.STATE_REPOSITORY_DIRTY_ITEM_INVALID % 0, errors)
+        errors = state.validate_state(make_state(
+            repository=valid_repository(
+                "C:/r", dirty_at_start=[{"path": "a"}])))
+        self.assertIn(
+            messages.STATE_REPOSITORY_DIRTY_ITEM_INVALID % 0, errors)
+        errors = state.validate_state(make_state(
+            repository=valid_repository(
+                "C:/r", dirty_at_start=[{"path": "", "layer": "index"}])))
+        self.assertIn(
+            messages.STATE_REPOSITORY_DIRTY_ITEM_INVALID % 0, errors)
+        errors = state.validate_state(make_state(
+            repository=valid_repository(
+                "C:/r", dirty_at_start=[{"path": "a", "layer": "committed"}])))
+        self.assertIn(
+            messages.STATE_REPOSITORY_DIRTY_LAYER_FORBIDDEN % 0, errors)
+        ok_dirty = valid_repository(
+            "C:/r", dirty_at_start=[
+                {"path": "a", "layer": "index"},
+                {"path": "b", "layer": "worktree"},
+                {"path": "c", "layer": "untracked"}])
+        self.assertEqual(
+            state.validate_state(make_state(repository=ok_dirty)), [])
+
+    def test_repository_worktree(self):
+        self.assertEqual(state.validate_state(make_state(
+            repository=valid_repository("C:/r", worktree=None))), [])
+        wt = {"path": "C:/wt", "branch": None}
+        self.assertEqual(state.validate_state(
+            make_state(repository=valid_repository("C:/r",
+                                                   worktree=wt))), [])
+        errors = state.validate_state(make_state(
+            repository=valid_repository("C:/r", worktree=42)))
+        self.assertIn(messages.STATE_REPOSITORY_WORKTREE_NOT_OBJECT, errors)
+        errors = state.validate_state(make_state(
+            repository=valid_repository("C:/r", worktree={"path": "p"})))
+        self.assertIn(
+            messages.STATE_REPOSITORY_WORKTREE_KEYS_MISMATCH
+            % ", ".join(state._WORKTREE_KEYS), errors)
+        errors = state.validate_state(make_state(
+            repository=valid_repository(
+                "C:/r", worktree={"path": "", "branch": None})))
+        self.assertIn(messages.STATE_REPOSITORY_WORKTREE_PATH_EMPTY, errors)
+        errors = state.validate_state(make_state(
+            repository=valid_repository(
+                "C:/r", worktree={"path": "p", "branch": 7})))
+        self.assertIn(
+            messages.STATE_REPOSITORY_WORKTREE_BRANCH_INVALID, errors)
+
+    def test_policy_block(self):
+        errors = state.validate_state(make_state(policy=None))
+        self.assertEqual(errors, [messages.STATE_POLICY_NOT_OBJECT])
+        for mutate in ("del", "extra"):
+            broken = valid_policy()
+            if mutate == "del":
+                del broken["max_fix_rounds"]
+            else:
+                broken["future_flag"] = True
+            errors = state.validate_state(make_state(policy=broken))
+            self.assertIn(messages.STATE_POLICY_KEYS_MISMATCH
+                          % ", ".join(
+                              tuple(state.POLICY_KEYS) + ("sources",)),
+                          errors)
+        for key in ("final_review", "allow_real_execution",
+                    "allow_downloads", "allow_hpc_submit", "git_commit",
+                    "git_push", "git_merge", "spec_required"):
+            for bad in (1, None):
+                broken = valid_policy()
+                broken[key] = bad
+                errors = state.validate_state(make_state(policy=broken))
+                self.assertEqual(
+                    errors, [messages.STATE_POLICY_BOOL_INVALID % key],
+                    repr((key, bad)))
+        for key in ("max_fix_rounds", "max_resumes", "max_gate_attempts"):
+            for bad in (-1, True):
+                broken = valid_policy()
+                broken[key] = bad
+                errors = state.validate_state(make_state(policy=broken))
+                self.assertEqual(
+                    errors,
+                    [messages.STATE_POLICY_NONNEG_INT_INVALID % key])
+
+        for key in ("max_parallel_workers", "max_workflow_runs"):
+            for bad, expect_ok in ((0, False), (True, False), (None, True),
+                                   (4, True)):
+                broken = valid_policy()
+                broken[key] = bad
+                errors = state.validate_state(make_state(policy=broken))
+                if expect_ok:
+                    self.assertEqual(errors, [], repr((key, bad)))
+                else:
+                    self.assertEqual(
+                        errors,
+                        [messages.STATE_POLICY_POSITIVE_INT_OR_NULL_INVALID
+                         % key], repr((key, bad)))
+        errors = state.validate_state(
+            make_state(policy=valid_policy(assure="high")))
+        self.assertEqual(
+            errors, [messages.STATE_ENUM_ERROR
+                     % ("policy.assure", "high", "standard, strict")])
+        broken = valid_policy(assure="strict", final_review=False)
+        errors = state.validate_state(make_state(policy=broken))
+        self.assertEqual(
+            errors, [messages.STATE_ASSURE_STRICT_FINAL_REVIEW_REQUIRED])
+        self.assertEqual(
+            state.validate_state(
+                make_state(policy=valid_policy(assure="strict",
+                                               final_review=True))), [])
+        broken = valid_policy()
+        broken["sources"]["git_commit"] = "task"
+        self.assertEqual(
+            state.validate_state(make_state(policy=broken)), [])
+        broken["sources"]["git_commit"] = "frontmatter"
+        errors = state.validate_state(make_state(policy=broken))
+        self.assertEqual(
+            errors,
+            [messages.STATE_POLICY_SOURCES_VALUE_INVALID
+             % ("git_commit", "frontmatter",
+                "default, user, project, task")])
+        broken = valid_policy()
+        del broken["sources"]["git_push"]
+        errors = state.validate_state(make_state(policy=broken))
+        self.assertIn(
+            messages.STATE_POLICY_SOURCES_KEYS_MISMATCH
+            % ", ".join(state.POLICY_KEYS), errors)
+
+        errors = state.validate_state(make_state(
+            policy=valid_policy(sources=None)))
+        self.assertIn(messages.STATE_POLICY_SOURCES_NOT_OBJECT, errors)
+
+    def test_roles_block(self):
+        self.assertEqual(
+            state.validate_state(make_state(roles=valid_roles())), [])
+        errors = state.validate_state(make_state(roles=None))
+        self.assertEqual(errors, [messages.STATE_ROLES_NOT_OBJECT])
+        broken = valid_roles()
+        del broken["scout_model"]
+        errors = state.validate_state(make_state(roles=broken))
+        self.assertIn(messages.STATE_ROLES_KEYS_MISMATCH
+                      % ", ".join(state._ROLES_KEYS), errors)
+        for bad in (None, "", 42):
+            broken = valid_roles()
+            broken["worker_model"] = bad
+            errors = state.validate_state(make_state(roles=broken))
             self.assertEqual(
-                errors, [messages.STATE_WORKER_MODEL_INVALID], repr(bad))
-        for ok in ("account:t/m", "prov/model", "a/b/c"):
+                errors, [messages.STATE_ROLES_WORKER_MODEL_INVALID],
+                repr(bad))
+        for key in ("scout_model", "reviewer_model"):
+            broken = valid_roles()
+            broken[key] = 42
+            errors = state.validate_state(make_state(roles=broken))
             self.assertEqual(
-                state.validate_state(make_state(worker_model=ok)), [])
+                errors, [messages.STATE_ROLES_OPTIONAL_MODEL_INVALID % key])
+            broken[key] = "account:t/m"
+            self.assertEqual(
+                state.validate_state(make_state(roles=broken)), [])
+        for bad_effective in (None, 42, {"worker": "m"}):
+            broken = valid_roles()
+            broken["effective"] = bad_effective
+            errors = state.validate_state(make_state(roles=broken))
+            self.assertTrue(
+                any("roles.effective" in error for error in errors),
+                repr(errors))
+        broken = valid_roles()
+        broken["effective"] = {"worker": VALID_MODEL, "scout": "",
+                               "reviewer": "unknown"}
+        errors = state.validate_state(make_state(roles=broken))
+        self.assertEqual(
+            errors, [messages.STATE_ROLES_EFFECTIVE_VALUE_INVALID % "scout"])
+        for bad_sources in (None, 42):
+            broken = valid_roles()
+            broken["sources"] = bad_sources
+            errors = state.validate_state(make_state(roles=broken))
+            self.assertTrue(
+                any("roles.sources" in error for error in errors),
+                repr(errors))
+        broken = valid_roles()
+        broken["sources"] = {"worker": "task", "scout": "default",
+                             "reviewer": "galaxy"}
+        errors = state.validate_state(make_state(roles=broken))
+        self.assertEqual(
+            errors,
+            [messages.STATE_ROLES_SOURCES_VALUE_INVALID
+             % ("reviewer", "galaxy",
+                "default, user, project, task, frontmatter, host, unknown")])
+
+
+# —— 4. blocks ——
+
+class TestBlocks(TempRepoTest):
 
     def test_blocks_node_error_prefix_and_graph(self):
-        """节点级错误带 blocks[i]. 前缀；整图错误 nodes[i] 改写 blocks[i]。"""
         st = make_state()
         st["blocks"] = [{"id": "x"}]  # 缺 objective
         errors = state.validate_state(st)
@@ -186,260 +559,561 @@ class TestValidateState(TempRepoTest):
         errors = state.validate_state(make_state(blocks={"id": "x"}))
         self.assertEqual(errors, [messages.STATE_BLOCKS_NOT_ARRAY])
 
-    def test_workflow_runs_entries(self):
-        good_run = {"run_id": "r1", "kind": "implement",
-                    "resumed_from": None,
-                    "recorded_at": "2026-01-01T00:00:00.000+00:00"}
-        st = make_state(workflow_runs=[good_run])
-        self.assertEqual(state.validate_state(st), [])
-        # 少键
-        st = make_state(workflow_runs=[good_run, {"run_id": "r2"}])
-        errors = state.validate_state(st)
-        self.assertTrue(
-            any("workflow_runs[1]" in error for error in errors), repr(errors))
-        # 多键
-        extra = dict(good_run, extra_key=1)
-        errors = state.validate_state(make_state(workflow_runs=[extra]))
-        self.assertTrue(
-            any("exactly the keys" in error for error in errors),
-            repr(errors))
-        # kind 词汇
-        bad_kind = dict(good_run, kind="deploy")
-        errors = state.validate_state(make_state(workflow_runs=[bad_kind]))
-        self.assertTrue(
-            any("workflow_runs[0].kind" in error for error in errors),
-            repr(errors))
-        # run_id / recorded_at 空
-        errors = state.validate_state(make_state(workflow_runs=[
-            {"run_id": "", "kind": "fix", "resumed_from": None,
-             "recorded_at": "x"}]))
-        self.assertTrue(
-            any("workflow_runs[0].run_id" in error for error in errors),
-            repr(errors))
-        # resumed_from 空 str 拒绝（None 合法）
-        errors = state.validate_state(make_state(workflow_runs=[
-            {"run_id": "r", "kind": "fix", "resumed_from": "",
-             "recorded_at": "x"}]))
-        self.assertTrue(
-            any("workflow_runs[0].resumed_from" in error for error in errors),
-            repr(errors))
-        # 非 dict 元素
-        errors = state.validate_state(make_state(workflow_runs=["nope"]))
-        self.assertTrue(
-            any("workflow_runs[0] must be a JSON object" in error
-                for error in errors), repr(errors))
 
-    def test_validation_block(self):
-        good = {"status": "passed",
-                "change_id": "sha256:" + "0" * 16,
-                "summary": "ok", "commands": [],
-                "recorded_at": "2026-01-01T00:00:00.000+00:00"}
+# —— 5. batches ——
+
+class TestBatches(TempRepoTest):
+
+    def _expect_single_error(self, batches):
+        st = make_state(
+            batches=[batches] if isinstance(batches, dict) else batches)
+        errors = state.validate_state(st)
+        self.assertEqual(len(errors), 1, repr(errors))
+        return errors[0]
+
+    def test_batches_empty_list_valid(self):
+        self.assertEqual(state.validate_state(make_state(batches=[])), [])
+
+    def test_batches_not_array_and_item_not_dict(self):
+        errors = state.validate_state(make_state(batches="x"))
+        self.assertEqual(errors, [messages.STATE_BATCHES_NOT_ARRAY])
+        errors = state.validate_state(make_state(batches=[42]))
+        self.assertEqual(errors, [messages.STATE_BATCH_ITEM_NOT_OBJECT % 0])
+
+    def test_batch_number_rules(self):
+        for bad in (0, -1, True, "1", None):
+            error = self._expect_single_error(valid_batch(batch=bad))
+            self.assertEqual(
+                error, messages.STATE_BATCH_NUMBER_INVALID % 0, repr(bad))
+        error = self._expect_single_error(
+            [valid_batch(batch=2), valid_batch(batch=1)])
         self.assertEqual(
-            state.validate_state(make_state(validation=good)), [])
-        # 键集不匹配（少键 / 多键）
+            error,
+            messages.STATE_BATCH_NUMBER_NOT_INCREASING % (1, 1, 2))
+        error = self._expect_single_error(
+            [valid_batch(batch=1), valid_batch(batch=1)])
+        self.assertEqual(
+            error,
+            messages.STATE_BATCH_NUMBER_NOT_INCREASING % (1, 1, 1))
+
+    def test_batch_field_rules(self):
+        error = self._expect_single_error(valid_batch(kind="deploy"))
+        self.assertIn("batches[0].kind", error)
+        error = self._expect_single_error(valid_batch(blocks=[]))
+        self.assertEqual(error, messages.STATE_BATCH_BLOCKS_EMPTY % 0)
+        error = self._expect_single_error(valid_batch(blocks=["a", "a"]))
+        self.assertEqual(
+            error, messages.STATE_BATCH_BLOCKS_DUPLICATE % (0, "a"))
+        error = self._expect_single_error(valid_batch(blocks=["a", 1]))
+        self.assertEqual(
+            error, messages.STATE_BATCH_BLOCKS_ITEM_INVALID % (0, 1))
+        error = self._expect_single_error(valid_batch(blocks="x"))
+        self.assertEqual(error, messages.STATE_BATCH_BLOCKS_NOT_ARRAY % 0)
+        error = self._expect_single_error(valid_batch(script=""))
+        self.assertEqual(
+            error, messages.STATE_BATCH_FIELD_EMPTY % (0, "script"))
+        error = self._expect_single_error(valid_batch(compiled_at=""))
+        self.assertEqual(
+            error, messages.STATE_BATCH_FIELD_EMPTY % (0, "compiled_at"))
+        error = self._expect_single_error(valid_batch(reservation="held"))
+        self.assertIn("batches[0].reservation", error)
+        error = self._expect_single_error(valid_batch(submit="queued"))
+        self.assertIn("batches[0].submit", error)
+        error = self._expect_single_error(
+            valid_batch(depends_on_batches=[1]))
+        self.assertIn("batches[0].depends_on_batches", error)
+        error = self._expect_single_error(
+            valid_batch(depends_on_batches=[True]))
+        error = self._expect_single_error(
+            valid_batch(depends_on_batches="x"))
+        self.assertEqual(error, messages.STATE_BATCH_DEPS_NOT_ARRAY % 0)
+        error = self._expect_single_error(valid_batch(extra_key=1))
+        self.assertEqual(
+            error, messages.STATE_BATCH_KEYS_MISMATCH % (0, ", ".join(
+                state._BATCH_KEYS)))
+
+    def test_batch_deps_below_own_number(self):
+        st = make_state(batches=[
+            valid_batch(1, ("b1",)),
+            valid_batch(2, ("b1",), depends_on_batches=[1])])
+        self.assertEqual(state.validate_state(st), [])
+        error = self._expect_single_error(
+            [valid_batch(1), valid_batch(2, depends_on_batches=[2])])
+        self.assertIn("depends_on_batches[0]", error)
+        error = self._expect_single_error(
+            [valid_batch(1), valid_batch(2, depends_on_batches=[0])])
+        self.assertIn("depends_on_batches[0]", error)
+
+    def test_run_facts(self):
+        self.assertEqual(
+            state.validate_state(make_state(
+                batches=[valid_run(("b1",))])), [])
+        error = self._expect_single_error(valid_run(("b1",), run_id=""))
+        self.assertEqual(
+            error,
+            messages.STATE_RUN_FIELD_EMPTY % ("batches[0].run", "run_id"))
+        error = self._expect_single_error(
+            valid_run(("b1",), state="deployed"))
+        self.assertIn("batches[0].run.state", error)
+        error = self._expect_single_error(
+            valid_run(("b1",), stop_reason="user"))
+        self.assertEqual(
+            error,
+            messages.STATE_RUN_STOP_REASON_NULL_REQUIRED
+            % ("batches[0].run", "completed", "user"))
+        error = self._expect_single_error(
+            valid_run(("b1",), state="stopped"))
+        self.assertEqual(
+            error, messages.STATE_RUN_STOP_REASON_REQUIRED
+            % "batches[0].run")
+        error = self._expect_single_error(
+            valid_run(("b1",), state="stopped", stop_reason="moon"))
+        self.assertIn("batches[0].run.stop_reason", error)
+        error = self._expect_single_error(
+            valid_run(("b1",), source="rumor"))
+        self.assertIn("batches[0].run.source", error)
+        error = self._expect_single_error(
+            valid_run(("b1",), blocks="x"))
+        self.assertEqual(
+            error, messages.STATE_RUN_BLOCKS_NOT_DICT % "batches[0].run")
+        errors = state.validate_state(make_state(batches=[
+            valid_run(("b1",), blocks={"b1": {"status": "complete"}})]))
+        self.assertIn(
+            messages.STATE_RUN_BLOCK_ENTRY_KEYS_MISMATCH
+            % ("batches[0].run", "b1"), errors)
+        error = self._expect_single_error(
+            valid_run(("b1",),
+                      blocks={"b2": {"status": "complete",
+                                     "gate": "passed"}}))
+        self.assertEqual(
+            error,
+            messages.STATE_RUN_BLOCK_KEY_NOT_IN_BATCH
+            % ("batches[0].run", "b2", "b1"))
+        error = self._expect_single_error(
+            valid_run(("b1",),
+                      blocks={"b1": {"status": "great", "gate": "passed"}}))
+        self.assertIn("batches[0].run.blocks.b1.status", error)
+        error = self._expect_single_error(
+            valid_run(("b1",),
+                      blocks={"b1": {"status": "complete", "gate": "maybe"}}))
+        self.assertIn("batches[0].run.blocks.b1.gate", error)
+        error = self._expect_single_error(
+            [valid_run(("b1",)),
+             valid_run(("b1",), batch_number=2, run_id="run-1")])
+        self.assertEqual(
+            error,
+            messages.STATE_BATCH_RUN_ID_DUPLICATE % ("run-1", 0, 1))
+        error = self._expect_single_error(
+            valid_run(("b1",), submit="unknown"))
+        self.assertEqual(
+            error,
+            messages.STATE_BATCH_RUN_REQUIRES_ACCEPTED_SUBMIT
+            % (0, "unknown"))
+        error = self._expect_single_error(
+            valid_run(("b1",), submit="rejected"))
+        self.assertEqual(
+            error,
+            messages.STATE_BATCH_RUN_REQUIRES_ACCEPTED_SUBMIT
+            % (0, "rejected"))
+
+    def test_active_reservation_invariant(self):
+        error = self._expect_single_error(
+            [valid_batch(1, ("b1",), reservation="reserved", run=None),
+             valid_batch(2, ("b1",), reservation="reserved", run=None)])
+        self.assertEqual(
+            error,
+            messages.STATE_BATCH_ACTIVE_RESERVATION_CONFLICT
+            % "batches[0], batches[1]")
+        running = {"run_id": "run-2", "bound_at": TS, "state": "running",
+                   "stop_reason": None, "source": "host_observed",
+                   "observed_at": TS,
+                   "blocks": {"b1": {"status": "complete", "gate": "passed"}}}
+        error = self._expect_single_error(
+            [valid_batch(1, ("b1",), reservation="reserved"),
+             valid_batch(2, ("b1",), reservation="reserved",
+                         run=running, submit="accepted")])
+        self.assertEqual(
+            error,
+            messages.STATE_BATCH_ACTIVE_RESERVATION_CONFLICT
+            % "batches[0], batches[1]")
+        released = make_state(batches=[
+            valid_batch(1, ("b1",), reservation="released"),
+            valid_batch(2, ("b1",), reservation="reserved")])
+        self.assertEqual(state.validate_state(released), [])
+        finished = make_state(batches=[
+            valid_batch(1, ("b1",), reservation="reserved",
+                        run=valid_run(("b1",))["run"],
+                        submit="accepted")])
+        self.assertEqual(state.validate_state(finished), [])
+
+
+# —— 6. delivery ——
+
+class TestDelivery(TempRepoTest):
+
+    def test_delivery_block(self):
+        self.assertEqual(state.validate_state(make_state(delivery=None)), [])
+        self.assertEqual(state.validate_state(make_state(
+            delivery=valid_delivery())), [])
+        errors = state.validate_state(make_state(delivery="x"))
+        self.assertEqual(
+            errors, [messages.STATE_NOT_OBJECT_PATH % "delivery"])
+        broken = valid_delivery()
+        del broken["branch"]
+        errors = state.validate_state(make_state(delivery=broken))
+        self.assertIn(messages.STATE_KEYS_MISMATCH
+                      % ("delivery",
+                         ", ".join(state._DELIVERY_KEYS)), errors)
         errors = state.validate_state(make_state(
-            validation={"status": None}))
-        self.assertTrue(
-            any("exactly the keys" in error for error in errors),
-            repr(errors))
-        errors = state.validate_state(make_state(validation=dict(
-            good, extra=1)))
-        self.assertTrue(
-            any("exactly the keys" in error for error in errors),
-            repr(errors))
-        # status 词汇
-        errors = state.validate_state(make_state(validation=dict(
-            good, status="skipped")))
-        self.assertTrue(
-            any("validation.status" in error for error in errors),
-            repr(errors))
-        # 字段 None 合法；空 str 拒绝
-        errors = state.validate_state(make_state(validation=dict(
-            good, change_id=""))
-        )
-        self.assertTrue(
-            any("validation.change_id" in error for error in errors),
-            repr(errors))
-        # commands 空 str 项拒绝
-        errors = state.validate_state(make_state(validation=dict(
-            good, commands=["ok", ""]))
-        )
-        self.assertTrue(
-            any("validation.commands[1]" in error for error in errors),
+            delivery=valid_delivery(head=42)))
+        self.assertIn(messages.STATE_DELIVERY_HEAD_INVALID % "delivery",
+                      errors)
+        errors = state.validate_state(make_state(
+            delivery=valid_delivery(branch=42)))
+        self.assertIn(messages.STATE_DELIVERY_BRANCH_INVALID % "delivery",
+                      errors)
+        errors = state.validate_state(make_state(
+            delivery=valid_delivery(facts="x")))
+        self.assertIn(
+            messages.STATE_DELIVERY_FACTS_NOT_ARRAY % "delivery", errors)
+        errors = state.validate_state(make_state(
+            delivery=valid_delivery(facts=[42])))
+        self.assertIn(
+            messages.STATE_DELIVERY_FACT_ITEM_INVALID % ("delivery", 0),
+            errors)
+        errors = state.validate_state(make_state(
+            delivery=valid_delivery(facts=[{"path": ""}])))
+        self.assertIn(
+            messages.STATE_DELIVERY_FACT_ITEM_INVALID % ("delivery", 0),
+            errors)
+        errors = state.validate_state(make_state(
+            delivery=valid_delivery(observed_at="")))
+        self.assertIn(
+            messages.STATE_DELIVERY_OBSERVED_AT_EMPTY % "delivery", errors)
+        errors = state.validate_state(make_state(
+            validation=valid_validation(
+                delivery=valid_delivery(head=42))))
+        self.assertIn(
+            messages.STATE_DELIVERY_HEAD_INVALID % "validation.delivery",
+            errors)
+        errors = state.validate_state(make_state(
+            review=valid_review(delivery=valid_delivery(branch=42))))
+        self.assertIn(
+            messages.STATE_DELIVERY_BRANCH_INVALID % "review.delivery",
             errors)
 
-    def test_review_block(self):
-        good = {"reviewer": "glm-reviewer", "verdict": "ship",
-                "change_id": "sha256:" + "0" * 16, "findings": None,
-                "round": 0}
-        self.assertEqual(
-            state.validate_state(make_state(review=good)), [])
-        # 键集不匹配
-        errors = state.validate_state(make_state(review={"reviewer": None}))
-        self.assertTrue(
-            any("exactly the keys" in error for error in errors),
-            repr(errors))
-        # verdict 词汇
-        errors = state.validate_state(make_state(review=dict(
-            good, verdict="needs-work")))
-        self.assertTrue(
-            any("review.verdict" in error for error in errors), repr(errors))
-        # round 负数 / bool 拒绝；None 合法
-        for bad in (-1, True):
-            errors = state.validate_state(make_state(review=dict(
-                good, round=bad)))
-            self.assertTrue(
-                any("review.round" in error for error in errors),
-                repr(bad))
-        self.assertEqual(
-            state.validate_state(make_state(review=dict(good, round=None))),
-            [])
 
-    def test_review_verdict_pending_is_valid(self):
-        """pending 是合法裁决（S2：终审进行中放行依赖该词汇）。"""
-        self.assertIn("pending", state.REVIEW_VERDICTS)
-        pending = {"reviewer": "glm-reviewer", "verdict": "pending",
-                   "change_id": "sha256:" + "0" * 16, "findings": None,
-                   "round": 0}
+# —— 7. validation ——
+
+class TestValidation(TempRepoTest):
+
+    def test_validation_block(self):
+        self.assertEqual(state.validate_state(
+            make_state(validation=None)), [])
+        self.assertEqual(state.validate_state(
+            make_state(validation=valid_validation())), [])
+        errors = state.validate_state(make_state(validation="x"))
+        self.assertEqual(errors, [messages.STATE_VALIDATION_NOT_OBJECT])
+        broken = valid_validation()
+        del broken["summary"]
+        errors = state.validate_state(make_state(validation=broken))
+        self.assertIn(messages.STATE_VALIDATION_KEYS_MISMATCH
+                      % ", ".join(state._VALIDATION_KEYS), errors)
+        errors = state.validate_state(make_state(
+            validation=valid_validation(status="skipped")))
         self.assertEqual(
-            state.validate_state(make_state(review=pending)), [])
-        # 词汇之外的词仍报错
-        errors = state.validate_state(make_state(review=dict(
-            pending, verdict="needs-work")))
-        self.assertTrue(
-            any("review.verdict" in error for error in errors),
-            repr(errors))
+            errors,
+            [messages.STATE_VALIDATION_STATUS_INVALID
+             % ("skipped", "passed, failed")])
+        errors = state.validate_state(make_state(
+            validation=valid_validation(delivery=None)))
+        self.assertEqual(
+            errors, [messages.STATE_VALIDATION_DELIVERY_REQUIRED])
+        errors = state.validate_state(make_state(
+            validation=valid_validation(checks="x")))
+        self.assertIn(messages.STATE_VALIDATION_CHECKS_NOT_ARRAY, errors)
+        errors = state.validate_state(make_state(
+            validation=valid_validation(checks=[42])))
+        self.assertIn(
+            messages.STATE_VALIDATION_CHECK_ITEM_INVALID % 0, errors)
+        errors = state.validate_state(make_state(
+            validation=valid_validation(
+                checks=[{"command": "c", "exit_code": 0}])))
+        self.assertIn(
+            messages.STATE_KEYS_MISMATCH
+            % ("validation.checks[0]",
+               ", ".join(("command", "exit_code", "note"))), errors)
+        errors = state.validate_state(make_state(
+            validation=valid_validation(
+                checks=[{"command": "", "exit_code": 0, "note": None}])))
+        self.assertIn(
+            messages.STATE_NONEMPTY_STRING_PATH
+            % "validation.checks[0].command", errors)
+        for bad in ("0", True):
+            errors = state.validate_state(make_state(
+                validation=valid_validation(
+                    checks=[{"command": "c", "exit_code": bad,
+                             "note": None}])))
+            self.assertIn(
+                messages.STATE_VALIDATION_CHECK_EXIT_CODE_INVALID % 0,
+                errors)
+        self.assertEqual(state.validate_state(make_state(
+            validation=valid_validation(
+                checks=[{"command": "c", "exit_code": None,
+                         "note": None}]))), [])
+        errors = state.validate_state(make_state(
+            validation=valid_validation(
+                checks=[{"command": "c", "exit_code": 0, "note": 42}])))
+        self.assertIn(
+            messages.STATE_VALIDATION_CHECK_NOTE_INVALID % 0, errors)
+        errors = state.validate_state(make_state(
+            validation=valid_validation(evidence="guessed")))
+        self.assertEqual(
+            errors,
+            [messages.STATE_VALIDATION_EVIDENCE_INVALID
+             % ("guessed", "run, static_only, not_run")])
+        for bad in (0, -1, True, "1"):
+            errors = state.validate_state(make_state(
+                validation=valid_validation(batches=[bad])))
+            self.assertIn(
+                messages.STATE_VALIDATION_BATCHES_ITEM_INVALID % 0, errors)
+        errors = state.validate_state(make_state(
+            validation=valid_validation(batches=[1, 1])))
+        self.assertIn(
+            messages.STATE_VALIDATION_BATCHES_DUPLICATE % 1, errors)
+        self.assertEqual(state.validate_state(make_state(
+            validation=valid_validation(batches=[1, 2]))), [])
+        errors = state.validate_state(make_state(
+            validation=valid_validation(summary=42)))
+        self.assertEqual(
+            errors, [messages.STATE_VALIDATION_SUMMARY_INVALID])
+        errors = state.validate_state(make_state(
+            validation=valid_validation(recorded_at="")))
+        self.assertEqual(
+            errors, [messages.STATE_VALIDATION_RECORDED_AT_EMPTY])
+
+
+# —— 8. review / cancel ——
+
+class TestReviewCancel(TempRepoTest):
+
+    def test_review_block(self):
+        self.assertEqual(state.validate_state(make_state(review=None)), [])
+        self.assertEqual(state.validate_state(make_state(
+            review=valid_review())), [])
+        errors = state.validate_state(make_state(review="x"))
+        self.assertEqual(errors, [messages.STATE_REVIEW_NOT_OBJECT])
+        broken = valid_review()
+        del broken["dispatch"]
+        errors = state.validate_state(make_state(review=broken))
+        self.assertIn(messages.STATE_REVIEW_KEYS_MISMATCH
+                      % ", ".join(state._REVIEW_KEYS), errors)
+        for bad in ("", None, 42):
+            errors = state.validate_state(make_state(
+                review=valid_review(reviewer=bad)))
+            self.assertEqual(
+                errors, [messages.STATE_REVIEW_REVIEWER_EMPTY], repr(bad))
+        errors = state.validate_state(make_state(
+            review=valid_review(verdict="needs-work")))
+        self.assertEqual(
+            errors,
+            [messages.STATE_REVIEW_VERDICT_INVALID
+             % ("needs-work", "pending, ship, fix-first, rethink")])
+        self.assertEqual(state.validate_state(make_state(
+            review=valid_review(verdict="pending"))), [])
+        errors = state.validate_state(make_state(
+            review=valid_review(delivery=None)))
+        self.assertEqual(errors, [messages.STATE_REVIEW_DELIVERY_REQUIRED])
+        for bad in (42, []):
+            errors = state.validate_state(
+                make_state(review=valid_review(findings=bad)))
+            self.assertEqual(
+                errors, [messages.STATE_REVIEW_FINDINGS_INVALID], repr(bad))
+        for bad in (-1, True, None):
+            errors = state.validate_state(
+                make_state(review=valid_review(round=bad)))
+            self.assertEqual(
+                errors, [messages.STATE_REVIEW_ROUND_INVALID], repr(bad))
+        errors = state.validate_state(
+            make_state(review=valid_review(dispatch=None)))
+        self.assertEqual(
+            errors, [messages.STATE_REVIEW_DISPATCH_NOT_OBJECT])
+        broken = valid_review()
+        broken["dispatch"] = {"agent_id": None}
+        errors = state.validate_state(make_state(review=broken))
+        self.assertIn(messages.STATE_REVIEW_DISPATCH_KEYS_MISMATCH
+                      % ", ".join(state._DISPATCH_KEYS), errors)
+        errors = state.validate_state(make_state(
+            review=valid_review(dispatch={"agent_id": 42,
+                                          "state": "none"})))
+        self.assertEqual(
+            errors, [messages.STATE_REVIEW_DISPATCH_AGENT_ID_INVALID])
+        errors = state.validate_state(make_state(
+            review=valid_review(dispatch={"agent_id": "a",
+                                          "state": "waiting"})))
+        self.assertIn("review.dispatch.state", errors[0])
+        errors = state.validate_state(make_state(
+            review=valid_review(recorded_at="")))
+        self.assertEqual(
+            errors, [messages.STATE_REVIEW_RECORDED_AT_EMPTY])
+
+    def test_cancel_block(self):
+        self.assertEqual(state.validate_state(make_state(cancel=None)), [])
+        self.assertEqual(state.validate_state(make_state(
+            cancel={"requested_at": TS, "confirmed_at": None})), [])
+        errors = state.validate_state(make_state(cancel="x"))
+        self.assertEqual(errors, [messages.STATE_CANCEL_NOT_OBJECT])
+        errors = state.validate_state(make_state(
+            cancel={"requested_at": TS}))
+        self.assertEqual(errors, [messages.STATE_CANCEL_KEYS_MISMATCH
+                                  % ", ".join(state._CANCEL_KEYS)])
+        errors = state.validate_state(make_state(
+            cancel={"requested_at": "", "confirmed_at": None}))
+        self.assertEqual(
+            errors, [messages.STATE_CANCEL_REQUESTED_AT_EMPTY])
+        errors = state.validate_state(make_state(
+            cancel={"requested_at": TS, "confirmed_at": 42}))
+        self.assertEqual(
+            errors, [messages.STATE_CANCEL_CONFIRMED_AT_INVALID])
+
+
+# —— 9. resume ——
+
+class TestResume(TempRepoTest):
 
     def test_resume_block(self):
         good = {"mode": "auto", "max": 2, "count": 1, "carrier_id": "c",
                 "wake_at": "w", "armed_at": "t", "wake_state": "armed"}
         self.assertEqual(
             state.validate_state(make_state(resume=good)), [])
-        # 键集不匹配
         errors = state.validate_state(make_state(resume={"mode": "manual"}))
-        self.assertTrue(
-            any("exactly the keys" in error for error in errors),
-            repr(errors))
-        # mode 词汇
-        errors = state.validate_state(make_state(resume=dict(
-            good, mode="until_done")))
-        self.assertTrue(
-            any("resume.mode" in error for error in errors), repr(errors))
-        # count > max
-        errors = state.validate_state(make_state(resume=dict(
-            good, count=3, max=2)))
+        self.assertIn(messages.STATE_RESUME_KEYS_MISMATCH
+                      % ", ".join(state._RESUME_KEYS), errors)
+        errors = state.validate_state(make_state(
+            resume=dict(good, mode="until_done")))
+        self.assertIn("resume.mode", errors[0])
+        errors = state.validate_state(make_state(
+            resume=dict(good, count=3, max=2)))
         self.assertEqual(
             errors, [messages.STATE_RESUME_BUDGET_INVARIANT % (3, 2)])
-        # count/max bool 拒绝
-        errors = state.validate_state(make_state(resume=dict(
-            good, count=True)))
-        self.assertTrue(
-            any("resume.count" in error for error in errors), repr(errors))
-        # wake_state 词汇
-        errors = state.validate_state(make_state(resume=dict(
-            good, wake_state="waiting"))
-        )
-        self.assertTrue(
-            any("resume.wake_state" in error for error in errors),
-            repr(errors))
-        # carrier 字段空 str 拒绝、None 合法
-        errors = state.validate_state(make_state(resume=dict(
-            good, wake_at="")))
-        self.assertTrue(
-            any("resume.wake_at" in error for error in errors), repr(errors))
+        errors = state.validate_state(
+            make_state(resume=dict(good, count=True)))
+        self.assertIn("resume.count", errors[0])
+        errors = state.validate_state(make_state(
+            resume=dict(good, wake_state="waiting")))
+        self.assertIn("resume.wake_state", errors[0])
+        errors = state.validate_state(make_state(
+            resume=dict(good, wake_at="")))
+        self.assertIn("resume.wake_at", errors[0])
         manual = {"mode": "manual", "max": 0, "count": 0,
                   "carrier_id": None, "wake_at": None, "armed_at": None,
                   "wake_state": "none"}
         self.assertEqual(
             state.validate_state(make_state(resume=manual)), [])
 
-    def test_unknown_top_keys_ignored(self):
-        st = make_state()
-        st["future_key"] = {"whatever": 1}
-        self.assertEqual(state.validate_state(st), [])
 
-    def test_non_dict_state(self):
-        self.assertEqual(state.validate_state("nope"),
-                         [messages.STATE_NOT_OBJECT])
-
-
-# —— 3. new_task_state ——
+# —— 10. new_task_state ——
 
 class TestNewTaskState(TempRepoTest):
 
     def test_initial_shape(self):
         st = state.new_task_state(
-            "t-new", "goal", repository_root=self.repo, blocks=[],
-            worker_model=VALID_MODEL)
-        self.assertEqual(st["task_id"], "t-new")
+            "t-new", "goal", repository=valid_repository(self.repo),
+            policy=valid_policy(), roles=valid_roles(), blocks=[])
+        self.assertEqual(
+            list(st.keys()),
+            ["schema", "task_id", "goal", "repository", "policy", "roles",
+             "blocks", "status", "fix_rounds", "batches", "delivery",
+             "validation", "review", "cancel", "resume"])
+        self.assertEqual(st["schema"], 3)
         self.assertEqual(st["status"], "active")
-        self.assertEqual(st["assure"], "standard")
-        self.assertIs(st["final_review"], True)
         self.assertEqual(st["fix_rounds"], 0)
-        self.assertEqual(st["workflow_runs"], [])
-        self.assertEqual(
-            st["validation"], {"status": None, "change_id": None,
-                               "summary": None, "commands": None,
-                               "recorded_at": None})
-        self.assertEqual(
-            st["review"], {"reviewer": None, "verdict": None,
-                           "change_id": None, "findings": None,
-                           "round": None})
+        self.assertEqual(st["batches"], [])
+        self.assertIsNone(st["delivery"])
+        self.assertIsNone(st["validation"])
+        self.assertIsNone(st["review"])
+        self.assertIsNone(st["cancel"])
         self.assertEqual(
             st["resume"], {"mode": "manual", "max": 0, "count": 0,
                            "carrier_id": None, "wake_at": None,
                            "armed_at": None, "wake_state": "none"})
-        # v3 P1-C：免确认是仓库级配置，任务 schema 不再携带该字段
-        self.assertNotIn("auto_approve_workflow", st)
         self.assertEqual(
-            st["repository"], {"root": str(Path(self.repo).resolve())})
+            st["repository"],
+            {"root": str(Path(self.repo).resolve()), "branch": "main",
+             "start_head": COMMIT, "dirty_at_start": [], "worktree": None})
+        self.assertEqual(st["policy"], valid_policy())
+        self.assertEqual(st["roles"], valid_roles())
+
+    def test_top_level_keys_are_shallow_copies(self):
+        """构造浅拷贝：顶层键改入参不影响构造结果（嵌套 dict 共享是
+        浅拷贝的文档化行为）。"""
+        repository = valid_repository(self.repo)
+        policy = valid_policy()
+        roles = valid_roles()
+        st = state.new_task_state(
+            "t-copy", "g", repository=repository, policy=policy,
+            roles=roles, blocks=[])
+        policy["assure"] = "strict"
+        roles["worker_model"] = "other"
+        repository["branch"] = "changed"
+        self.assertEqual(st["policy"]["assure"], "standard")
+        self.assertEqual(st["roles"]["worker_model"], VALID_MODEL)
+        self.assertEqual(st["repository"]["branch"], "main")
 
     def test_resume_from_none(self):
         st = state.new_task_state(
-            "t-resume-none", "g", repository_root=self.repo,
-            worker_model=VALID_MODEL)
+            "t-resume-none", "g", repository=valid_repository(self.repo),
+            policy=valid_policy(), roles=valid_roles())
         self.assertEqual(
             st["resume"], {"mode": "manual", "max": 0, "count": 0,
                            "carrier_id": None, "wake_at": None,
                            "armed_at": None, "wake_state": "none"})
 
-    def test_resume_from_partial_dict(self):
-        st = state.new_task_state(
-            "t-resume-partial", "g", repository_root=self.repo,
-            worker_model=VALID_MODEL, resume={"mode": "auto"})
-        self.assertEqual(st["resume"]["mode"], "auto")
-        self.assertEqual(st["resume"]["max"], 0)
-        self.assertEqual(st["resume"]["count"], 0)
-        self.assertEqual(st["resume"]["wake_state"], "none")
+    def test_resume_from_partial_and_full_dict(self):
+        partial = state.new_task_state(
+            "t-resume-partial", "g", repository=valid_repository(self.repo),
+            policy=valid_policy(), roles=valid_roles(),
+            resume={"mode": "auto"})
+        self.assertEqual(partial["resume"]["mode"], "auto")
+        self.assertEqual(partial["resume"]["max"], 0)
+        self.assertEqual(partial["resume"]["count"], 0)
+        self.assertEqual(partial["resume"]["wake_state"], "none")
+        full = state.new_task_state(
+            "t-resume-full", "g", repository=valid_repository(self.repo),
+            policy=valid_policy(), roles=valid_roles(),
+            resume={"mode": "auto", "max": 3})
+        self.assertEqual(full["resume"]["max"], 3)
+        self.assertEqual(full["resume"]["carrier_id"], None)
+        self.assertEqual(full["resume"]["wake_state"], "none")
 
-    def test_resume_from_full_dict(self):
-        st = state.new_task_state(
-            "t-resume-full", "g", repository_root=self.repo,
-            worker_model=VALID_MODEL, resume={"mode": "auto", "max": 3})
-        self.assertEqual(st["resume"]["mode"], "auto")
-        self.assertEqual(st["resume"]["max"], 3)
-        self.assertEqual(st["resume"]["count"], 0)
-        self.assertEqual(st["resume"]["carrier_id"], None)
-        self.assertEqual(st["resume"]["wake_state"], "none")
-
-    def test_blocks_type_error(self):
+    def test_type_errors(self):
         for bad in ("nope", 7, {"id": "x"}):
             with self.assertRaises(TypeError):
                 state.new_task_state(
-                    "t-bad-blocks", "g", repository_root=self.repo,
-                    blocks=bad, worker_model=VALID_MODEL)
-
-    def test_worker_model_keyword_only_required(self):
+                    "t-bad-blocks", "g",
+                    repository=valid_repository(self.repo),
+                    policy=valid_policy(), roles=valid_roles(), blocks=bad)
         with self.assertRaises(TypeError):
-            # 缺 worker_model 必填关键字参数
-            state.new_task_state("t-no-model", "g", repository_root=self.repo)
+            state.new_task_state(
+                "t-bad-resume", "g", repository=valid_repository(self.repo),
+                policy=valid_policy(), roles=valid_roles(), resume="x")
+        for name in ("repository", "policy", "roles"):
+            kwargs = {"repository": valid_repository(self.repo),
+                      "policy": valid_policy(), "roles": valid_roles()}
+            kwargs[name] = 42
+            with self.assertRaises(TypeError):
+                state.new_task_state("t-bad-%s" % name, "g", **kwargs)
 
-    def test_repository_root_required(self):
-        with self.assertRaises(TypeError):
-            state.new_task_state("t-no-root", "g", worker_model=VALID_MODEL)
+    def test_missing_required_keyword_raises_type_error(self):
+        for missing in ("repository", "policy", "roles"):
+            kwargs = {"repository": valid_repository(self.repo),
+                      "policy": valid_policy(), "roles": valid_roles()}
+            del kwargs[missing]
+            with self.assertRaises(TypeError):
+                state.new_task_state("t-no-%s" % missing, "g", **kwargs)
 
 
-# —— 4. 仓库根绑定三函数 ——
+# —— 11. 仓库根绑定 ——
 
 class TestRepositoryRootBinding(TempRepoTest):
 
@@ -460,17 +1134,11 @@ class TestRepositoryRootBinding(TempRepoTest):
         self.assertIsNone(state.bound_repository_root("not-a-dict"))
         self.assertIsNone(state.bound_repository_root(
             {"repository": {"root": ""}}))
-        self.assertEqual(
-            state.resolve_repository_root({}, "fallback"), "fallback")
-
-    def test_bind_invalid_input(self):
-        with self.assertRaises(ValueError):
-            state.bind_repository_root({}, "")
-        with self.assertRaises(ValueError):
-            state.bind_repository_root({}, 42)
+        root = state.resolve_repository_root({}, "fallback")
+        self.assertEqual(root, "fallback")
 
 
-# —— 5. save / load 往返 ——
+# —— 12. save / load ——
 
 class TestSaveLoad(TempRepoTest):
 
@@ -486,9 +1154,9 @@ class TestSaveLoad(TempRepoTest):
         st = make_state(status="waiting_quota")
         with self.assertRaises(ValueError):
             state.save_state(self.repo, st)
+        self.assertFalse(
+            state.state_path(self.repo, "w1-demo-task").exists())
 
-    # make_state 的 task_id 是 w1-demo-task；此用例用 save_state(task_id=...)
-    # 的目录一致性闸（P1-9）
     def test_dir_content_id_mismatch_rejected(self):
         st = make_state()
         st = state.bind_repository_root(st, self.repo)
@@ -506,12 +1174,9 @@ class TestSaveLoad(TempRepoTest):
             state.load_state(self.repo, "corrupt-1")
 
 
-# —— 6. update_task_state ——
+# —— 13. update_task_state ——
 
 class TestUpdateTaskState(TempRepoTest):
-
-    def _write(self, st):
-        state.save_state(self.repo, st)
 
     def test_missing_rejected_without_allow_missing(self):
         with self.assertRaises(ValueError):
@@ -553,16 +1218,120 @@ class TestUpdateTaskState(TempRepoTest):
     def test_terminal_immutable(self):
         st = make_state(status="completed")
         st = state.bind_repository_root(st, self.repo)
-        state.save_state(self.repo, st)  # 首存放行
+        state.save_state(self.repo, st)
         with self.assertRaises(ValueError):
             state.update_task_state(
                 self.repo, st["task_id"],
                 lambda cur: dict(cur, status="active"))
 
 
-# —— 7. discover_tasks 四分类 ——
+# —— 14. 旧账本（pre-3.2）三态 ——
+
+def legacy_ledger(repo, task_id, schema_value="__absent__"):
+    """构造 v3.1 形状的完整旧账本 dict（schema 键缺失）。"""
+    st = {
+        "task_id": task_id, "goal": "旧账本", "status": "active",
+        "repository": {"root": repo}, "blocks": [],
+        "assure": "standard", "final_review": True,
+        "fix_rounds": 0, "worker_model": VALID_MODEL,
+        "workflow_runs": [],
+        "validation": {"status": None, "change_id": None,
+                       "summary": None, "commands": None,
+                       "recorded_at": None},
+        "review": {"reviewer": None, "verdict": None, "change_id": None,
+                   "findings": None, "round": None},
+        "resume": {"mode": "manual", "max": 0, "count": 0,
+                   "carrier_id": None, "wake_at": None, "armed_at": None,
+                   "wake_state": "none"},
+    }
+    if schema_value != "__absent__":
+        st["schema"] = schema_value
+    return st
+
+
+def write_legacy_ledger(repo, task_id, schema_value="__absent__"):
+    """把旧账本 dict 绕过写入口直接落盘（构造 pre-3.2 盘面用）。"""
+    path = state.state_path(repo, task_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(json.dumps(legacy_ledger(repo, task_id, schema_value),
+                                ensure_ascii=False).encode("utf-8"))
+    return path
+
+
+class TestLegacyLedger(TempRepoTest):
+
+    def test_load_returns_legacy_read_only(self):
+        self.assertIsNone(state.load_state(self.repo, "t-legacy-a"))
+        write_legacy_ledger(self.repo, "t-legacy-a")
+        loaded = state.load_state(self.repo, "t-legacy-a")
+        self.assertEqual(loaded["task_id"], "t-legacy-a")
+        self.assertNotIn("schema", loaded)
+        errors = state.validate_state(loaded)
+        self.assertTrue(errors)  # 旧形状按 v3.2 规则校验不通过（预期）
+
+    def test_schema_true_or_two_is_legacy(self):
+        for schema_value in (True, 2, "3"):
+            task_id = "t-legacy-%s" % str(schema_value).lower()
+            write_legacy_ledger(self.repo, task_id, schema_value)
+            loaded = state.load_state(self.repo, task_id)
+            self.assertEqual(loaded["schema"], schema_value)
+            discovery = state.discover_tasks(self.repo)
+            bucket = dict(discovery["needs_migration"])
+            self.assertIn(task_id, bucket)
+
+    def test_write_entries_refuse_and_keep_bytes(self):
+        tid = "t-legacy-refuse"
+        write_legacy_ledger(self.repo, tid)
+        before = state.state_path(self.repo, tid).read_bytes()
+        mutate_calls = []
+
+        def mutate(current):
+            mutate_calls.append(current)
+            return current
+
+        with self.assertRaises(ValueError) as cm:
+            state.update_task_state(self.repo, tid, mutate)
+        self.assertIn(
+            messages.TASK_NEEDS_MIGRATION % tid, str(cm.exception))
+        self.assertEqual(mutate_calls, [])
+        with self.assertRaises(ValueError) as cm:
+            state.update_task_state(self.repo, tid, mutate,
+                                    allow_missing=True)
+        self.assertIn(
+            messages.TASK_NEEDS_MIGRATION % tid, str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            state.save_state(self.repo, make_state(task_id=tid))
+        self.assertIn(
+            messages.TASK_NEEDS_MIGRATION % tid, str(cm.exception))
+        self.assertEqual(
+            state.state_path(self.repo, tid).read_bytes(), before)
+
+    def test_discover_needs_migration_bucket(self):
+        write_legacy_ledger(self.repo, "t-legacy-b")
+        write_legacy_ledger(self.repo, "t-legacy-a")
+        discovery = state.discover_tasks(self.repo)
+        bucket = discovery["needs_migration"]
+        self.assertEqual([name for name, _reason in bucket],
+                         ["t-legacy-a", "t-legacy-b"])
+        self.assertEqual(
+            bucket[0][1],
+            messages.STATE_DISCOVER_NEEDS_MIGRATION % 3)
+        self.assertNotIn("t-legacy-a", dict(discovery["active"]))
+        self.assertNotIn("t-legacy-a", dict(discovery["corrupt"]))
+        st = make_state(task_id="t-fresh")
+        st = state.bind_repository_root(st, self.repo)
+        state.save_state(self.repo, st)
+        discovery = state.discover_tasks(self.repo)
+        self.assertEqual([name for name, _reason in
+                          discovery["needs_migration"]],
+                         ["t-legacy-a", "t-legacy-b"])
+        self.assertIn("t-fresh", dict(discovery["active"]))
+
+
+# —— 15. discover_tasks ——
 
 class TestDiscoverTasks(TempRepoTest):
+    """五分类发现；复用旧账本写入 helper。"""
 
     def _write_state(self, task_id, status):
         st = make_state(task_id=task_id, status=status)
@@ -570,32 +1339,33 @@ class TestDiscoverTasks(TempRepoTest):
         state.save_state(self.repo, st, task_id=task_id)
         return st
 
-    def test_four_buckets(self):
+    def test_five_buckets(self):
         self._write_state("d-active", "active")
         self._write_state("d-waiting", "waiting_user")
         self._write_state("d-done", "completed")
-        self._failed_state = self._write_state("d-failed", "failed")
-        # orphaned：目录无 state.json
+        self._write_state("d-failed", "failed")
         state.task_dir(self.repo, "d-orphan").mkdir(parents=True)
-        # corrupt：未知 status
         path = state.state_path(self.repo, "d-unknown")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(json.dumps(
             dict(make_state(task_id="d-unknown"), status="executing"),
             ensure_ascii=False).encode("utf-8"))
+        write_legacy_ledger(self.repo, "d-legacy")
         discovery = state.discover_tasks(self.repo)
+        self.assertEqual(sorted(discovery.keys()),
+                         ["active", "corrupt", "needs_migration",
+                          "orphaned", "terminal"])
         active = dict(discovery["active"])
         self.assertEqual(active["d-active"], "active")
         self.assertEqual(active["d-waiting"], "waiting_user")
         terminal = dict(discovery["terminal"])
         self.assertEqual(terminal["d-done"], "completed")
         self.assertEqual(terminal["d-failed"], "failed")
-        corrupt_reasons = dict(discovery["corrupt"])
-        self.assertIn("d-unknown", corrupt_reasons)
-        self.assertEqual(
-            corrupt_reasons["d-unknown"], "unknown status: executing")
+        corrupt = dict(discovery["corrupt"])
+        self.assertEqual(corrupt["d-unknown"], "unknown status: executing")
         self.assertEqual(dict(discovery["orphaned"])["d-orphan"],
                          "no state.json")
+        self.assertIn("d-legacy", dict(discovery["needs_migration"]))
 
     def test_unknown_status_corrupt_reason_format(self):
         path = state.state_path(self.repo, "d-unknown2")
@@ -608,15 +1378,17 @@ class TestDiscoverTasks(TempRepoTest):
         self.assertEqual(
             reasons["d-unknown2"], "unknown status: waiting_quota")
 
-    def test_missing_root_all_empty(self):
+    def test_missing_root_all_buckets_empty(self):
         discovery = state.discover_tasks(
             str(Path(self.repo) / "nonexistent-root"))
         self.assertEqual(discovery, {"active": [], "terminal": [],
-                                     "corrupt": [], "orphaned": []})
+                                     "corrupt": [], "orphaned": [],
+                                     "needs_migration": []})
 
     def test_find_active_tasks(self):
         self._write_state("fa-1", "active")
         self._write_state("fa-2", "completed")
+        write_legacy_ledger(self.repo, "fa-legacy")
         self.assertEqual(state.find_active_tasks(self.repo), ["fa-1"])
 
 

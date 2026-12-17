@@ -118,16 +118,35 @@ class TestAppendEvent(JournalTestCase):
     def test_event_name_outside_vocabulary_rejected_before_io(self):
         """非法事件名抛 JournalError 且文件未被创建（封闭词汇强制）。"""
         for bad_name in ("route_selected", "task_created", "completed",
-                         "waiting_quota", "gate_blocked", "implementation_started"):
+                         "waiting_quota", "gate_blocked", "implementation_started",
+                         "workflow_started"):
             with self.assertRaises(journal.JournalError) as cm:
                 journal.append_event(self.root, TASK_ID, {"event": bad_name})
             self.assertIn("allowed task events", str(cm.exception))
         self.assertFalse(journal.journal_path(self.root, TASK_ID).exists())
-        # 恰八名逐一合法写入（词汇内不受限）
+        # 恰十二名逐一合法写入（词汇内不受限）
         for name in journal.TASK_EVENTS:
             journal.append_event(self.root, TASK_ID, {"event": name})
         names = [e["event"] for e in journal.read_events(self.root, TASK_ID)]
         self.assertEqual(names, list(journal.TASK_EVENTS))
+
+    def test_cancel_requested_appendable_and_workflow_started_rejected(self):
+        """v3.2 词汇：cancel_requested 可追加；旧事件名 workflow_started
+        随批次事实模型退役、被封闭词汇拒绝。"""
+        self.assertIn("cancel_requested", journal.TASK_EVENTS)
+        written = journal.append_event(
+            self.root, TASK_ID,
+            {"event": "cancel_requested", "requested_by": "user"})
+        self.assertEqual(written["event"], "cancel_requested")
+        self.assertEqual(written.get("requested_by"), "user")
+        self.assertEqual(
+            [e["event"] for e in journal.read_events(self.root, TASK_ID)],
+            ["cancel_requested"])
+        with self.assertRaises(journal.JournalError) as cm:
+            journal.append_event(self.root, TASK_ID,
+                                 {"event": "workflow_started"})
+        self.assertIn("workflow_started", str(cm.exception))
+        self.assertNotIn("workflow_started", journal.TASK_EVENTS)
 
     def test_append_creates_missing_dirs(self):
         path = journal.journal_path(self.root, "deep/nested-task-9f8e7d")
@@ -138,12 +157,12 @@ class TestAppendEvent(JournalTestCase):
 
     def test_two_appends_keep_existing_content(self):
         journal.append_event(self.root, TASK_ID, {"event": "task_started"})
-        journal.append_event(self.root, TASK_ID, {"event": "workflow_started",
+        journal.append_event(self.root, TASK_ID, {"event": "run_bound",
                                                  "mode": "delegate"})
         events = journal.read_events(self.root, TASK_ID)
         self.assertEqual(len(events), 2)
         self.assertEqual([e["event"] for e in events],
-                         ["task_started", "workflow_started"])
+                         ["task_started", "run_bound"])
 
     def test_line_format_utf8_and_key_order(self):
         journal.append_event(
@@ -175,7 +194,7 @@ class TestReadEvents(JournalTestCase):
 
     def test_roundtrip_multiple_order_content(self):
         first = {"event": "task_started", "task_id": TASK_ID}
-        second = {"event": "workflow_started", "mode": "delegate",
+        second = {"event": "run_bound", "mode": "delegate",
                   "note": "route note"}
         third = {"event": "validation_recorded", "command": "python3 -m unittest",
                  "status": "pass"}

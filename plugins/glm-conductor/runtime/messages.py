@@ -205,9 +205,6 @@ TASK_START_ALREADY_EXISTS = (
 TASK_START_STATE_INVALID = (
     "start_task: task state is invalid; refusing to persist: %s")
 TASK_START_OPTIONS_TYPE = "start_task: options must be a dict, got %s"
-TASK_START_WORKER_MODEL_REQUIRED = (
-    "start_task: options must include a \"worker_model\" key "
-    "(required)")
 
 # —— 实施 run 记账（record_launch） ——
 
@@ -331,20 +328,27 @@ STATE_NORMALIZE_EMPTY_VALUE = (
     "Task identity normalization failed: the value of %s must be "
     "a non-empty string")
 
-# —— 校验（validate_state 及其子校验器） ——
+# —— 旧账本（pre-3.2）：只读可载入，写入口一律拒绝 ——
+
+TASK_NEEDS_MIGRATION = (
+    "task %s has a pre-3.2 ledger; export or verify it manually "
+    "before continuing")
+
+# —— 校验（validate_state 及其子校验器；路径前缀形如
+#    repository.root） ——
 
 STATE_ENUM_ERROR = "%s %r is not in the allowed values (%s)"
-STATE_STR_LIST_NOT_ARRAY = "%s must be an array"
-STATE_STR_LIST_ITEM_EMPTY = "%s[%d] must be a non-empty string"
+STATE_KEYS_MISMATCH = "%s must contain exactly the keys (%s)"
+STATE_NOT_OBJECT_PATH = "%s must be a JSON object"
+STATE_NONEMPTY_STRING_PATH = "%s must be a non-empty string"
+STATE_STRING_OR_NULL_PATH = "%s must be a string or null"
 STATE_REPOSITORY_NOT_OBJECT = "repository must be a JSON object"
 STATE_REPOSITORY_ROOT_EMPTY = "repository.root must be a non-empty string"
 STATE_BLOCKS_NOT_ARRAY = "blocks must be an array"
 STATE_VALIDATION_NOT_OBJECT = "validation must be a JSON object"
-STATE_VALIDATION_FIELD_INVALID = "validation.%s must be a non-empty string or null"
 STATE_VALIDATION_KEYS_MISMATCH = (
     "validation must contain exactly the keys (%s)")
 STATE_REVIEW_NOT_OBJECT = "review must be a JSON object"
-STATE_REVIEW_FIELD_INVALID = "review.%s must be a non-empty string or null"
 STATE_REVIEW_KEYS_MISMATCH = (
     "review must contain exactly the keys (%s)")
 STATE_RESUME_NOT_OBJECT = "resume must be a JSON object"
@@ -357,12 +361,9 @@ STATE_RESUME_BUDGET_INVARIANT = (
     "(budget invariant: count <= max)")
 STATE_RESUME_CARRIER_FIELD_INVALID = (
     "resume.%s must be a non-empty string or null")
-STATE_WORKER_MODEL_INVALID = (
-    "worker_model must be a non-empty provider-qualified model id"
-    " (no whitespace, must contain '/')")
 STATE_REVIEW_ROUND_INVALID = (
-    "review.round must be an integer >= 0 or null (booleans are "
-    "not integers)")
+    "review.round must be an integer >= 0 (booleans are not "
+    "integers)")
 STATE_NOT_OBJECT = "state must be a JSON object"
 STATE_MISSING_REQUIRED_KEY = "Missing required top-level key %s"
 STATE_TASK_ID_EMPTY = "task_id must be a non-empty string"
@@ -371,26 +372,218 @@ STATE_TASK_ID_FORMAT = (
     " (must start with an alphanumeric and contain only "
     "alphanumerics and hyphens)")
 STATE_GOAL_EMPTY = "goal must be a non-empty string"
-
-# —— v3 顶层新增键（blocks / assure / final_review / fix_rounds /
-#    workflow_runs） ——
-
-STATE_FINAL_REVIEW_INVALID = (
-    "final_review must be a boolean (true or false)")
 STATE_FIX_ROUNDS_INVALID = (
     "fix_rounds must be an integer >= 0 (booleans are not integers)")
 STATE_ASSURE_STRICT_FINAL_REVIEW_REQUIRED = (
-    "assure \"strict\" requires final_review=True (strict "
-    "assurance mandates the final review)")
-STATE_WORKFLOW_RUNS_NOT_ARRAY = "workflow_runs must be an array"
-STATE_WORKFLOW_RUNS_ENTRY_INVALID = (
-    "workflow_runs[%d] must be a JSON object")
-STATE_WORKFLOW_RUNS_ENTRY_KEYS = (
-    "workflow_runs[%d] must contain exactly the keys (%s)")
-STATE_WORKFLOW_RUNS_FIELD_EMPTY = (
-    "workflow_runs[%d].%s must be a non-empty string")
-STATE_WORKFLOW_RUNS_FIELD_NULLABLE = (
-    "workflow_runs[%d].%s must be a non-empty string or null")
+    "policy.assure \"strict\" requires policy.final_review=true "
+    "(strict assurance mandates the final review)")
+STATE_SCHEMA_VERSION_MISMATCH = (
+    "schema must be the integer %d (found %r); a ledger whose "
+    "schema key is missing or different is a pre-3.2 ledger and "
+    "is never auto-upgraded")
+
+# —— repository（恰五键：root / branch / start_head /
+#    dirty_at_start / worktree） ——
+
+STATE_REPOSITORY_KEYS_MISMATCH = (
+    "repository must contain exactly the keys (%s)")
+STATE_REPOSITORY_BRANCH_INVALID = (
+    "repository.branch must be a string or null")
+STATE_REPOSITORY_START_HEAD_INVALID = (
+    "repository.start_head must be a string or null")
+STATE_REPOSITORY_DIRTY_NOT_ARRAY = (
+    "repository.dirty_at_start must be an array")
+STATE_REPOSITORY_DIRTY_ITEM_INVALID = (
+    "repository.dirty_at_start[%d] must be a JSON object with a "
+    "non-empty \"path\" string and a non-empty \"layer\" string")
+STATE_REPOSITORY_DIRTY_LAYER_FORBIDDEN = (
+    "repository.dirty_at_start[%d].layer must not be \"committed\""
+    " (dirty_at_start only records index / worktree / untracked "
+    "facts)")
+STATE_REPOSITORY_WORKTREE_NOT_OBJECT = (
+    "repository.worktree must be a JSON object or null")
+STATE_REPOSITORY_WORKTREE_KEYS_MISMATCH = (
+    "repository.worktree must contain exactly the keys (%s)")
+STATE_REPOSITORY_WORKTREE_PATH_EMPTY = (
+    "repository.worktree.path must be a non-empty string")
+STATE_REPOSITORY_WORKTREE_BRANCH_INVALID = (
+    "repository.worktree.branch must be a string or null")
+
+# —— policy（十四键 + sources；与 config 合并后的冻结有效策略） ——
+
+STATE_POLICY_NOT_OBJECT = "policy must be a JSON object"
+STATE_POLICY_KEYS_MISMATCH = (
+    "policy must contain exactly the keys (%s)")
+STATE_POLICY_BOOL_INVALID = (
+    "policy.%s must be a boolean (true or false)")
+STATE_POLICY_NONNEG_INT_INVALID = (
+    "policy.%s must be an integer >= 0 (booleans are not integers)")
+STATE_POLICY_POSITIVE_INT_OR_NULL_INVALID = (
+    "policy.%s must be null or an integer >= 1 (booleans are not "
+    "integers)")
+STATE_POLICY_SOURCES_NOT_OBJECT = (
+    "policy.sources must be a JSON object")
+STATE_POLICY_SOURCES_KEYS_MISMATCH = (
+    "policy.sources must contain exactly the keys (%s)")
+STATE_POLICY_SOURCES_VALUE_INVALID = (
+    "policy.sources[%s] %r is not in the allowed values (%s)")
+
+# —— roles（恰五键：worker_model / scout_model / reviewer_model /
+#    effective / sources） ——
+
+STATE_ROLES_NOT_OBJECT = "roles must be a JSON object"
+STATE_ROLES_KEYS_MISMATCH = (
+    "roles must contain exactly the keys (%s)")
+STATE_ROLES_WORKER_MODEL_INVALID = (
+    "roles.worker_model must be a non-empty string")
+STATE_ROLES_OPTIONAL_MODEL_INVALID = (
+    "roles.%s must be a non-empty string or null")
+STATE_ROLES_EFFECTIVE_NOT_OBJECT = (
+    "roles.effective must be a JSON object")
+STATE_ROLES_EFFECTIVE_KEYS_MISMATCH = (
+    "roles.effective must contain exactly the keys (%s)")
+STATE_ROLES_EFFECTIVE_VALUE_INVALID = (
+    "roles.effective.%s must be a non-empty string")
+STATE_ROLES_SOURCES_NOT_OBJECT = (
+    "roles.sources must be a JSON object")
+STATE_ROLES_SOURCES_KEYS_MISMATCH = (
+    "roles.sources must contain exactly the keys (%s)")
+STATE_ROLES_SOURCES_VALUE_INVALID = (
+    "roles.sources.%s %r is not in the allowed values (%s)")
+
+# —— batches（批次 + 预约 / 提交 / run 事实） ——
+
+STATE_BATCHES_NOT_ARRAY = "batches must be an array"
+STATE_BATCH_ITEM_NOT_OBJECT = "batches[%d] must be a JSON object"
+STATE_BATCH_KEYS_MISMATCH = (
+    "batches[%d] must contain exactly the keys (%s)")
+STATE_BATCH_NUMBER_INVALID = (
+    "batches[%d].batch must be a positive integer (booleans are "
+    "not integers)")
+STATE_BATCH_NUMBER_NOT_INCREASING = (
+    "batches[%d].batch %r does not strictly increase (previous "
+    "batch number %r)")
+STATE_BATCH_BLOCKS_NOT_ARRAY = (
+    "batches[%d].blocks must be an array")
+STATE_BATCH_BLOCKS_EMPTY = (
+    "batches[%d].blocks must be a non-empty array")
+STATE_BATCH_BLOCKS_ITEM_INVALID = (
+    "batches[%d].blocks[%d] must be a non-empty string")
+STATE_BATCH_BLOCKS_DUPLICATE = (
+    "batches[%d].blocks must not contain duplicate block ids (%r "
+    "appears more than once)")
+STATE_BATCH_FIELD_EMPTY = (
+    "batches[%d].%s must be a non-empty string")
+STATE_BATCH_DEPS_NOT_ARRAY = (
+    "batches[%d].depends_on_batches must be an array")
+STATE_BATCH_DEP_INVALID = (
+    "batches[%d].depends_on_batches[%d] must be a positive integer"
+    " less than this batch number (%d)")
+STATE_BATCH_RUN_REQUIRES_ACCEPTED_SUBMIT = (
+    "batches[%d]: a batch with a bound run must have"
+    " submit=\"accepted\" (submit=%r)")
+STATE_BATCH_ACTIVE_RESERVATION_CONFLICT = (
+    "at most one batch may hold an active reservation"
+    " (reservation=\"reserved\" with run null or state"
+    " running/unknown); conflicting batches: %s")
+STATE_BATCH_RUN_ID_DUPLICATE = (
+    "run_id %r is bound to both batch %d and batch %d; run ids "
+    "must be unique within the task")
+
+# —— run（恰七键；宿主词汇 + 证据来源） ——
+
+STATE_RUN_NOT_OBJECT = "%s must be a JSON object"
+STATE_RUN_KEYS_MISMATCH = (
+    "%s must contain exactly the keys (%s)")
+STATE_RUN_FIELD_EMPTY = (
+    "%s.%s must be a non-empty string")
+STATE_RUN_STOP_REASON_NULL_REQUIRED = (
+    "%s.stop_reason must be null unless run.state is \"stopped\""
+    " (state=%r, stop_reason=%r)")
+STATE_RUN_STOP_REASON_REQUIRED = (
+    "%s.stop_reason must be set when run.state is \"stopped\""
+    " (got null)")
+STATE_RUN_BLOCKS_NOT_DICT = "%s.blocks must be a JSON object"
+STATE_RUN_BLOCK_ENTRY_KEYS_MISMATCH = (
+    "%s.blocks[%s] must contain exactly the keys (status, gate)")
+STATE_RUN_BLOCK_KEY_NOT_IN_BATCH = (
+    "%s.blocks key %r does not belong to this batch's blocks (%s)")
+
+# —— delivery（交付身份：Git 事实清单） ——
+
+STATE_DELIVERY_HEAD_INVALID = "%s.head must be a string or null"
+STATE_DELIVERY_BRANCH_INVALID = "%s.branch must be a string or null"
+STATE_DELIVERY_FACTS_NOT_ARRAY = "%s.facts must be an array"
+STATE_DELIVERY_FACT_ITEM_INVALID = (
+    "%s.facts[%d] must be a JSON object with a non-empty \"path\""
+    " string")
+STATE_DELIVERY_OBSERVED_AT_EMPTY = (
+    "%s.observed_at must be a non-empty string")
+
+# —— validation（恰七键：status / delivery / checks / evidence /
+#    batches / summary / recorded_at） ——
+
+STATE_VALIDATION_STATUS_INVALID = (
+    "validation.status %r is not in the allowed values (%s)")
+STATE_VALIDATION_DELIVERY_REQUIRED = (
+    "validation.delivery must not be null (validation must be "
+    "anchored to an observed delivery identity)")
+STATE_VALIDATION_CHECKS_NOT_ARRAY = (
+    "validation.checks must be an array")
+STATE_VALIDATION_CHECK_ITEM_INVALID = (
+    "validation.checks[%d] must be a JSON object")
+STATE_VALIDATION_CHECK_EXIT_CODE_INVALID = (
+    "validation.checks[%d].exit_code must be an integer or null"
+    " (booleans are not integers)")
+STATE_VALIDATION_CHECK_NOTE_INVALID = (
+    "validation.checks[%d].note must be a string or null")
+STATE_VALIDATION_EVIDENCE_INVALID = (
+    "validation.evidence %r is not in the allowed values (%s)")
+STATE_VALIDATION_BATCHES_NOT_ARRAY = (
+    "validation.batches must be an array")
+STATE_VALIDATION_BATCHES_ITEM_INVALID = (
+    "validation.batches[%d] must be a positive integer (booleans "
+    "are not integers)")
+STATE_VALIDATION_BATCHES_DUPLICATE = (
+    "validation.batches must not contain duplicates (%d appears "
+    "more than once)")
+STATE_VALIDATION_SUMMARY_INVALID = (
+    "validation.summary must be a string or null")
+STATE_VALIDATION_RECORDED_AT_EMPTY = (
+    "validation.recorded_at must be a non-empty string")
+
+# —— review（恰七键：reviewer / verdict / delivery / findings /
+#    round / dispatch / recorded_at） ——
+
+STATE_REVIEW_REVIEWER_EMPTY = (
+    "review.reviewer must be a non-empty string")
+STATE_REVIEW_VERDICT_INVALID = (
+    "review.verdict %r is not in the allowed values (%s)")
+STATE_REVIEW_DELIVERY_REQUIRED = (
+    "review.delivery must not be null (the review verdict must be "
+    "anchored to an observed delivery identity)")
+STATE_REVIEW_FINDINGS_INVALID = (
+    "review.findings must be a string or null")
+STATE_REVIEW_DISPATCH_NOT_OBJECT = (
+    "review.dispatch must be a JSON object")
+STATE_REVIEW_DISPATCH_KEYS_MISMATCH = (
+    "review.dispatch must contain exactly the keys (%s)")
+STATE_REVIEW_DISPATCH_AGENT_ID_INVALID = (
+    "review.dispatch.agent_id must be a string or null")
+STATE_REVIEW_RECORDED_AT_EMPTY = (
+    "review.recorded_at must be a non-empty string")
+
+# —— cancel（恰两键：requested_at / confirmed_at） ——
+
+STATE_CANCEL_NOT_OBJECT = "cancel must be a JSON object"
+STATE_CANCEL_KEYS_MISMATCH = (
+    "cancel must contain exactly the keys (%s)")
+STATE_CANCEL_REQUESTED_AT_EMPTY = (
+    "cancel.requested_at must be a non-empty string")
+STATE_CANCEL_CONFIRMED_AT_INVALID = (
+    "cancel.confirmed_at must be a string or null")
+
+# —— 状态迁移门 ——
 
 # —— 状态迁移门 ——
 
@@ -439,6 +632,12 @@ STATE_NEW_TASK_BLOCKS_TYPE = (
     "new_task_state: blocks must be a list or tuple, got %s")
 STATE_NEW_TASK_RESUME_TYPE = (
     "new_task_state: resume must be a dict or None, got %s")
+STATE_NEW_TASK_REPOSITORY_TYPE = (
+    "new_task_state: repository must be a dict, got %s")
+STATE_NEW_TASK_POLICY_TYPE = (
+    "new_task_state: policy must be a dict, got %s")
+STATE_NEW_TASK_ROLES_TYPE = (
+    "new_task_state: roles must be a dict, got %s")
 
 # —— 发现（corrupt / orphaned 桶 reason） ——
 
@@ -446,6 +645,9 @@ STATE_DISCOVER_CORRUPT = "state.json is corrupt: %s"
 STATE_DISCOVER_UNREADABLE = "state.json is unreadable: %s"
 STATE_DISCOVER_NO_STATE = "no state.json"
 STATE_DISCOVER_UNKNOWN_STATUS = "unknown status: %s"
+STATE_DISCOVER_NEEDS_MIGRATION = (
+    "pre-3.2 ledger (schema key missing or not %d); export or "
+    "verify it manually before continuing")
 
 # ============================================================
 # —— runtime/writer_guard.py：结构校验消息 ——

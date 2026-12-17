@@ -1,51 +1,58 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""GLM Conductor v3 任务运行时状态层（state.json）。
+"""GLM Conductor v3.2 任务运行时状态层（state.json）。
 
 职责：
-    管理 v3 任务的确定性状态文件 `.glm-conductor/tasks/<task-id>/state.json`：
+    管理 v3.2 任务的确定性状态文件 `.glm-conductor/tasks/<task-id>/state.json`：
       - 定位：tasks_root / task_dir / state_path 三个纯路径函数；
-      - 构造：new_task_state() 构造 v3 完整状态 dict（只构造不校验，
+      - 词汇：任务状态 / 批次 / 预约 / 提交 / run / 块结果 / gate /
+        证据来源等封闭词汇表常量；
+      - 构造：new_task_state() 构造十五键 v3.2 状态 dict（只构造不校验，
         调用方负责 validate_state）；
       - 校验：validate_state() 返回英文错误列表（空列表 = 合法，不抛
-        异常）；blocks 数组逐节点经 runtime.work_unit.validate_node 校验
-        （错误前缀 blocks[i].），整图经 runtime.dependency.graph_errors
-        校验（nodes[i] 路径改写为 blocks[i] 路径）；
-      - 保存 / 读取：save_state() 先校验，再在 <state.json>.lock 独占
-        锁内严格重读盘上现状、过状态转换门后经 runtime.durable_io
-        原子写（每次调用唯一临时名 + os.replace + PermissionError 有
-        界重试），并按顶层状态转换表（TASK_TRANSITIONS）拒绝非法
-        迁移——终态不得静默重开；load_state() 只归一 task_id，
-        JSON 损坏抛 ValueError 不静默；
+        异常）；各顶层键经子校验器校验，错误消息带字段路径前缀（如
+        repository.root）；
+      - 保存 / 读取：save_state() 先校验再在 <state.json>.lock 独占锁内
+        严格重读盘上现状、过状态转换门后经 runtime.durable_io 原子写；
+        终态不得静默重开；load_state() 只归一 task_id，JSON 损坏抛
+        ValueError 不静默；盘上可解析为 dict 但 schema 键缺失或 != 3
+        的账本是 pre-3.2 旧账本：load_state 照常返回（只读可用），
+        绝不自动升级；
+      - 旧账本写入口拒绝：update_task_state / save_state 对 pre-3.2 旧
+        账本一律抛 ValueError（绝不改写、绝不自动升级）；
       - 状态事务：update_task_state() 是 per-task 状态事务原语——
-        durable_io 独占锁内严格重读当前字节（缺失仅在显式允许处放
-        行；JSON 损坏 / 任务标识错位 / schema 残缺一律 ValueError，
-        损坏盘面绝不被覆盖），对新鲜 state 施加操作专属变更后再过转
+        durable_io 独占锁内严格重读当前字节（缺失仅在显式允许处放行；
+        JSON 损坏 / 任务标识错位 / v3.2 schema 残缺一律 ValueError，
+        残缺盘面绝不被覆盖），对新鲜 state 施加操作专属变更后再过转
         换门、全量校验、原子替换。锁内零 git / 子进程 I/O（慢观察一律
         锁外取快照、锁内应用）；save_state 与 update_task_state 共用
         同一把锁且各为单锁单事务（绝不嵌套取锁）；journal 事件仅在状
         态提交成功并释放锁后追加——状态与账本是两个文件，跨文件非
         ACID（崩溃窗口如实存在，绝不宣称多文件原子性）；
-      - 发现：discover_tasks() 对 tasks_root 全部子目录四分类
-        (active / terminal / corrupt / orphaned)；find_active_tasks()
-        保留为兼容 helper；
+      - 发现：discover_tasks() 对 tasks_root 全部子目录五分类
+        (active / terminal / corrupt / orphaned / needs_migration)；
+        find_active_tasks() 保留为兼容 helper；
       - 仓库根绑定（RB-2）：bind_repository_root() 写入 /
-        new_task_state(repository_root=...) 构造期绑定 /
+        new_task_state(repository=...) 构造期绑定 /
         bound_repository_root() 容错读 / resolve_repository_root()
         解析生效根（绑定优先，缺省回退账本根）。
 
-v3 顶层 schema（validate_state 的权威规则）：
-    必填顶层键恰为十三键：task_id / goal / repository / blocks /
-    status / assure / final_review / fix_rounds / workflow_runs /
-    validation / review / resume / worker_model；未知顶层键忽略
-    （向前兼容）。交叉约束：assure="strict" 时 final_review 必须
-    True。v3 的免确认是仓库级配置（config.auto_approve_workflow），
-    与任务无关——同名任务字段已随本版退役。
+v3.2 顶层 schema（validate_state 的权威规则）：
+    必填顶层键恰为十五键：schema / task_id / goal / repository /
+    policy / roles / blocks / status / fix_rounds / batches /
+    delivery / validation / review / cancel / resume；未知顶层键忽略
+    （沿用 v3.1 向前兼容口径）。schema 恒为整数 3。policy 是启动时
+    冻结的有效策略与预算（十四键 + sources）；roles 是冻结的模型角色
+    （五键）；batches 记批次（预约 / 提交 / run 事实）；delivery 记
+    最近交付身份（Git 事实清单）；validation / review / cancel 是
+    结构化事实块（None = 未记录）；resume 形状不变。交叉约束：
+    policy.assure="strict" 时 policy.final_review 必须 True；批次两条
+    不变量：全任务至多一个「活预约」批次，run_id 全任务唯一。
 
 durable status 恰为五态：
     active / waiting_user / completed / cancelled / failed；
     终态 = completed / cancelled / failed，终态不得静默重开
-    （v3 无显式重开通道——终态任务归档处置，本层不提供重开 API）。
+    （本层不提供重开 API）。
 
 路径布局：
     <repo_root>/.glm-conductor/tasks/<task-id>/state.json
@@ -58,10 +65,8 @@ durable status 恰为五态：
       它不导入本模块，无循环导入）
     + runtime.dependency（图校验 graph_errors；同上）
     + runtime.durable_io（共享原子写原语 atomic_write_json + 独占锁
-      exclusive_lock 与锁名常量 LOCK_SUFFIX；它不导入 runtime 包内任
-      何模块，无循环导入）
-    + runtime.messages（盘面拒绝消息常量与 STRUCTURAL_STATE_ERROR_
-      PREFIXES 结构性分类锚），
+      exclusive_lock 与锁名常量 LOCK_SUFFIX）
+    + runtime.messages（盘面拒绝消息常量），
     零第三方依赖，`python3 -S` 可运行。
 """
 
@@ -85,23 +90,64 @@ STATE_FILENAME = "state.json"
 
 # —— 词汇表常量（枚举校验用）——
 
-# 任务全生命周期状态（v3 恰为五态；终态不得静默重开）
+# 状态账本 schema 版本：v3.2 恒为 3。盘上账本 schema 键缺失或不等于
+# 本值 → pre-3.2 旧账本（只读可用，写入口一律拒绝，绝不自动升级）。
+SCHEMA_VERSION = 3
+
+# 任务全生命周期状态（恰五态；终态不得静默重开）
 TASK_STATUSES = ("active", "waiting_user", "completed", "cancelled", "failed")
 # 终态：discover_tasks 归入 terminal 桶（find_active_tasks 不返回）
 TERMINAL_STATUSES = ("completed", "cancelled", "failed")
-# 保障级别两档（strict 交叉约束：final_review 必须 True）
+# 保障级别两档（strict 交叉约束：policy.final_review 必须 True）
 ASSURE_LEVELS = ("standard", "strict")
-# 任务级 validation.status 词汇
+# validation.status 词汇
 VALIDATION_STATUSES = ("passed", "failed")
-# 任务级 review.verdict 词汇（pending = 终审进行中——主会话已派出审
-# 查者、正等待其裁决；Stop 完成守卫凭它放行回合）
-REVIEW_VERDICTS = ("ship", "fix-first", "rethink", "pending")
-# workflow_runs 条目 kind 词汇（implement 实施 / fix 修复）
-RUN_KINDS = ("implement", "fix")
+# review.verdict 词汇（pending = 终审进行中——主会话已派出审查者、
+# 正等待其裁决；Stop 完成守卫凭它放行回合）
+REVIEW_VERDICTS = ("pending", "ship", "fix-first", "rethink")
 # resume.mode 词汇（manual 缺省 / auto 显式授权自动唤醒恢复）
 RESUME_MODES = ("manual", "auto")
 # resume.wake_state 词汇（none 未武装 / armed 已武装 / fired 已触发）
 WAKE_STATES = ("none", "armed", "fired")
+
+# 批次类型（implement 实施 / fix 修复）
+BATCH_KINDS = ("implement", "fix")
+# 批次预约 / 提交 / run / 证据词汇
+RESERVATION_STATES = ("none", "reserved", "released")
+# 批次提交状态（not_submitted 未提交 / accepted 已接受 / rejected
+# 被拒 / unknown 提交结果未知）
+SUBMIT_STATES = ("not_submitted", "accepted", "rejected", "unknown")
+# run.state（宿主词汇：运行中 / 完成 / 出错 / 被停 / 无任何状态事实）
+RUN_STATES = ("running", "completed", "errored", "stopped", "unknown")
+# 终结 run 状态（run 已确认终结，等待验收）
+TERMINAL_RUN_STATES = ("completed", "errored", "stopped")
+# run.stop_reason 词汇（state == "stopped" 时必填，其余状态恒为 None）
+STOP_REASONS = ("user", "model", "provider", "interrupted", "superseded")
+# run.source（证据等级：宿主转录观察 / 工作流结构化回报 / 主会话自
+# 我登记 / 无任何证据——没有证据一律 unknown，不得推定为成功）
+EVIDENCE_SOURCES = ("host_observed", "workflow_reported", "agent_attested",
+                    "unknown")
+# 批内块结果 status 词汇（下游块未运行 = skipped_dependency）
+BLOCK_RESULT_STATUSES = ("complete", "partial", "blocked", "failed",
+                         "skipped_dependency")
+# 块 gate 词汇（gate 的 world.run 抛出 = error）
+GATE_STATES = ("passed", "failed", "error", "not_applicable")
+# validation.evidence 词汇（真的跑过 / 只做了静态核对 / 未跑）
+VALIDATION_EVIDENCE = ("run", "static_only", "not_run")
+# review.dispatch.state 词汇（none 未派 / dispatched 已派 / interrupted
+# 派出后被中断）
+REVIEW_DISPATCH_STATES = ("none", "dispatched", "interrupted")
+
+# policy 冻结键（十四键，全部必填；与 config 合并后的有效策略）
+POLICY_KEYS = ("assure", "final_review", "max_fix_rounds", "max_resumes",
+               "max_parallel_workers", "max_gate_attempts", "max_workflow_runs",
+               "allow_real_execution", "allow_downloads", "allow_hpc_submit",
+               "git_commit", "git_push", "git_merge", "spec_required")
+# roles.sources 的取值词汇（effective 观察不到时值本身为 "unknown"）
+ROLE_MODEL_SOURCES = ("default", "user", "project", "task", "frontmatter",
+                      "host", "unknown")
+# policy.sources 的取值词汇（冻结策略来源三级 + 任务显式）
+_POLICY_SOURCES = ("default", "user", "project", "task")
 
 # 顶层状态转换表：键 = 旧 status，值 = 允许的直接后继（终态无表项 =
 # 不接受任何转换——终态不得静默重开）。save_state 与 update_task_
@@ -111,26 +157,50 @@ TASK_TRANSITIONS = {
     "waiting_user": ("active", "completed", "cancelled", "failed"),
 }
 
-# 任务标识键：v3 只认 task_id（旧键名归一面随 v2 schema 退役）
+# 任务标识键：v3 只认 task_id
 TASK_ID_KEYS = ("task_id",)
 
 # task_id 合法格式：字母数字开头，仅含字母数字与连字符
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
 
-# 必填顶层键（缺一即非法；未知顶层键忽略，向前兼容）——v3 恰十三键
-# （auto_approve_workflow 已退役为仓库级配置，与任务无关）
+# 必填顶层键（缺一即非法；未知顶层键忽略——沿用 v3.1 向前兼容口径）
+# —— v3.2 恰十五键
 _REQUIRED_TOP_KEYS = (
-    "task_id", "goal", "repository", "blocks", "status", "assure",
-    "final_review", "fix_rounds", "workflow_runs", "validation",
-    "review", "resume", "worker_model")
+    "schema", "task_id", "goal", "repository", "policy", "roles", "blocks",
+    "status", "fix_rounds", "batches", "delivery", "validation", "review",
+    "cancel", "resume")
 
-# workflow_runs 条目的恰四键
-_WORKFLOW_RUN_KEYS = ("run_id", "kind", "resumed_from", "recorded_at")
-
-# validation（恰五键）/ review（恰五键）/ resume（恰七键）
-_VALIDATION_KEYS = ("status", "change_id", "summary", "commands",
-                    "recorded_at")
-_REVIEW_KEYS = ("reviewer", "verdict", "change_id", "findings", "round")
+# repository（恰五键）/ worktree（恰两键）/ roles（恰五键）/
+# effective 与 sources（恰三键）
+_REPOSITORY_KEYS = ("root", "branch", "start_head", "dirty_at_start",
+                    "worktree")
+_WORKTREE_KEYS = ("path", "branch")
+_ROLES_KEYS = ("worker_model", "scout_model", "reviewer_model", "effective",
+               "sources")
+_ROLE_SLOTS = ("worker", "scout", "reviewer")
+# batches[]（恰九键）
+_BATCH_KEYS = ("batch", "kind", "blocks", "script", "compiled_at",
+               "depends_on_batches", "reservation", "submit", "run")
+# batches[].run（恰七键）
+_RUN_KEYS = ("run_id", "bound_at", "state", "stop_reason", "source",
+             "observed_at", "blocks")
+# batches[].run.blocks[<块 id>]（恰两键）
+_RUN_BLOCK_KEYS = ("status", "gate")
+# delivery（恰四键）
+_DELIVERY_KEYS = ("head", "branch", "facts", "observed_at")
+# validation（恰七键）
+_VALIDATION_KEYS = ("status", "delivery", "checks", "evidence", "batches",
+                    "summary", "recorded_at")
+# review（恰七键）
+_REVIEW_KEYS = ("reviewer", "verdict", "delivery", "findings", "round",
+                "dispatch", "recorded_at")
+# review.dispatch（恰两键）
+_DISPATCH_KEYS = ("agent_id", "state")
+# validation.checks[]（恰三键）
+_CHECK_KEYS = ("command", "exit_code", "note")
+# cancel（恰两键）
+_CANCEL_KEYS = ("requested_at", "confirmed_at")
+# resume（恰七键）
 _RESUME_KEYS = ("mode", "max", "count", "carrier_id", "wake_at",
                 "armed_at", "wake_state")
 
@@ -158,7 +228,7 @@ def normalize_task_id(raw: dict) -> str:
     """从状态 dict 归一任务标识，返回 task_id 字符串。
 
     只认 task_id 键：缺失、非 str、空串 → ValueError（沿用现有消息
-    常量；TASK_ID_KEYS 恰单键，旧键名归一面随 v2 schema 退役）。
+    常量；TASK_ID_KEYS 恰单键）。
     """
     if not isinstance(raw, dict):
         raise ValueError(messages.STATE_NORMALIZE_NOT_DICT)
@@ -172,6 +242,19 @@ def normalize_task_id(raw: dict) -> str:
     return value
 
 
+def _ledger_is_pre_32(raw) -> bool:
+    """盘上可解析 dict 是否为 pre-3.2 旧账本：schema 键缺失或不等于 3。
+
+    schema 为 bool（True / False 是 int 子类）也不算整数 3 → 旧账本。
+    """
+    if not isinstance(raw, dict):
+        return False
+    schema = raw.get("schema")
+    if isinstance(schema, bool) or not isinstance(schema, int):
+        return True
+    return schema != SCHEMA_VERSION
+
+
 # —— 校验 ——
 
 def _enum_error(path, value, allowed):
@@ -179,48 +262,175 @@ def _enum_error(path, value, allowed):
     return messages.STATE_ENUM_ERROR % (path, value, ", ".join(allowed))
 
 
-def _str_list_errors(path, value):
-    """校验「字符串数组」：值必须是 list 且每项为非空 str。"""
-    if not isinstance(value, list):
-        return [messages.STATE_STR_LIST_NOT_ARRAY % path]
-    errors = []
-    for index, item in enumerate(value):
-        if not isinstance(item, str) or item == "":
-            errors.append(messages.STATE_STR_LIST_ITEM_EMPTY % (path, index))
-    return errors
-
-
-def _require_bool(path, value, message):
-    """校验 bool（True/False 均合法；非 bool → [message]）。"""
-    if not isinstance(value, bool):
-        return [message]
-    return []
-
-
-def _require_nonneg_int(path, value, message, allow_none=False):
+def _require_nonneg_int(path, value, message):
     """校验 >= 0 的整数（bool 不算——bool 是 int 子类，True/False
     不得充当计数）。
-
-    allow_none=True 时额外放行 None（如 review.round 的未记录态）。
     """
-    if value is None and allow_none:
-        return []
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return [message]
     return []
 
 
 def _validate_repository(repository):
-    """校验必填顶层 repository 块（任务绑定的仓库根）。
+    """校验顶层 repository 块（v3.2 恰五键：start 时记录的真实基线）。
 
-    root 为唯一必填子键（非空 str）；未知子键忽略（向前兼容）。
+    root 非空 str；branch / start_head 为 str 或 None；dirty_at_start
+    为 list，每项是含非空 str path 与非空 str layer 的 dict（committed
+    层不允许出现在这里）；worktree 为 None 或恰含 path（非空 str）与
+    branch（str 或 None）的 dict。
     """
     if not isinstance(repository, dict):
         return [messages.STATE_REPOSITORY_NOT_OBJECT]
+    errors = []
+    if sorted(repository.keys()) != sorted(_REPOSITORY_KEYS):
+        errors.append(messages.STATE_REPOSITORY_KEYS_MISMATCH
+                      % ", ".join(_REPOSITORY_KEYS))
     root = repository.get("root")
     if not isinstance(root, str) or root == "":
-        return [messages.STATE_REPOSITORY_ROOT_EMPTY]
-    return []
+        errors.append(messages.STATE_REPOSITORY_ROOT_EMPTY)
+    branch = repository.get("branch")
+    if branch is not None and not isinstance(branch, str):
+        errors.append(messages.STATE_REPOSITORY_BRANCH_INVALID)
+    start_head = repository.get("start_head")
+    if start_head is not None and not isinstance(start_head, str):
+        errors.append(messages.STATE_REPOSITORY_START_HEAD_INVALID)
+    dirty = repository.get("dirty_at_start")
+    if not isinstance(dirty, list):
+        errors.append(messages.STATE_REPOSITORY_DIRTY_NOT_ARRAY)
+    else:
+        for index, item in enumerate(dirty):
+            if not isinstance(item, dict):
+                errors.append(
+                    messages.STATE_REPOSITORY_DIRTY_ITEM_INVALID % index)
+                continue
+            item_path = item.get("path")
+            layer = item.get("layer")
+            if not isinstance(item_path, str) or item_path == "":
+                errors.append(
+                    messages.STATE_REPOSITORY_DIRTY_ITEM_INVALID % index)
+            elif not isinstance(layer, str) or layer == "":
+                errors.append(
+                    messages.STATE_REPOSITORY_DIRTY_ITEM_INVALID % index)
+            elif layer == "committed":
+                errors.append(
+                    messages.STATE_REPOSITORY_DIRTY_LAYER_FORBIDDEN % index)
+    worktree = repository.get("worktree")
+    if worktree is not None:
+        if not isinstance(worktree, dict):
+            errors.append(messages.STATE_REPOSITORY_WORKTREE_NOT_OBJECT)
+        else:
+            if sorted(worktree.keys()) != sorted(_WORKTREE_KEYS):
+                errors.append(
+                    messages.STATE_REPOSITORY_WORKTREE_KEYS_MISMATCH
+                    % ", ".join(_WORKTREE_KEYS))
+            wt_path = worktree.get("path")
+            if not isinstance(wt_path, str) or wt_path == "":
+                errors.append(messages.STATE_REPOSITORY_WORKTREE_PATH_EMPTY)
+            wt_branch = worktree.get("branch")
+            if wt_branch is not None and not isinstance(wt_branch, str):
+                errors.append(
+                    messages.STATE_REPOSITORY_WORKTREE_BRANCH_INVALID)
+    return errors
+
+
+def _validate_policy(policy):
+    """校验顶层 policy 块（十四键 + sources，全部必填）。
+
+    assure ∈ ASSURE_LEVELS；final_review 与七个 allow_* / git_* /
+    spec_required 键为 bool；max_fix_rounds / max_resumes /
+    max_gate_attempts 为非负 int（bool 不算）；max_parallel_workers /
+    max_workflow_runs 为 None 或正 int；sources 键恰为 POLICY_KEYS、
+    值 ∈ ("default", "user", "project", "task")；交叉约束：assure ==
+    "strict" 要求 final_review 为 True。
+    """
+    if not isinstance(policy, dict):
+        return [messages.STATE_POLICY_NOT_OBJECT]
+    errors = []
+    required = tuple(POLICY_KEYS) + ("sources",)
+    if sorted(policy.keys()) != sorted(required):
+        errors.append(messages.STATE_POLICY_KEYS_MISMATCH
+                      % ", ".join(required))
+    if policy.get("assure") not in ASSURE_LEVELS:
+        errors.append(_enum_error("policy.assure", policy.get("assure"),
+                                  ASSURE_LEVELS))
+    for key in ("final_review", "allow_real_execution", "allow_downloads",
+                "allow_hpc_submit", "git_commit", "git_push", "git_merge",
+                "spec_required"):
+        if not isinstance(policy.get(key), bool):
+            errors.append(messages.STATE_POLICY_BOOL_INVALID % key)
+    for key in ("max_fix_rounds", "max_resumes", "max_gate_attempts"):
+        value = policy.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            errors.append(messages.STATE_POLICY_NONNEG_INT_INVALID % key)
+    for key in ("max_parallel_workers", "max_workflow_runs"):
+        value = policy.get(key)
+        if value is not None and (isinstance(value, bool)
+                                  or not isinstance(value, int) or value < 1):
+            errors.append(
+                messages.STATE_POLICY_POSITIVE_INT_OR_NULL_INVALID % key)
+    sources = policy.get("sources")
+    if not isinstance(sources, dict):
+        errors.append(messages.STATE_POLICY_SOURCES_NOT_OBJECT)
+    else:
+        if sorted(sources.keys()) != sorted(POLICY_KEYS):
+            errors.append(messages.STATE_POLICY_SOURCES_KEYS_MISMATCH
+                          % ", ".join(POLICY_KEYS))
+        for key, value in sources.items():
+            if value not in _POLICY_SOURCES:
+                errors.append(messages.STATE_POLICY_SOURCES_VALUE_INVALID
+                              % (key, value, ", ".join(_POLICY_SOURCES)))
+    if policy.get("assure") == "strict" \
+            and policy.get("final_review") is not True:
+        errors.append(messages.STATE_ASSURE_STRICT_FINAL_REVIEW_REQUIRED)
+    return errors
+
+
+def _validate_roles(roles):
+    """校验顶层 roles 块（恰五键：worker_model / scout_model /
+    reviewer_model / effective / sources）。
+
+    worker_model 非空 str；scout_model / reviewer_model 为非空 str 或
+    None；effective 恰 worker / scout / reviewer 三键、值为非空 str
+    （观察不到时为 "unknown"）；sources 恰同样三键、值 ∈
+    ROLE_MODEL_SOURCES。
+    """
+    if not isinstance(roles, dict):
+        return [messages.STATE_ROLES_NOT_OBJECT]
+    errors = []
+    if sorted(roles.keys()) != sorted(_ROLES_KEYS):
+        errors.append(messages.STATE_ROLES_KEYS_MISMATCH
+                      % ", ".join(_ROLES_KEYS))
+    worker_model = roles.get("worker_model")
+    if not isinstance(worker_model, str) or worker_model == "":
+        errors.append(messages.STATE_ROLES_WORKER_MODEL_INVALID)
+    for key in ("scout_model", "reviewer_model"):
+        value = roles.get(key)
+        if value is not None and (not isinstance(value, str) or value == ""):
+            errors.append(messages.STATE_ROLES_OPTIONAL_MODEL_INVALID % key)
+    effective = roles.get("effective")
+    if not isinstance(effective, dict):
+        errors.append(messages.STATE_ROLES_EFFECTIVE_NOT_OBJECT)
+    else:
+        if sorted(effective.keys()) != sorted(_ROLE_SLOTS):
+            errors.append(messages.STATE_ROLES_EFFECTIVE_KEYS_MISMATCH
+                          % ", ".join(_ROLE_SLOTS))
+        for key in _ROLE_SLOTS:
+            value = effective.get(key)
+            if not isinstance(value, str) or value == "":
+                errors.append(messages.STATE_ROLES_EFFECTIVE_VALUE_INVALID
+                              % key)
+    sources = roles.get("sources")
+    if not isinstance(sources, dict):
+        errors.append(messages.STATE_ROLES_SOURCES_NOT_OBJECT)
+    else:
+        if sorted(sources.keys()) != sorted(_ROLE_SLOTS):
+            errors.append(messages.STATE_ROLES_SOURCES_KEYS_MISMATCH
+                          % ", ".join(_ROLE_SLOTS))
+        for key, value in sources.items():
+            if value not in ROLE_MODEL_SOURCES:
+                errors.append(messages.STATE_ROLES_SOURCES_VALUE_INVALID
+                              % (key, value, ", ".join(ROLE_MODEL_SOURCES)))
+    return errors
 
 
 def _validate_blocks(blocks) -> "list[str]":
@@ -249,112 +459,387 @@ def _validate_blocks(blocks) -> "list[str]":
     return errors
 
 
-def _validate_workflow_runs(runs) -> "list[str]":
-    """校验 workflow_runs 数组（v3 实施 run 记账：每条恰四键）。
+def _validate_delivery(value, path):
+    """校验交付身份（delivery；顶层 / validation / review 共用）。
 
-    每个元素必须是 dict 且恰含四键：run_id（非空 str）/
-    kind（∈ RUN_KINDS）/ resumed_from（None 或非空 str）/
-    recorded_at（非空 str）。
+    恰含四键：head（str 或 None）/ branch（str 或 None）/ facts（list，
+    每项是含非空 str path 的 dict）/ observed_at（非空 str）。facts 只
+    收最小形状（dict + 非空 str path）；逐层 Git 事实的完整性由观测入
+    口（runtime.delivery，别的块所有）保证，本层不重复校验。
     """
-    if not isinstance(runs, list):
-        return [messages.STATE_WORKFLOW_RUNS_NOT_ARRAY]
+    if not isinstance(value, dict):
+        return [messages.STATE_NOT_OBJECT_PATH % path]
     errors = []
-    for index, run in enumerate(runs):
-        if not isinstance(run, dict):
-            errors.append(
-                messages.STATE_WORKFLOW_RUNS_ENTRY_INVALID % index)
-            continue
-        if sorted(run.keys()) != sorted(_WORKFLOW_RUN_KEYS):
-            errors.append(
-                messages.STATE_WORKFLOW_RUNS_ENTRY_KEYS
-                % (index, ", ".join(_WORKFLOW_RUN_KEYS)))
-        for key in ("run_id", "recorded_at"):
-            value = run.get(key)
-            if not isinstance(value, str) or value == "":
+    if sorted(value.keys()) != sorted(_DELIVERY_KEYS):
+        errors.append(messages.STATE_KEYS_MISMATCH
+                      % (path, ", ".join(_DELIVERY_KEYS)))
+    head = value.get("head")
+    if head is not None and not isinstance(head, str):
+        errors.append(messages.STATE_DELIVERY_HEAD_INVALID % path)
+    branch = value.get("branch")
+    if branch is not None and not isinstance(branch, str):
+        errors.append(messages.STATE_DELIVERY_BRANCH_INVALID % path)
+    facts = value.get("facts")
+    if not isinstance(facts, list):
+        errors.append(messages.STATE_DELIVERY_FACTS_NOT_ARRAY % path)
+    else:
+        for index, item in enumerate(facts):
+            if not isinstance(item, dict):
                 errors.append(
-                    messages.STATE_WORKFLOW_RUNS_FIELD_EMPTY
-                    % (index, key))
-        if run.get("kind") not in RUN_KINDS:
-            errors.append(_enum_error(
-                "workflow_runs[%d].kind" % index, run.get("kind"),
-                RUN_KINDS))
-        resumed_from = run.get("resumed_from")
-        if resumed_from is not None and (
-                not isinstance(resumed_from, str) or resumed_from == ""):
-            errors.append(
-                messages.STATE_WORKFLOW_RUNS_FIELD_NULLABLE
-                % (index, "resumed_from"))
+                    messages.STATE_DELIVERY_FACT_ITEM_INVALID
+                    % (path, index))
+                continue
+            fact_path = item.get("path")
+            if not isinstance(fact_path, str) or fact_path == "":
+                errors.append(
+                    messages.STATE_DELIVERY_FACT_ITEM_INVALID
+                    % (path, index))
+    observed_at = value.get("observed_at")
+    if not isinstance(observed_at, str) or observed_at == "":
+        errors.append(messages.STATE_DELIVERY_OBSERVED_AT_EMPTY % path)
     return errors
 
 
-def _validate_validation(validation) -> "list[str]":
-    """校验任务级 validation 记录（v3：恰五键闭合形状）。
+def _validate_run(run, path, block_ids):
+    """校验批次 run 事实（恰七键；与 _validate_delivery 同风格）。
 
-    恰含五键：status（None 或 ∈ passed/failed）/ change_id（None 或
-    非空 str）/ summary（None 或非空 str）/ commands（None 或非空
-    字符串数组，允许空数组）/ recorded_at（None 或非空 str）。
+    run_id / bound_at / observed_at 非空 str；state ∈ RUN_STATES；
+    stop_reason ∈ STOP_REASONS 或 None（state != "stopped" 时必须为
+    None，state == "stopped" 时必须非 None）；source ∈ EVIDENCE_
+    SOURCES；blocks 为 dict，键必须属于本批 blocks（block_ids），每
+    个值恰含 status（∈ BLOCK_RESULT_STATUSES）与 gate（∈ GATE_STATES）。
     """
+    if run is None:
+        return []
+    if not isinstance(run, dict):
+        return [messages.STATE_RUN_NOT_OBJECT % path]
+    errors = []
+    if sorted(run.keys()) != sorted(_RUN_KEYS):
+        errors.append(messages.STATE_RUN_KEYS_MISMATCH
+                      % (path, ", ".join(_RUN_KEYS)))
+    for key in ("run_id", "bound_at", "observed_at"):
+        value = run.get(key)
+        if not isinstance(value, str) or value == "":
+            errors.append(messages.STATE_RUN_FIELD_EMPTY % (path, key))
+    run_state = run.get("state")
+    if run_state not in RUN_STATES:
+        errors.append(_enum_error("%s.state" % path, run_state, RUN_STATES))
+    stop_reason = run.get("stop_reason")
+    if run_state in RUN_STATES:
+        if run_state == "stopped":
+            if stop_reason is None:
+                errors.append(
+                    messages.STATE_RUN_STOP_REASON_REQUIRED % path)
+            elif stop_reason not in STOP_REASONS:
+                errors.append(_enum_error(
+                    "%s.stop_reason" % path, stop_reason, STOP_REASONS))
+        elif stop_reason is not None:
+            errors.append(messages.STATE_RUN_STOP_REASON_NULL_REQUIRED
+                          % (path, run_state, stop_reason))
+    source = run.get("source")
+    if not isinstance(source, str) or source == "":
+        errors.append(messages.STATE_RUN_FIELD_EMPTY % (path, "source"))
+    elif source not in EVIDENCE_SOURCES:
+        errors.append(_enum_error("%s.source" % path, source,
+                                  EVIDENCE_SOURCES))
+    run_blocks = run.get("blocks")
+    if not isinstance(run_blocks, dict):
+        errors.append(messages.STATE_RUN_BLOCKS_NOT_DICT % path)
+    else:
+        for block_id, entry in run_blocks.items():
+            if block_ids is not None and block_id not in block_ids:
+                errors.append(messages.STATE_RUN_BLOCK_KEY_NOT_IN_BATCH
+                              % (path, block_id, ", ".join(block_ids)))
+            if not isinstance(entry, dict):
+                errors.append(messages.STATE_RUN_BLOCK_ENTRY_KEYS_MISMATCH
+                              % (path, block_id))
+                continue
+            if sorted(entry.keys()) != sorted(_RUN_BLOCK_KEYS):
+                errors.append(messages.STATE_RUN_BLOCK_ENTRY_KEYS_MISMATCH
+                              % (path, block_id))
+            status = entry.get("status")
+            if status not in BLOCK_RESULT_STATUSES:
+                errors.append(_enum_error(
+                    "%s.blocks.%s.status" % (path, block_id), status,
+                    BLOCK_RESULT_STATUSES))
+            gate = entry.get("gate")
+            if gate not in GATE_STATES:
+                errors.append(_enum_error(
+                    "%s.blocks.%s.gate" % (path, block_id), gate,
+                    GATE_STATES))
+    return errors
+
+
+def _validate_batches(batches):
+    """校验批次数组（每项恰九键）+ 两条全任务不变量。
+
+    每项：batch 正 int（bool 不算）批内唯一且严格递增；kind ∈
+    BATCH_KINDS；blocks 非空、非空 str、不重复；script / compiled_at
+    非空 str；depends_on_batches 元素是小于本批号的正 int；
+    reservation / submit 词汇；run 经 _validate_run；run 非 None 时
+    submit 必须为 "accepted"；全任务至多一个「活预约」批次；run_id
+    全任务唯一。
+    """
+    if not isinstance(batches, list):
+        return [messages.STATE_BATCHES_NOT_ARRAY]
+    errors = []
+    previous = None
+    active_reservation_batches = []
+    seen_run_ids = {}
+    for index, batch in enumerate(batches):
+        path = "batches[%d]" % index
+        if not isinstance(batch, dict):
+            errors.append(messages.STATE_BATCH_ITEM_NOT_OBJECT % index)
+            continue
+        if sorted(batch.keys()) != sorted(_BATCH_KEYS):
+            errors.append(messages.STATE_BATCH_KEYS_MISMATCH
+                          % (index, ", ".join(_BATCH_KEYS)))
+        number = batch.get("batch")
+        if isinstance(number, bool) or not isinstance(number, int) \
+                or number < 1:
+            errors.append(messages.STATE_BATCH_NUMBER_INVALID % index)
+            number = None
+        else:
+            if previous is not None and number <= previous:
+                errors.append(messages.STATE_BATCH_NUMBER_NOT_INCREASING
+                              % (index, number, previous))
+            previous = number
+        kind = batch.get("kind")
+        if kind not in BATCH_KINDS:
+            errors.append(_enum_error("%s.kind" % path, kind, BATCH_KINDS))
+        block_ids = batch.get("blocks")
+        if not isinstance(block_ids, list):
+            errors.append(messages.STATE_BATCH_BLOCKS_NOT_ARRAY % index)
+            block_ids = None
+        elif block_ids == []:
+            errors.append(messages.STATE_BATCH_BLOCKS_EMPTY % index)
+            block_ids = None
+        else:
+            seen = set()
+            for pos, block_id in enumerate(block_ids):
+                if not isinstance(block_id, str) or block_id == "":
+                    errors.append(
+                        messages.STATE_BATCH_BLOCKS_ITEM_INVALID
+                        % (index, pos))
+                    continue
+                if block_id in seen:
+                    errors.append(messages.STATE_BATCH_BLOCKS_DUPLICATE
+                                  % (index, block_id))
+                seen.add(block_id)
+        for key in ("script", "compiled_at"):
+            value = batch.get(key)
+            if not isinstance(value, str) or value == "":
+                errors.append(messages.STATE_BATCH_FIELD_EMPTY
+                              % (index, key))
+        deps = batch.get("depends_on_batches")
+        if not isinstance(deps, list):
+            errors.append(messages.STATE_BATCH_DEPS_NOT_ARRAY % index)
+            deps = None
+        else:
+            for pos, dep in enumerate(deps):
+                if isinstance(dep, bool) or not isinstance(dep, int) \
+                        or dep < 1 or (number is not None and dep >= number):
+                    errors.append(messages.STATE_BATCH_DEP_INVALID
+                                  % (index, pos,
+                                     number if number is not None else 0))
+        reservation = batch.get("reservation")
+        if reservation not in RESERVATION_STATES:
+            errors.append(_enum_error(
+                "%s.reservation" % path, reservation, RESERVATION_STATES))
+        submit = batch.get("submit")
+        if submit not in SUBMIT_STATES:
+            errors.append(_enum_error(
+                "%s.submit" % path, submit, SUBMIT_STATES))
+        run = batch.get("run")
+        errors.extend(_validate_run(
+            run, "%s.run" % path, block_ids if isinstance(block_ids, list) else None))
+        if run is not None and submit in SUBMIT_STATES and submit != "accepted":
+            errors.append(messages.STATE_BATCH_RUN_REQUIRES_ACCEPTED_SUBMIT
+                          % (index, submit))
+        if isinstance(run, dict):
+            run_id = run.get("run_id")
+            if isinstance(run_id, str):
+                if run_id in seen_run_ids:
+                    errors.append(messages.STATE_BATCH_RUN_ID_DUPLICATE
+                                  % (run_id, seen_run_ids[run_id], index))
+                else:
+                    seen_run_ids[run_id] = index
+        if reservation == "reserved":
+            run_state = None
+            if isinstance(run, dict):
+                run_state = run.get("state")
+            if (run is None) or (run_state in ("running", "unknown")):
+                active_reservation_batches.append(index)
+    if len(active_reservation_batches) > 1:
+        errors.append(messages.STATE_BATCH_ACTIVE_RESERVATION_CONFLICT
+                      % ", ".join(
+                          "batches[%d]" % i for i in active_reservation_batches))
+    return errors
+
+
+def _validate_validation(validation):
+    """校验顶层 validation 块（None = 未记录；恰七键）。
+
+    status ∈ VALIDATION_STATUSES；delivery 非 None 且经
+    _validate_delivery("validation.delivery")；checks 为 list，每项恰
+    含 command（非空 str）/ exit_code（int 或 None）/ note（str 或
+    None）；evidence ∈ VALIDATION_EVIDENCE；batches 为不重复正 int
+    的 list；summary 为 str 或 None；recorded_at 非空 str。
+    """
+    if validation is None:
+        return []
     if not isinstance(validation, dict):
         return [messages.STATE_VALIDATION_NOT_OBJECT]
     errors = []
     if sorted(validation.keys()) != sorted(_VALIDATION_KEYS):
-        errors.append(
-            messages.STATE_VALIDATION_KEYS_MISMATCH
-            % ", ".join(_VALIDATION_KEYS))
+        errors.append(messages.STATE_VALIDATION_KEYS_MISMATCH
+                      % ", ".join(_VALIDATION_KEYS))
     status = validation.get("status")
-    if status is not None and status not in VALIDATION_STATUSES:
-        errors.append(_enum_error(
-            "validation.status", status, VALIDATION_STATUSES))
-    for key in ("change_id", "summary", "recorded_at"):
-        if key in validation:
-            value = validation[key]
-            if value is not None and (
-                    not isinstance(value, str) or value == ""):
+    if status not in VALIDATION_STATUSES:
+        errors.append(messages.STATE_VALIDATION_STATUS_INVALID
+                      % (status, ", ".join(VALIDATION_STATUSES)))
+    delivery = validation.get("delivery")
+    if delivery is None:
+        errors.append(messages.STATE_VALIDATION_DELIVERY_REQUIRED)
+    else:
+        errors.extend(_validate_delivery(delivery, "validation.delivery"))
+    checks = validation.get("checks")
+    if not isinstance(checks, list):
+        errors.append(messages.STATE_VALIDATION_CHECKS_NOT_ARRAY)
+    else:
+        for index, check in enumerate(checks):
+            if not isinstance(check, dict):
+                errors.append(messages.STATE_VALIDATION_CHECK_ITEM_INVALID
+                              % index)
+                continue
+            if sorted(check.keys()) != sorted(_CHECK_KEYS):
+                errors.append(messages.STATE_KEYS_MISMATCH
+                              % ("validation.checks[%d]" % index,
+                                 ", ".join(_CHECK_KEYS)))
+            command = check.get("command")
+            if not isinstance(command, str) or command == "":
+                errors.append(messages.STATE_NONEMPTY_STRING_PATH
+                              % ("validation.checks[%d].command" % index))
+            exit_code = check.get("exit_code")
+            if exit_code is not None and (isinstance(exit_code, bool)
+                                          or not isinstance(exit_code, int)):
                 errors.append(
-                    messages.STATE_VALIDATION_FIELD_INVALID % key)
-    if "commands" in validation and validation["commands"] is not None:
-        errors.extend(
-            _str_list_errors("validation.commands", validation["commands"]))
+                    messages.STATE_VALIDATION_CHECK_EXIT_CODE_INVALID
+                    % index)
+            note = check.get("note")
+            if note is not None and not isinstance(note, str):
+                errors.append(messages.STATE_VALIDATION_CHECK_NOTE_INVALID
+                              % index)
+    evidence = validation.get("evidence")
+    if evidence not in VALIDATION_EVIDENCE:
+        errors.append(messages.STATE_VALIDATION_EVIDENCE_INVALID
+                      % (evidence, ", ".join(VALIDATION_EVIDENCE)))
+    batch_numbers = validation.get("batches")
+    if not isinstance(batch_numbers, list):
+        errors.append(messages.STATE_VALIDATION_BATCHES_NOT_ARRAY)
+        batch_numbers = None
+    else:
+        seen = set()
+        for index, number in enumerate(batch_numbers):
+            if isinstance(number, bool) or not isinstance(number, int) \
+                    or number < 1:
+                errors.append(messages.STATE_VALIDATION_BATCHES_ITEM_INVALID
+                              % index)
+            elif number in seen:
+                errors.append(messages.STATE_VALIDATION_BATCHES_DUPLICATE
+                              % number)
+            seen.add(number)
+    summary = validation.get("summary")
+    if summary is not None and not isinstance(summary, str):
+        errors.append(messages.STATE_VALIDATION_SUMMARY_INVALID)
+    recorded_at = validation.get("recorded_at")
+    if not isinstance(recorded_at, str) or recorded_at == "":
+        errors.append(messages.STATE_VALIDATION_RECORDED_AT_EMPTY)
     return errors
 
 
-def _validate_review(review) -> "list[str]":
-    """校验任务级 review 记录（v3：恰五键闭合形状）。
+def _validate_review(review):
+    """校验顶层 review 块（None = 未记录；恰七键）。
 
-    恰含五键：reviewer（None 或非空 str）/ verdict（None 或 ∈
-    ship/fix-first/rethink/pending）/ change_id（None 或非空 str）/
-    findings（None 或非空 str）/ round（None 或 int >= 0，bool 不算）。
+    reviewer 非空 str；verdict ∈ REVIEW_VERDICTS；delivery 非 None 且
+    经 _validate_delivery("review.delivery")；findings 为 str 或 None；
+    round 非负 int（bool 不算）；dispatch 恰 agent_id（str 或 None）
+    与 state（∈ REVIEW_DISPATCH_STATES）两键；recorded_at 非空 str。
     """
+    if review is None:
+        return []
     if not isinstance(review, dict):
         return [messages.STATE_REVIEW_NOT_OBJECT]
     errors = []
     if sorted(review.keys()) != sorted(_REVIEW_KEYS):
-        errors.append(
-            messages.STATE_REVIEW_KEYS_MISMATCH
-            % ", ".join(_REVIEW_KEYS))
+        errors.append(messages.STATE_REVIEW_KEYS_MISMATCH
+                      % ", ".join(_REVIEW_KEYS))
+    reviewer = review.get("reviewer")
+    if not isinstance(reviewer, str) or reviewer == "":
+        errors.append(messages.STATE_REVIEW_REVIEWER_EMPTY)
     verdict = review.get("verdict")
-    if verdict is not None and verdict not in REVIEW_VERDICTS:
-        errors.append(_enum_error("review.verdict", verdict,
-                                  REVIEW_VERDICTS))
-    for key in ("reviewer", "change_id", "findings"):
-        if key in review:
-            value = review[key]
-            if value is not None and (
-                    not isinstance(value, str) or value == ""):
-                errors.append(messages.STATE_REVIEW_FIELD_INVALID % key)
-    errors.extend(_require_nonneg_int(
-        "review.round", review.get("round"),
-        messages.STATE_REVIEW_ROUND_INVALID,
-        allow_none=True))
+    if verdict not in REVIEW_VERDICTS:
+        errors.append(messages.STATE_REVIEW_VERDICT_INVALID
+                      % (verdict, ", ".join(REVIEW_VERDICTS)))
+    delivery = review.get("delivery")
+    if delivery is None:
+        errors.append(messages.STATE_REVIEW_DELIVERY_REQUIRED)
+    else:
+        errors.extend(_validate_delivery(delivery, "review.delivery"))
+    findings = review.get("findings")
+    if findings is not None and not isinstance(findings, str):
+        errors.append(messages.STATE_REVIEW_FINDINGS_INVALID)
+    round = review.get("round")
+    errors.extend(_require_nonneg_int("review.round", round,
+                                      messages.STATE_REVIEW_ROUND_INVALID))
+    dispatch = review.get("dispatch")
+    if not isinstance(dispatch, dict):
+        errors.append(messages.STATE_REVIEW_DISPATCH_NOT_OBJECT)
+    else:
+        if sorted(dispatch.keys()) != sorted(_DISPATCH_KEYS):
+            errors.append(messages.STATE_REVIEW_DISPATCH_KEYS_MISMATCH
+                          % ", ".join(_DISPATCH_KEYS))
+        agent_id = dispatch.get("agent_id")
+        if agent_id is not None and not isinstance(agent_id, str):
+            errors.append(messages.STATE_REVIEW_DISPATCH_AGENT_ID_INVALID)
+        dispatch_state = dispatch.get("state")
+        if dispatch_state not in REVIEW_DISPATCH_STATES:
+            errors.append(_enum_error("review.dispatch.state", dispatch_state,
+                                      REVIEW_DISPATCH_STATES))
+    recorded_at = review.get("recorded_at")
+    if not isinstance(recorded_at, str) or recorded_at == "":
+        errors.append(messages.STATE_REVIEW_RECORDED_AT_EMPTY)
+    return errors
+
+
+def _validate_cancel(cancel):
+    """校验顶层 cancel 块（None = 无取消请求；恰两键）。
+
+    requested_at 非空 str；confirmed_at 为 str 或 None。
+    """
+    if cancel is None:
+        return []
+    if not isinstance(cancel, dict):
+        return [messages.STATE_CANCEL_NOT_OBJECT]
+    errors = []
+    if sorted(cancel.keys()) != sorted(_CANCEL_KEYS):
+        errors.append(messages.STATE_CANCEL_KEYS_MISMATCH
+                      % ", ".join(_CANCEL_KEYS))
+    requested_at = cancel.get("requested_at")
+    if not isinstance(requested_at, str) or requested_at == "":
+        errors.append(messages.STATE_CANCEL_REQUESTED_AT_EMPTY)
+    confirmed_at = cancel.get("confirmed_at")
+    if confirmed_at is not None and not isinstance(confirmed_at, str):
+        errors.append(messages.STATE_CANCEL_CONFIRMED_AT_INVALID)
     return errors
 
 
 def _validate_resume(block) -> "list[str]":
-    """校验 resume 块（v3 恰七键闭合形状：模式 + 预算 + 唤醒载体）。
+    """校验 resume 块（恰七键闭合形状：模式 + 预算不变量）。
 
     恰含七键：mode ∈ RESUME_MODES / max 与 count（int，bool 不算，
-    >= 0，且 count <= max）/ carrier_id / wake_at / armed_at
-    （None 或非空 str）/ wake_state ∈ WAKE_STATES。
+    >= 0，且 count <= max）/ carrier_id / wake_at / armed_at（None 或
+    非空 str）/ wake_state ∈ WAKE_STATES。
     """
     if not isinstance(block, dict):
         return [messages.STATE_RESUME_NOT_OBJECT]
@@ -390,25 +875,14 @@ def _validate_resume(block) -> "list[str]":
     return errors
 
 
-def _validate_worker_model(model_id) -> "list[str]":
-    """校验顶层 worker_model 键（v3 必填：provider 全限定模型 id）。
-
-    非空 str、无空白、含 '/'；本层只收形状，绝不查宿主模型面——
-    对账（configured 集合核对）归消费点。
-    """
-    if not isinstance(model_id, str) or model_id == "" \
-            or any(ch.isspace() for ch in model_id) or "/" not in model_id:
-        return [messages.STATE_WORKER_MODEL_INVALID]
-    return []
-
-
 def validate_state(state) -> "list[str]":
-    """校验 v3 状态 dict，返回错误消息列表（英文，含字段路径）。
+    """校验 v3.2 状态 dict，返回错误消息列表（英文，含字段路径）。
 
     空列表 = 合法；不抛异常；state 非 dict → ["state must be a JSON
-    object"]。必填顶层键（_REQUIRED_TOP_KEYS）恰为十三键；未知顶层
-    键忽略（向前兼容）。交叉约束：assure="strict" 时 final_review
-    必须 True。
+    object"]。必填顶层键检查 + schema 恒为 3；各键经子校验器；未知
+    顶层键忽略（沿用 v3.1 口径）。交叉约束：policy.assure="strict"
+    时 policy.final_review 必须 True；批次两条不变量（活预约至多一
+    个；run_id 全任务唯一）在 _validate_batches 收口。
     """
     if not isinstance(state, dict):
         return [messages.STATE_NOT_OBJECT]
@@ -419,102 +893,93 @@ def validate_state(state) -> "list[str]":
         if key not in state:
             errors.append(messages.STATE_MISSING_REQUIRED_KEY % key)
 
-    # task_id 非空 str 且匹配格式
+    # schema 恒为整数 3（bool 不算）
+    schema = state.get("schema")
+    if isinstance(schema, bool) or not isinstance(schema, int) \
+            or schema != SCHEMA_VERSION:
+        errors.append(messages.STATE_SCHEMA_VERSION_MISMATCH
+                      % (SCHEMA_VERSION, schema))
+
+    # task_id / goal 非空 str + task_id 格式
     if "task_id" in state:
-        task_id = state["task_id"]
+        task_id = state.get("task_id")
         if not isinstance(task_id, str) or task_id == "":
             errors.append(messages.STATE_TASK_ID_EMPTY)
         elif not _TASK_ID_RE.match(task_id):
             errors.append(messages.STATE_TASK_ID_FORMAT % task_id)
-
-    # goal 非空 str
     if "goal" in state:
-        goal = state["goal"]
+        goal = state.get("goal")
         if not isinstance(goal, str) or goal == "":
             errors.append(messages.STATE_GOAL_EMPTY)
 
-    # repository（必填仓库根绑定块）
+    # repository / policy / roles（基线与冻结策略 / 角色冻结）
     if "repository" in state:
-        errors.extend(_validate_repository(state["repository"]))
-
-    # blocks（静态节点逐项 + 整图，错误带 blocks[i] 节点路径）
+        errors.extend(_validate_repository(state.get("repository")))
+    if "policy" in state:
+        errors.extend(_validate_policy(state.get("policy")))
+    if "roles" in state:
+        errors.extend(_validate_roles(state.get("roles")))
     if "blocks" in state:
-        errors.extend(_validate_blocks(state["blocks"]))
-
-    # status ∈ 五态
+        errors.extend(_validate_blocks(state.get("blocks")))
     if "status" in state:
-        status = state["status"]
+        status = state.get("status")
         if status not in TASK_STATUSES:
             errors.append(_enum_error("status", status, TASK_STATUSES))
-
-    # assure ∈ 两级
-    if "assure" in state:
-        assure = state["assure"]
-        if assure not in ASSURE_LEVELS:
-            errors.append(_enum_error("assure", assure, ASSURE_LEVELS))
-
-    # final_review 必须 bool
-    if "final_review" in state:
-        errors.extend(_require_bool(
-            "final_review", state["final_review"],
-            messages.STATE_FINAL_REVIEW_INVALID))
-
-    # fix_rounds：int（bool 不算）且 >= 0
     if "fix_rounds" in state:
         errors.extend(_require_nonneg_int(
-            "fix_rounds", state["fix_rounds"],
+            "fix_rounds", state.get("fix_rounds"),
             messages.STATE_FIX_ROUNDS_INVALID))
-
-    # workflow_runs（v3 实施 run 记账）
-    if "workflow_runs" in state:
-        errors.extend(_validate_workflow_runs(state["workflow_runs"]))
-
-    # validation / review / resume（闭合块形状）
+    if "batches" in state:
+        errors.extend(_validate_batches(state.get("batches")))
+    if "delivery" in state:
+        value = state.get("delivery")
+        if value is not None:
+            errors.extend(_validate_delivery(value, "delivery"))
     if "validation" in state:
-        errors.extend(_validate_validation(state["validation"]))
+        errors.extend(_validate_validation(state.get("validation")))
     if "review" in state:
-        errors.extend(_validate_review(state["review"]))
+        errors.extend(_validate_review(state.get("review")))
+    if "cancel" in state:
+        errors.extend(_validate_cancel(state.get("cancel")))
     if "resume" in state:
-        errors.extend(_validate_resume(state["resume"]))
-
-    # worker_model（必填，provider 全限定形状）
-    if "worker_model" in state:
-        errors.extend(_validate_worker_model(state["worker_model"]))
-
-    # 交叉约束：strict 保障级别强制终审
-    if state.get("assure") == "strict" and state.get("final_review") is not True:
-        errors.append(messages.STATE_ASSURE_STRICT_FINAL_REVIEW_REQUIRED)
-
+        errors.extend(_validate_resume(state.get("resume")))
     return errors
 
 
 # —— 构造 ——
 
-def new_task_state(task_id, goal, *, repository_root, blocks=(),
-                   assure="standard", final_review=True, worker_model,
+def new_task_state(task_id, goal, *, repository, policy, roles, blocks=(),
                    resume=None) -> dict:
-    """构造带默认值的 v3 完整状态 dict（只构造不校验）。
+    """构造带默认值的 v3.2 完整状态 dict（只构造不校验）。
 
     参数：
       - task_id / goal：任务标识与目标（原样写入，合法性归
         validate_state）；
-      - repository_root（关键字专用，必填）：经 bind_repository_root
-        归一为绝对路径写入顶层 "repository" 块；
+      - repository / policy / roles（关键字专用，必填）：调用方观测
+        到的启动基线 / 冻结策略 / 模型角色——本函数不做 git 观察，
+        补不上的事实由调用方给定后原样浅拷贝（root 若为非空 str 则
+        经 bind_repository_root 归一为绝对路径）；
       - blocks：静态块节点 dict 列表（runtime.work_unit.new_node
         产物），浅拷贝为 list；非 list/tuple 抛 TypeError；
-      - assure：保障级别（∈ ASSURE_LEVELS，缺省 "standard"）；
-      - final_review：终审开关（缺省 True；strict 级别要求 True——
-        交叉约束由 validate_state 收口）；
-      - worker_model（关键字专用，必填）：provider 全限定模型 id；
       - resume：None → 手动模式零预算初始块；dict → 取其 mode
         （缺省 "manual"）与 max（缺省 0），count 初始 0、carrier_id /
         wake_at / armed_at 初始 None、wake_state 初始 "none"。
-        v3 的免确认是仓库级配置（config.auto_approve_workflow），与
-        任务无关——本构造不再写任何同名任务键。
 
-    构造结果恒含 validation / review（五键全 null 未记录态）、
-    workflow_runs（[]）与 fix_rounds（0）。
+    构造结果恒含十五键：schema 恒为 SCHEMA_VERSION、status 恒为
+    "active"、fix_rounds 恒为 0、batches 恒为 []，delivery /
+    validation / review / cancel 恒为 None（未记录态）。
+    缺参（repository / policy / roles 未给）抛 TypeError。
     """
+    if not isinstance(repository, dict):
+        raise TypeError(
+            messages.STATE_NEW_TASK_REPOSITORY_TYPE
+            % type(repository).__name__)
+    if not isinstance(policy, dict):
+        raise TypeError(
+            messages.STATE_NEW_TASK_POLICY_TYPE % type(policy).__name__)
+    if not isinstance(roles, dict):
+        raise TypeError(
+            messages.STATE_NEW_TASK_ROLES_TYPE % type(roles).__name__)
     if not isinstance(blocks, (list, tuple)):
         raise TypeError(
             messages.STATE_NEW_TASK_BLOCKS_TYPE % type(blocks).__name__)
@@ -528,31 +993,20 @@ def new_task_state(task_id, goal, *, repository_root, blocks=(),
             "max": resume.get("max", 0),
         }
     st = {
+        "schema": SCHEMA_VERSION,
         "task_id": task_id,
         "goal": goal,
-        "repository": {},
+        "repository": dict(repository),
+        "policy": dict(policy),
+        "roles": dict(roles),
         "blocks": list(blocks),
         "status": "active",
-        "assure": assure,
-        "final_review": final_review,
         "fix_rounds": 0,
-        "workflow_runs": [],
-        # 任务级最小验证记录：五键全 null = 未记录
-        "validation": {
-            "status": None,
-            "change_id": None,
-            "summary": None,
-            "commands": None,
-            "recorded_at": None,
-        },
-        "review": {
-            "reviewer": None,
-            "verdict": None,
-            "change_id": None,
-            "findings": None,
-            "round": None,
-        },
-        # resume 块（v3 初始形状：manual 零预算 + 未武装）
+        "batches": [],
+        "delivery": None,
+        "validation": None,
+        "review": None,
+        "cancel": None,
         "resume": {
             "mode": resume_block["mode"],
             "max": resume_block["max"],
@@ -562,9 +1016,9 @@ def new_task_state(task_id, goal, *, repository_root, blocks=(),
             "armed_at": None,
             "wake_state": "none",
         },
-        "worker_model": worker_model,
     }
-    bind_repository_root(st, repository_root)
+    if isinstance(st["repository"].get("root"), str) and st["repository"]["root"] != "":
+        bind_repository_root(st, st["repository"]["root"])
     return st
 
 
@@ -632,7 +1086,7 @@ def resolve_repository_root(task_state, fallback_root) -> str:
 # —— 保存 / 读取 ——
 
 def _transition_errors(previous, new_status):
-    """按 TASK_TRANSITIONS 校验一次 status 迁移，非法时抛 ValueError。
+    """按 TASK_TRANSITIONS 转换表校验一次 status 迁移，非法时抛 ValueError。
 
     规则（save_state 与 update_task_state 共用）：
       - previous 为 None（首存，无盘上状态）→ 无转换可言，放行；
@@ -668,12 +1122,15 @@ def _state_lock_path(repo_root, task_id) -> pathlib.Path:
     return pathlib.Path(str(path) + LOCK_SUFFIX)
 
 
-def _transaction_state(repo_root, task_id, *, allow_missing) -> "dict | None":
+def _transaction_state(repo_root, transaction_task_id, *, allow_missing):
     """事务内严格重读当前盘上 state（仅供独占锁持有方调用）。
 
     锁内严格读口径（「损坏不被覆盖」不变式的读取侧收口）：
       - state.json 缺失 → None 仅当 allow_missing=True（显式允许首存 /
         创建的入口才可放行缺失），否则 ValueError；
+      - pre-3.2 旧账本 → ValueError(messages.TASK_NEEDS_MIGRATION)——
+        旧账本绝不改写、绝不自动升级（load_state 只读放行，写入口一律
+        拒绝）；
       - JSON 损坏 / 任务标识归一失败 → ValueError（load_state 不静默，
         绝不以默认值顶替）；
       - 任务身份校验：盘上内容归一标识必须等于目标 task_id（目录与
@@ -681,15 +1138,17 @@ def _transaction_state(repo_root, task_id, *, allow_missing) -> "dict | None":
       - schema 校验：validate_state 非空即 ValueError——schema 残缺的
         盘面绝不作为事务基底，也绝不被整体态默认值静默覆盖。
     """
-    current = load_state(repo_root, task_id)
+    current = load_state(repo_root, transaction_task_id)
     if current is None:
         if allow_missing:
             return None
-        raise ValueError(messages.STATE_TX_TASK_MISSING % task_id)
+        raise ValueError(messages.STATE_TX_TASK_MISSING % transaction_task_id)
+    if _ledger_is_pre_32(current):
+        raise ValueError(messages.TASK_NEEDS_MIGRATION % transaction_task_id)
     disk_id = normalize_task_id(current)
-    if disk_id != task_id:
+    if disk_id != transaction_task_id:
         raise ValueError(
-            messages.STATE_TX_ID_MISMATCH % (disk_id, task_id))
+            messages.STATE_TX_ID_MISMATCH % (disk_id, transaction_task_id))
     errors = validate_state(current)
     if errors:
         raise ValueError(
@@ -697,7 +1156,7 @@ def _transaction_state(repo_root, task_id, *, allow_missing) -> "dict | None":
     return current
 
 
-def _transaction_commit(path, task_id, new_state) -> pathlib.Path:
+def _transaction_commit(path, transaction_task_id, new_state):
     """事务内提交：全量校验 + 内容身份复核 + 原子替换（仅供锁持有方）。
 
     - validate_state 非空 → ValueError（零副作用，盘面不被触碰）；
@@ -709,10 +1168,10 @@ def _transaction_commit(path, task_id, new_state) -> pathlib.Path:
     errors = validate_state(new_state)
     if errors:
         raise ValueError(messages.STATE_SAVE_INVALID % "; ".join(errors))
-    if new_state.get("task_id") != task_id:
+    if new_state.get("task_id") != transaction_task_id:
         raise ValueError(
             messages.STATE_TX_NEW_TASK_ID_MISMATCH
-            % (new_state.get("task_id"), task_id))
+            % (new_state.get("task_id"), transaction_task_id))
     atomic_write_json(path, new_state, sort_keys=False)
     return path
 
@@ -724,8 +1183,8 @@ def update_task_state(repo_root, task_id, mutate, *,
     单锁单事务（本函数是唯一锁持有者，绝不嵌套取锁）：
       1. 取目标 state.json 的 durable_io 独占锁（<state.json>.lock）；
       2. 锁内严格重读当前字节（_transaction_state：缺失仅在
-         allow_missing=True 时放行；JSON 损坏 / 任务标识错位 / schema
-         残缺一律 ValueError——损坏盘面绝不被覆盖）；
+         allow_missing=True 时放行；pre-3.2 旧账本 / JSON 损坏 / 任务
+         标识错位 / schema 残缺一律 ValueError——损坏盘面绝不被覆盖）；
       3. mutate(current) 对新鲜 state 施加操作专属变更——current 为
          盘上 state dict（allow_missing=True 且缺失时为 None）。mutate
          必须是纯内存函数并返回完整新 state dict：锁内零 git / 子进程
@@ -761,36 +1220,28 @@ def save_state(repo_root, state, *, task_id=None) -> pathlib.Path:
 
     - validate_state 有错误 → ValueError（错误清单拼接）；
     - 写入路径的 task_id 取参数 task_id，否则取 state["task_id"]；
-    - 目录/内容一致性：显式 task_id 参数非 None 时必须等于
-      state["task_id"]，不一致 → ValueError（目录与内容的任务标识
-      必须一致；如需迁移请以内容 ID 为准重建目录）；
+    - 目录 / 内容一致性：显式 task_id 参数非 None 时必须等于
+      state["task_id"]，不一致 → ValueError；
     - per-task 事务：先取 <state.json>.lock 独占锁，锁内严格重读盘上
-      现状（缺失视为首存放行；JSON 损坏 / 任务标识错位 / schema 残缺
-      一律 ValueError——损坏盘面绝不被覆盖），再过状态转换门
-      （TASK_TRANSITIONS；终态一律不得静默重开；旧 == 新同态重放放
-      行），最后原子替换落盘并释放锁；
+      现状（缺失视为首存放行；pre-3.2 旧账本 / JSON 损坏 / 任务标识
+      错位 / schema 残缺一律 ValueError——旧账本与损坏盘面绝不被
+      覆盖），再过状态转换门（TASK_TRANSITIONS；终态一律不得静默
+      重开；旧 == 新同态重放放行），最后原子替换落盘并释放锁；
     - 本函数是「整体态替换」语义：写入调用方提供的完整 state（过期
       整态 dict 会覆盖盘上无关新字段——字段级并发安全必须走
       update_task_state 的读-改-写事务）；
     - 目录不存在自动创建（durable_io 负责）；
-    - 原子写：复用 runtime.durable_io.atomic_write_json——每次调用
-      唯一临时名 + os.replace，UTF-8、ensure_ascii=False、缩进 2、
-      固定 \n 换行，PermissionError 有界重试；读方永不见撕裂文件；
-    - 锁忙超时（默认 10 秒）以 durable_io.LockBusyError 原样上抛。
+    - 原子写：复用 runtime.durable_io.atomic_write_json。
     """
     errors = validate_state(state)
     if errors:
         raise ValueError(messages.STATE_SAVE_INVALID % "; ".join(errors))
     tid = task_id if task_id is not None else state["task_id"]
-    # 目录 task_id 与内容 task_id 必须一致——显式 task_id 与
-    # state["task_id"] 不一致即拒绝，防止任务目录与 state.json 内容错位
     if task_id is not None and task_id != state.get("task_id"):
         raise ValueError(
             messages.STATE_SAVE_DIR_ID_MISMATCH
             % (task_id, state.get("task_id")))
     path = state_path(repo_root, tid)
-    # 事务：转换门与落盘在同一把独占锁内完成（锁内严格重读——盘上
-    # 损坏 / 错位 / schema 残缺在此抛 ValueError，不会被覆盖）
     with exclusive_lock(_state_lock_path(repo_root, tid)):
         current = _transaction_state(repo_root, tid, allow_missing=True)
         _transition_errors(current, state.get("status"))
@@ -802,9 +1253,10 @@ def load_state(repo_root, task_id) -> "dict | None":
     """读取任务状态文件；文件不存在 → None；JSON 损坏 → ValueError（不静默）。
 
     只做任务标识归一（normalize_task_id，只认 task_id 键）并把结果
-    写回 raw["task_id"]；旧键名归一与 pop 面（TASK_ID /
-    CONTINUITY_ID / continuity_id）随 v2 schema 退役。本函数不做
-    schema 校验（读原样返回）——消费方载入后经 validate_state 校验。
+    写回 raw["task_id"]。本函数不做 schema 校验（读原样返回）——消费
+    方载入后经 validate_state 校验。pre-3.2 旧账本（schema 键缺失或
+    != 3）照常返回：只读可用，写入口（save_state /
+    update_task_state）一律拒绝，绝不自动升级。
     """
     path = state_path(repo_root, task_id)
     if not path.is_file():
@@ -835,25 +1287,28 @@ def _short_reason(text) -> str:
     return text
 
 
-def discover_tasks(repo_root) -> dict:
-    """扫描 tasks_root 下全部子目录，返回任务四分类 dict。
 
-    返回结构（四个键恒存在，桶内条目均为 (目录名, reason) 二元组，
+def discover_tasks(repo_root) -> dict:
+    """扫描 tasks_root 下全部子目录，返回任务五分类 dict。
+
+    返回结构（五个键恒存在，桶内条目均为 (目录名, reason) 二元组，
     按目录名排序）：
-      - "active"：state.json 可读且 status ∈ {active, waiting_user}
-        （reason 为 status 字符串）；
+      - "active"：state.json 可读、schema == 3 且 status ∈
+        {active, waiting_user}（reason 为 status 字符串）；
       - "terminal"：status ∈ TERMINAL_STATUSES（reason 为 status 字符串）；
       - "corrupt"：state.json 存在但 JSON 损坏 / 任务标识归一失败
         （ValueError）、读取时 OSError，或 status 不在五态词汇内
-        （reason 用英文 "unknown status: <status>"）；
+        (reason 用英文 "unknown status: <status>")；
       - "orphaned"：目录存在但无 state.json（reason 为「无 state.json」）。
-
     发现完整性语义：损坏的 state.json 不再被解释成「没有任务」——
     corrupt 与 orphaned 都被显式报告，由调用方决定拦截或降级。
-    tasks_root 不存在 → 四桶全空；tasks_root 下的非目录项跳过；单
+    pre-3.2 旧账本归入 needs_migration（reason 为英文短语），不进
+    active 也不进 corrupt——旧账本不是错误，是迁移候选。
+    tasks_root 不存在 → 五桶全空；tasks_root 下的非目录项跳过；单
     目录解析失败不中断扫描（健壮性优先）。
     """
-    discovery = {"active": [], "terminal": [], "corrupt": [], "orphaned": []}
+    discovery = {"active": [], "terminal": [], "corrupt": [],
+                 "orphaned": [], "needs_migration": []}
     root = tasks_root(repo_root)
     if not root.is_dir():
         return discovery
@@ -876,6 +1331,11 @@ def discover_tasks(repo_root) -> dict:
             discovery["orphaned"].append(
                 (entry.name, messages.STATE_DISCOVER_NO_STATE))
             continue
+        if _ledger_is_pre_32(loaded):
+            discovery["needs_migration"].append(
+                (entry.name, messages.STATE_DISCOVER_NEEDS_MIGRATION
+                 % SCHEMA_VERSION))
+            continue
         status = loaded.get("status")
         if status not in TASK_STATUSES:
             discovery["corrupt"].append(
@@ -891,8 +1351,8 @@ def discover_tasks(repo_root) -> dict:
 def find_active_tasks(repo_root) -> "list[str]":
     """兼容 helper：返回全部非终态活动任务的 task_id（按目录名排序）。
 
-    实现直接取 discover_tasks 的 active 桶目录名：单个任务目录解析
-    失败（JSON 损坏 / 缺任务标识 / 无 state.json / 读取时 OSError /
-    未知 status）不进入 active，也不中断扫描。
+    旧账本（needs_migration 桶）不再算进 active。单个任务目录解析
+    处理失败（JSON 损坏 / 缺任务标识 / 无 state.json / 读取时 OSError /
+    未知 status / 旧账本）不进 active，也不中断扫描。
     """
     return [name for name, _status in discover_tasks(repo_root)["active"]]
