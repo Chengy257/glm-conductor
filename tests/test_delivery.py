@@ -7,7 +7,8 @@
 
 覆盖（规格逐项）：干净仓库 / committed 层（base_head 给出与否）/
 同文件 unstaged→staged→再修改的分层对象号 / untracked 与 .gitignore /
-worktree 删除 / mode 变化（POSIX）/ 符号链接 / detached 与 unborn /
+worktree 删除 / mode 变化（POSIX）/ 符号链接（含 committed 层删除、
+双向 typechange、target ⟺ symlink 不变量遍历）/ detached 与 unborn /
 compare（observed_at 忽略）/ 未合并冲突阻塞 / `.glm-conductor/` 豁
 免 / 只读性（.git/objects 文件数不变）/ 观测共享（两次 observe 恰
 一次子进程）。
@@ -308,7 +309,8 @@ class TestWorktreeDeletion(GitRepoFixture):
         self.assertEqual(record["type"], "file")
 
 
-# —— 6. mode 变化（仅 POSIX）；7. 符号链接（无法创建则跳过） ——
+# —— 6. mode 变化（仅 POSIX）；7. 符号链接（无法创建则跳过）；
+#    committed 层 symlink 删除、双向 typechange 与不变量遍历 ——
 
 @unittest.skipUnless(shutil.which("git") and os.name != "nt",
                      "needs git and POSIX mode bits; skip elsewhere")
@@ -404,6 +406,104 @@ class TestSymlink(GitRepoFixture):
         self.assertEqual(worktree["status"], "D")
         self.assertEqual(worktree["type"], "symlink")
         self.assertEqual(worktree["target"], "base.txt")
+
+    def test_committed_symlink_then_committed_deletion(self):
+        # 提交 symlink，再提交删除它（以删除前的提交为 base）：committed
+        # 层 D 记录 type=symlink、target 取自 base 侧（删除前）blob
+        run_git(self.repo, "add", "link.txt")
+        stored = run_git(self.repo, "ls-files", "-s", "link.txt").strip()
+        if not stored.startswith("120000"):
+            self.skipTest("git does not record symlinks on this filesystem")
+        run_git(self.repo, "commit", "-qm", "add link")
+        base = self.head()
+        run_git(self.repo, "rm", "-q", "link.txt")
+        run_git(self.repo, "commit", "-qm", "remove link")
+        observation = delivery.observe(self.repo, base_head=base)
+        record = self.facts_of(observation)[("link.txt", "committed")]
+        self.assertEqual(record["status"], "D")
+        self.assertEqual(record["head_mode"], "120000")
+        self.assertIsNone(record["index_mode"])
+        self.assertIsNone(record["index_oid"])
+        self.assertEqual(record["type"], "symlink")
+        self.assertEqual(record["target"], "base.txt")
+
+    def test_staged_typechange_symlink_to_regular_file(self):
+        # 已暂存 typechange：symlink → 普通文件。index 层记录 type=
+        # symlink（HEAD 侧 120000 参与 type 判定）、target 取 HEAD 侧
+        # blob（原目标）、index_mode 为普通文件 mode
+        run_git(self.repo, "add", "link.txt")
+        stored = run_git(self.repo, "ls-files", "-s", "link.txt").strip()
+        if not stored.startswith("120000"):
+            self.skipTest("git does not record symlinks on this filesystem")
+        run_git(self.repo, "commit", "-qm", "add link")
+        (self.repo / "link.txt").unlink()
+        self.write("link.txt", b"regular content\n")
+        run_git(self.repo, "add", "link.txt")
+        observation = delivery.observe(self.repo)
+        record = self.facts_of(observation)[("link.txt", "index")]
+        self.assertEqual(record["head_mode"], "120000")
+        self.assertEqual(record["index_mode"], "100644")
+        self.assertEqual(record["type"], "symlink")
+        self.assertEqual(record["target"], "base.txt")
+
+    def test_staged_typechange_regular_file_to_symlink(self):
+        # 反向 typechange：普通文件 → symlink（已暂存）。index 层记录
+        # type=symlink、target 取 index 侧（新目标）blob
+        self.write("plain.txt", b"regular content\n")
+        run_git(self.repo, "add", "plain.txt")
+        run_git(self.repo, "commit", "-qm", "add plain")
+        (self.repo / "plain.txt").unlink()
+        os.symlink("base.txt", str(self.repo / "plain.txt"))
+        run_git(self.repo, "add", "plain.txt")
+        stored = run_git(self.repo, "ls-files", "-s", "plain.txt").strip()
+        if not stored.startswith("120000"):
+            self.skipTest("git does not record symlinks on this filesystem")
+        observation = delivery.observe(self.repo)
+        record = self.facts_of(observation)[("plain.txt", "index")]
+        self.assertEqual(record["head_mode"], "100644")
+        self.assertEqual(record["index_mode"], "120000")
+        self.assertEqual(record["type"], "symlink")
+        self.assertEqual(record["target"], "base.txt")
+
+    def test_invariant_target_iff_symlink_across_repo_shapes(self):
+        # 遍历式不变量：几种仓库形态各观测一次（有无 base 各一次），
+        # 全部事实记录满足 target 非空 ⟺ type == "symlink"
+        def assert_invariant(observation):
+            for fact in observation["facts"]:
+                self.assertEqual(
+                    fact["target"] is not None,
+                    fact["type"] == "symlink",
+                    msg="invariant broken: %r" % (fact,))
+        # 已提交 symlink（setUp 的 link.txt）+ 已提交普通文件
+        run_git(self.repo, "add", "link.txt")
+        stored = run_git(self.repo, "ls-files", "-s", "link.txt").strip()
+        if not stored.startswith("120000"):
+            self.skipTest("git does not record symlinks on this filesystem")
+        run_git(self.repo, "commit", "-qm", "add link")
+        self.write("plain.txt", b"regular content\n")
+        run_git(self.repo, "add", "plain.txt")
+        run_git(self.repo, "commit", "-qm", "add plain")
+        base = self.head()
+        # index 层两个方向的 typechange（均暂存）
+        (self.repo / "link.txt").unlink()
+        self.write("link.txt", b"was a symlink\n")
+        run_git(self.repo, "add", "link.txt")
+        (self.repo / "plain.txt").unlink()
+        os.symlink("base.txt", str(self.repo / "plain.txt"))
+        run_git(self.repo, "add", "plain.txt")
+        stored_plain = run_git(self.repo, "ls-files", "-s", "plain.txt").strip()
+        if not stored_plain.startswith("120000"):
+            self.skipTest("git does not record symlinks on this filesystem")
+        # worktree 层：已提交文件未暂存修改
+        self.write("base.txt", b"dirty worktree\n")
+        # committed 层：base 之后的新提交
+        self.write("later.txt", b"later\n")
+        run_git(self.repo, "add", "later.txt")
+        run_git(self.repo, "commit", "-qm", "add later")
+        # untracked 层：未跟踪文件
+        self.write("fresh.txt", b"fresh\n")
+        assert_invariant(delivery.observe(self.repo))
+        assert_invariant(delivery.observe(self.repo, base_head=base))
 
 
 # —— 8. detached HEAD → branch None；unborn 仓库 → head None ——

@@ -404,26 +404,29 @@ def _type_and_target(head_mode, index_mode, worktree_mode,
     """type 判定与 symlink 目标来源选择（本函数不读文件系统、不发起
     git 调用；实际取值延后，见 _observe_impl 的目标落值步骤）。
 
-    type：index 或 worktree 侧 mode 120000 → symlink；任一 160000 →
-    gitlink；否则 file（type 只由 index / worktree 侧决定，现状不变）。
+    type：head / index / worktree 三侧 mode 任一为 120000 → symlink；
+    否则任一侧为 160000 → gitlink；否则 file。不变量：任何一条事实
+    记录里 target 非空当且仅当 type == "symlink"。
 
     target 来源按优先级取第一个可得者，随 (ftype, source) 返回：
       - ("fs",)：worktree 侧是 symlink → 读工作区文件系统（不支持
         symlink 的文件系统上回退读文件文本，见 _symlink_target）；
       - ("blob", oid)：worktree 侧不是 symlink 时，index 侧是 symlink →
         index 侧对象号的 blob 内容；否则 HEAD 侧是 symlink → HEAD 侧
-        对象号的 blob 内容（一次 cat-file --batch 批量取，只读）；
-      - None：两侧都不是 symlink（target 为 None）。
+        对象号的 blob 内容（一次 cat-file --batch 批量取，只读）。
+      - None：type 非 symlink（target 为 None）。
     """
-    if index_mode == "120000" or worktree_mode == "120000":
+    if (head_mode == "120000" or index_mode == "120000"
+            or worktree_mode == "120000"):
+        # worktree 侧链接 → index 侧 blob → HEAD 侧 blob（取值链不变）
         if worktree_mode == "120000":
             return "symlink", ("fs",)
-        return "symlink", ("blob", index_oid)
-    if head_mode == "120000":
-        # 仅 HEAD 侧是 symlink（type 仍按现状口径为 file）：target 取
-        # HEAD 侧对象号的 blob 内容
-        return "file", ("blob", head_oid)
-    if index_mode == "160000" or worktree_mode == "160000":
+        if index_mode == "120000":
+            return "symlink", ("blob", index_oid)
+        # 仅 HEAD 侧是 symlink：target 取 HEAD 侧对象号的 blob 内容
+        return "symlink", ("blob", head_oid)
+    if (head_mode == "160000" or index_mode == "160000"
+            or worktree_mode == "160000"):
         return "gitlink", None
     return "file", None
 
