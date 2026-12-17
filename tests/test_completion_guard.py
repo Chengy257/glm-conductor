@@ -13,7 +13,7 @@
       id）、无 run 拦截（workflow_runs 为空 → check="validation" +
       detail.no_run，验收已记录也拦）、validation（failed / 编辑后
       change_id 过期）、终审（final_review=True 无 ship / fix-first /
-      ship 但过期）——检查按序首败即返（顺序锚定）；
+      rethink 各用专模板 / ship 但过期）——检查按序首败即返（顺序锚定）；
     - 实施中放行（in-flight pass，先于所有权检查——v3 P1-C2 §7.2）：
       已 launch 且未验收 → 即使带越界文件仍 pass 放行、detail.in_
       flight 为 True、detail.out_of_scope 带越界清单，任务仍 active、
@@ -23,7 +23,7 @@
       子壳对 pass（实施中 / 终审进行中）各输出一行 stderr 提示、不
       输出 block JSON；
     - 终审进行中：pending 评审（change_id 与现算一致）→ pass 放行，
-      任务不动、守卫不释放（S2 新增分支）；
+      任务不动、守卫不释放（pending 经 task.record_review 记账）；
     - 全过（含实施 run 记账）→ allow + task.complete（completed +
       守卫释放 + journal task_finished 事件）；final_review=False →
       无评审也 allow；零 run 的任务永不满足完成（无 run 拦截）；
@@ -52,16 +52,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor" / "hooks"))
 
-from runtime import journal, state, task, work_unit, writer_guard  # noqa: E402
+from runtime import completion, journal, state, task, work_unit, writer_guard  # noqa: E402
 import stop_gate  # noqa: E402
 
-# 理由文案断言与 stop_gate 模板单源对齐（派生稳定短语，不在测试内复刻
-# 运行时文案）。
+# 理由文案断言与 runtime.completion 模板单源对齐（派生稳定短语，不在
+# 测试内复刻运行时文案；stop_gate 外壳的 runtime 导入已改为函数内，
+# 不再在模块层转出口）。
 VALIDATION_STALE_PHRASE = (
-    stop_gate.VALIDATION_STALE_REASON_TEMPLATE.split(" — ")[0]
+    completion.VALIDATION_STALE_REASON_TEMPLATE.split(" — ")[0]
     .split("blocked: ", 1)[1])
 REVIEW_STALE_PHRASE = (
-    stop_gate.REVIEW_STALE_REASON_TEMPLATE.split(" — ")[0]
+    completion.REVIEW_STALE_REASON_TEMPLATE.split(" — ")[0]
     .split("blocked: ", 1)[1])
 COMPLETION_GATE_SKIPS_PHRASE = (
     stop_gate.CORRUPT_TASK_WARNING_TEMPLATE.split("; ")[1])
@@ -220,9 +221,9 @@ class TestGuardCheck(CompletionGuardCase):
         self.assertEqual(self.load()["status"], "active")
         self.assertIsNone(writer_guard.inspect(self.bound_root()))
 
-    def test_no_runs_blocks_even_with_fresh_validation(self):
+    def test_no_run_task_is_refused_validation_and_still_blocks(self):
         """零 run 记账 → 无 run 拦截；任务层对零 run 任务的验收记账
-        拒绝（S1 §2），守卫仍然拦截。"""
+        拒绝，守卫仍然拦截。"""
         self.gate_ready(final_review=False)
         result = self.evaluate()
         self.assertEqual(result["decision"], "block")
@@ -286,7 +287,7 @@ class TestValidationCheck(CompletionGuardCase):
         self.assertEqual(result["detail"], {"no_run": True})
         self.assertIn("no workflow run", result["reason"])
         self.assertNotIn(
-            stop_gate.VALIDATION_MISSING_REASON_TEMPLATE
+            completion.VALIDATION_MISSING_REASON_TEMPLATE
             % (self.tid, None, self.tid), result["reason"])
 
     def test_validation_failed_blocks(self):
@@ -297,7 +298,7 @@ class TestValidationCheck(CompletionGuardCase):
         result = self.evaluate()
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "validation")
-        self.assertIn(stop_gate.VALIDATION_MISSING_REASON_TEMPLATE
+        self.assertIn(completion.VALIDATION_MISSING_REASON_TEMPLATE
                       % (self.tid, "failed", self.tid), result["reason"])
 
     def test_stale_change_id_after_edit_blocks(self):
@@ -374,11 +375,11 @@ class TestFinalReviewCheck(CompletionGuardCase):
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "review")
         self.assertIn("ship", result["reason"])
-        self.assertIn(stop_gate.REVIEW_MISSING_REASON_TEMPLATE
+        self.assertIn(completion.REVIEW_MISSING_REASON_TEMPLATE
                       % (self.tid, None, self.tid), result["reason"])
 
     def test_final_review_fix_first_blocks(self):
-        """fix-first 永不满足完成（词汇内但非 ship）。"""
+        """fix-first 永不满足完成；理由逐字等于 fix-first 专模板插值。"""
         self.gate_ready(final_review=True)
         self.launch("run-1")
         task.record_validation(self.repo, self.tid, "passed")
@@ -386,31 +387,38 @@ class TestFinalReviewCheck(CompletionGuardCase):
         result = self.evaluate()
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "review")
+        self.assertEqual(
+            result["reason"],
+            completion.FIX_FIRST_REASON_TEMPLATE % (self.tid, self.tid))
         self.assertIn("fix-first", result["reason"])
+        self.assertIn("a new glm-reviewer", result["reason"])
+
+    def test_final_review_rethink_blocks(self):
+        """rethink 永不满足完成；理由逐字等于 rethink 专模板插值。"""
+        self.gate_ready(final_review=True)
+        self.launch("run-1")
+        task.record_validation(self.repo, self.tid, "passed")
+        task.record_review(self.repo, self.tid, "glm-reviewer", "rethink")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "review")
+        self.assertEqual(
+            result["reason"],
+            completion.RETHINK_REASON_TEMPLATE % self.tid)
+        self.assertIn("rethink", result["reason"])
+        self.assertIn("Go back to analysis", result["reason"])
 
     def test_final_review_pending_allows_turn_end(self):
         """pending 且 change_id 新鲜 → pass 放行不完成（终审进行中）。
 
-        pending 记录按规格 §3 用 state.update_task_state 直接写入
-        （record_review 的 pending 记账形状归 S1）。
+        pending 记录经 task.record_review 记账（verdict="pending"：
+        findings 恒 None、不改 fix_rounds，随后的最终裁决会覆盖此记
+        录），change_id 由 record_review 现场现算。
         """
         self.gate_ready(final_review=True)
         self.launch("run-1")
         task.record_validation(self.repo, self.tid, "passed")
-        current = state.load_state(
-            self.repo, self.tid)["validation"]["change_id"]
-
-        def _mutate(current_state):
-            current_state["review"] = {
-                "reviewer": "glm-reviewer",
-                "verdict": "pending",
-                "change_id": current,
-                "findings": None,
-                "round": 0,
-            }
-            return current_state
-
-        state.update_task_state(self.repo, self.tid, _mutate)
+        task.record_review(self.repo, self.tid, "glm-reviewer", "pending")
         result = self.evaluate()
         self.assertEqual(result["decision"], "pass")
         self.assertIsNone(result["check"])

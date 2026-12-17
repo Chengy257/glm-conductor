@@ -4,7 +4,7 @@
   "plugins": [
     {
       "name": "glm-conductor",
-      "version": "3.0.0",
+      "version": "3.1.0",
       "source": "./plugins/glm-conductor",
       "description": "Bounded orchestration for coding agents on ZCode Native Workflows: the main session analyzes, decides, writes block specs and accepts the result; a GLM-5.3-Flash workflow implements each batch from a compiled static block list, with deterministic gates and bounded in-worker retries, one read-only final review per task, a Stop-hook completion guard, main-session resume across quota stops, and repository-configured confirmation-free workflow submission.",
       "displayName": "GLM Conductor",

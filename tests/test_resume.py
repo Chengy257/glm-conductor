@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 from runtime.resume import (  # noqa: E402
+    PEAK_UTC,
     ACTION_BUDGET_EXHAUSTED,
     ACTION_NOOP,
     ACTION_RESUME_CANDIDATE,
@@ -23,13 +24,25 @@ from runtime.resume import (  # noqa: E402
     WAKE_MESSAGE_TEMPLATE,
     arm_instruction,
     decide,
+    in_peak,
     parse_iso_utc,
+    peak_end,
     plan_wake,
     shell_single_quote,
+    shift_out_of_peak,
     wake_message,
 )
 
 NOW = datetime(2026, 9, 1, 10, 0, 0, tzinfo=timezone.utc)
+
+# 高峰配置基准（config.DEFAULTS 的三键缺省值；2026-09-01 是星期二，
+# 14:00–18:00 UTC+8 = 06:00–10:00 UTC）
+PEAK_DAYS = [1, 2, 3, 4, 5]
+PEAK_WINDOWS = [["14:00", "18:00"]]
+PEAK_ON = {"skip_peak_hours": True, "peak_days": PEAK_DAYS,
+           "peak_windows": PEAK_WINDOWS}
+PEAK_OFF = {"skip_peak_hours": False, "peak_days": PEAK_DAYS,
+            "peak_windows": PEAK_WINDOWS}
 
 
 class ParseIsoUtcTests(unittest.TestCase):
@@ -89,6 +102,148 @@ class PlanWakeTests(unittest.TestCase):
         # 0.5 秒余量 → ceil(0.5) = 1（delay_seconds 恒 >= 1）
         result = plan_wake(NOW, "2026-09-01T10:00:00.500Z", 0)
         self.assertEqual(result["delay_seconds"], 1)
+
+
+class InPeakTests(unittest.TestCase):
+    """in_peak 边界（左闭右开 / 周末 / peak_days 之外的星期）。"""
+
+    def test_start_boundary_is_in_window(self):
+        # 14:00 UTC+8（06:00Z）左端点算窗口内
+        self.assertTrue(in_peak(
+            datetime(2026, 9, 1, 6, 0, tzinfo=timezone.utc),
+            PEAK_DAYS, PEAK_WINDOWS))
+
+    def test_mid_window_true(self):
+        self.assertTrue(in_peak(
+            datetime(2026, 9, 1, 7, 0, tzinfo=timezone.utc),
+            PEAK_DAYS, PEAK_WINDOWS))
+
+    def test_end_boundary_is_outside_window(self):
+        # 18:00 UTC+8（10:00Z）右端点不算窗口内（左闭右开）
+        self.assertFalse(in_peak(
+            datetime(2026, 9, 1, 10, 0, tzinfo=timezone.utc),
+            PEAK_DAYS, PEAK_WINDOWS))
+
+    def test_outside_window_hours(self):
+        self.assertFalse(in_peak(
+            datetime(2026, 9, 1, 5, 59, tzinfo=timezone.utc),
+            PEAK_DAYS, PEAK_WINDOWS))
+        self.assertFalse(in_peak(
+            datetime(2026, 9, 1, 11, 0, tzinfo=timezone.utc),
+            PEAK_DAYS, PEAK_WINDOWS))
+
+    def test_weekend_not_peak(self):
+        # 2026-09-05 是星期六：14:30 UTC+8 也不算高峰
+        self.assertFalse(in_peak(
+            datetime(2026, 9, 5, 6, 30, tzinfo=timezone.utc),
+            PEAK_DAYS, PEAK_WINDOWS))
+
+    def test_weekday_outside_peak_days(self):
+        # peak_days = [3]（只星期三）：星期二不算、星期三算
+        self.assertFalse(in_peak(
+            datetime(2026, 9, 1, 7, 0, tzinfo=timezone.utc),
+            [3], PEAK_WINDOWS))
+        self.assertTrue(in_peak(
+            datetime(2026, 9, 2, 7, 0, tzinfo=timezone.utc),
+            [3], PEAK_WINDOWS))
+
+
+class PeakEndTests(unittest.TestCase):
+    """peak_end 窗口内返回结束时刻 / 窗口外返回 None。"""
+
+    def test_returns_window_end_same_day(self):
+        # 星期二 15:00 UTC+8 → 窗口结束 18:00 UTC+8（= 10:00Z，
+        # PEAK_UTC 形态）
+        end = peak_end(
+            datetime(2026, 9, 1, 7, 0, tzinfo=timezone.utc),
+            PEAK_DAYS, PEAK_WINDOWS)
+        self.assertEqual(end, datetime(2026, 9, 1, 18, 0, tzinfo=PEAK_UTC))
+        self.assertEqual(end,
+                         datetime(2026, 9, 1, 10, 0, tzinfo=timezone.utc))
+        self.assertEqual(end.utcoffset(), PEAK_UTC.utcoffset(None))
+
+    def test_outside_window_returns_none(self):
+        self.assertIsNone(peak_end(
+            datetime(2026, 9, 1, 11, 0, tzinfo=timezone.utc),
+            PEAK_DAYS, PEAK_WINDOWS))
+
+    def test_weekend_returns_none(self):
+        self.assertIsNone(peak_end(
+            datetime(2026, 9, 5, 6, 30, tzinfo=timezone.utc),
+            PEAK_DAYS, PEAK_WINDOWS))
+
+
+class ShiftOutOfPeakTests(unittest.TestCase):
+    """shift_out_of_peak 推迟 + skipped 标记 / 相邻窗口连续跳过。"""
+
+    def test_shifts_to_window_end_plus_grace(self):
+        # 星期二 15:00 UTC+8 → 18:05 UTC+8（窗口结束 + 5 分钟宽限）
+        shifted, skipped = shift_out_of_peak(
+            datetime(2026, 9, 1, 7, 0, tzinfo=timezone.utc),
+            PEAK_DAYS, PEAK_WINDOWS, 5)
+        self.assertTrue(skipped)
+        self.assertEqual(shifted,
+                         datetime(2026, 9, 1, 10, 5, tzinfo=timezone.utc))
+
+    def test_outside_peak_unchanged(self):
+        moment = datetime(2026, 9, 1, 11, 0, tzinfo=timezone.utc)
+        shifted, skipped = shift_out_of_peak(
+            moment, PEAK_DAYS, PEAK_WINDOWS, 5)
+        self.assertFalse(skipped)
+        self.assertEqual(shifted, moment)
+
+    def test_adjacent_windows_skipped_consecutively(self):
+        # 13:30 UTC+8 落在第一窗口 → 15:05 落在相邻第二窗口 → 18:05
+        # 出窗；两次推迟经同一循环连续吸收，skipped 仍为 True
+        shifted, skipped = shift_out_of_peak(
+            datetime(2026, 9, 1, 5, 30, tzinfo=timezone.utc),
+            PEAK_DAYS,
+            [["13:00", "15:00"], ["15:00", "18:00"]], 5)
+        self.assertTrue(skipped)
+        self.assertEqual(shifted,
+                         datetime(2026, 9, 1, 10, 5, tzinfo=timezone.utc))
+
+
+class PlanWakePeakTests(unittest.TestCase):
+    """plan_wake 的 peak 参数：关闭时逐字段同现状、启用时跳峰标记。"""
+
+    def test_peak_none_identical_to_current(self):
+        # peak=None：返回 dict 恰两键，与不跳峰逐字段一致
+        result = plan_wake(NOW, "2026-09-01T10:05:30Z", 5)
+        self.assertEqual(result, {"delay_seconds": 630,
+                                  "wake_at": "2026-09-01T10:10:30.000Z"})
+
+    def test_skip_disabled_identical_to_current(self):
+        # skip_peak_hours 为假：同样恰两键（不带 skipped_peak）
+        result = plan_wake(NOW, "2026-09-01T10:05:30Z", 5, peak=PEAK_OFF)
+        self.assertEqual(result, {"delay_seconds": 630,
+                                  "wake_at": "2026-09-01T10:10:30.000Z"})
+
+    def test_enabled_in_window_shifts_and_flags(self):
+        # 星期二 07:30Z（15:30 UTC+8）reset + 5 分钟 → 07:35Z 落在
+        # 窗口内 → 推迟到 18:05 UTC+8（10:05Z）；wake_at 晚于窗口结束
+        now = datetime(2026, 9, 1, 7, 0, tzinfo=timezone.utc)
+        result = plan_wake(now, "2026-09-01T07:30:00Z", 5, peak=PEAK_ON)
+        self.assertEqual(result, {
+            "delay_seconds": 11100,
+            "wake_at": "2026-09-01T10:05:00.000Z",
+            "skipped_peak": True})
+        wake_at = parse_iso_utc(result["wake_at"])
+        self.assertGreater(wake_at,
+                           datetime(2026, 9, 1, 10, 0,
+                                    tzinfo=timezone.utc))
+
+    def test_enabled_outside_window_skipped_false(self):
+        # 启用但唤醒不在窗口内：skipped_peak 键在、值为 False
+        result = plan_wake(NOW, "2026-09-01T10:05:30Z", 5, peak=PEAK_ON)
+        self.assertEqual(result, {
+            "delay_seconds": 630,
+            "wake_at": "2026-09-01T10:10:30.000Z",
+            "skipped_peak": False})
+
+    def test_expired_reset_still_none(self):
+        self.assertIsNone(
+            plan_wake(NOW, "2026-09-01T09:00:00Z", 5, peak=PEAK_ON))
 
 
 class DecideTests(unittest.TestCase):
@@ -157,6 +312,20 @@ class ArmInstructionTests(unittest.TestCase):
         result = arm_instruction(**_arm({"status": "completed"}))
         self.assertEqual(result, {"action": "none", "reason": "terminal"})
 
+    def test_waiting_user(self):
+        # v3.1 q1 §2：waiting_user 任务不给计时器
+        result = arm_instruction(**_arm({"status": "waiting_user"}))
+        self.assertEqual(result,
+                         {"action": "none", "reason": "waiting_user"})
+
+    def test_waiting_user_precedes_manual(self):
+        # 排序锚：waiting_user 分支在 manual 之前——resume_block 为
+        # None（mode 按 manual）时仍报 waiting_user
+        result = arm_instruction(**_arm(
+            {"status": "waiting_user", "resume_block": None}))
+        self.assertEqual(result,
+                         {"action": "none", "reason": "waiting_user"})
+
     def test_manual_mode(self):
         result = arm_instruction(**_arm(
             {"resume_block": {"mode": "manual", "count": 0, "max": 3}}))
@@ -222,6 +391,61 @@ class ArmInstructionTests(unittest.TestCase):
             {"reset_at": "2026-09-01T15:55:00Z"}))
         self.assertEqual(result["action"], "background")
         self.assertEqual(result["delay_seconds"], 21600)
+
+
+class ArmInstructionPeakTests(unittest.TestCase):
+    """arm_instruction 的 peak 参数：跳峰标记、推迟后的 too-far 检查。
+
+    基准时刻取星期二 07:00Z（15:00 UTC+8，高峰窗口内）——NOW（10:00Z
+    = 18:00 UTC+8）恰在窗口右端点之外，规划出的 wake_at 会落在窗口
+    外，无法覆盖跳峰路径。
+    """
+
+    def test_peak_enabled_skips_and_flags(self):
+        # reset 07:30Z + 5 分钟宽限 = 07:35Z（15:35 UTC+8）在窗口内 →
+        # 推迟到 10:05Z（18:05 UTC+8），输出带 skipped_peak: True
+        result = arm_instruction(**_arm({
+            "now": datetime(2026, 9, 1, 7, 0, tzinfo=timezone.utc),
+            "reset_at": "2026-09-01T07:30:00Z",
+            "peak": PEAK_ON,
+        }))
+        message = "[glm-conductor wake] task t-1: run python3 cli.py" \
+                  " wake t-1 --repo /repo"
+        self.assertEqual(result["action"], "background")
+        self.assertIs(result["skipped_peak"], True)
+        self.assertEqual(result["delay_seconds"], 11100)
+        self.assertEqual(result["wake_at"], "2026-09-01T10:05:00.000Z")
+        self.assertTrue(result["command"].startswith("sleep 11100; echo "))
+        self.assertTrue(result["command"].endswith("'" + message + "'"))
+
+    def test_peak_disabled_keeps_current_shape(self):
+        # skip_peak_hours 为假：不推迟、不带 skipped_peak 键（现有
+        # 输出形状不变）
+        result = arm_instruction(**_arm({
+            "now": datetime(2026, 9, 1, 7, 0, tzinfo=timezone.utc),
+            "reset_at": "2026-09-01T07:30:00Z",
+            "peak": PEAK_OFF,
+        }))
+        self.assertEqual(result["action"], "background")
+        self.assertNotIn("skipped_peak", result)
+        self.assertEqual(result["delay_seconds"], 2100)
+        self.assertEqual(result["wake_at"], "2026-09-01T07:35:00.000Z")
+
+    def test_reset_too_far_after_shift(self):
+        # too-far 检查在推迟之后：now 04:00Z（12:00 UTC+8，窗内时刻
+        # 之外），reset 06:30Z（14:30 UTC+8 在窗口内）→ 推迟到 10:05Z
+        # → delay 21900 > 21600 → reset_too_far；关闭跳峰时同一输入
+        # 照常武装（delay 9300）——证明检查确实用推迟后的时刻
+        kwargs = {
+            "now": datetime(2026, 9, 1, 4, 0, tzinfo=timezone.utc),
+            "reset_at": "2026-09-01T06:30:00Z",
+        }
+        result = arm_instruction(**_arm(dict(kwargs, peak=PEAK_ON)))
+        self.assertEqual(result,
+                         {"action": "none", "reason": "reset_too_far"})
+        result = arm_instruction(**_arm(dict(kwargs, peak=PEAK_OFF)))
+        self.assertEqual(result["action"], "background")
+        self.assertEqual(result["delay_seconds"], 9300)
 
 
 class ShellSingleQuoteTests(unittest.TestCase):

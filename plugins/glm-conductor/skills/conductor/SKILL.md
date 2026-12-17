@@ -20,7 +20,7 @@ ZCode owns execution (workflow runs, subagent lifecycle, scheduling); Conductor 
 ## The loop
 
 ```
-[1] analyze     read the code; read-only reconnaissance with the host's Explore subagent
+[1] analyze     read the code; read-only reconnaissance with conductor-scout
 [2] decide      block specs + block list -> <cli> start -> show the task card
 [3] implement   <cli> compile -> CreateWorkflow(path) -> <cli> launch -> end the turn
 [4] accept      read the full diff, re-run verification -> <cli> validate passed
@@ -36,7 +36,7 @@ Create a task for anything that delivers a change to the repository. Do not crea
 
 ## [1] Analyze
 
-- Read what the goal touches. Use the host's Explore subagent for wide read-only searches; read the key files yourself.
+- Read what the goal touches. For a sweep across many files, hand `conductor-scout` one bounded question: it is read-only and answers with `file:line` citations. Read the key files yourself, and run commands such as the tests yourself.
 - Ask the user in one round, and only for: an ambiguity that changes what gets built; a destructive or irreversible scope; or a model outside the default provider. Everything else takes the defaults.
 - `standard` assurance (default): analyze far enough to specify the first batch. `strict`: finish every analysis and specify every block before any implementation starts.
 
@@ -72,10 +72,10 @@ With fresh acceptance and a `ship` review (or `--no-review`), the Stop guard com
 
 ## Waiting and resuming
 
-- The resume timer is a background `sleep`; when it exits, the host wakes you with a line starting `[glm-conductor wake] task <task_id>`. Run `<cli> wake <task_id>` and follow the wake-turn table in `references/runbook.md` before adding `--resume`. On `waiting_user` reply with one line and wait: a continue the user asks for never counts against the budget. On `budget_exhausted` (the task is active and the automatic budget is spent) run `<cli> wake <task_id> --wait`, then tell the user.
+- The resume timer is a background `sleep`; when it exits, the host wakes you with a line starting `[glm-conductor wake] task <task_id>`. Run `<cli> wake <task_id>` and follow the wake-turn table in `references/runbook.md` before adding `--resume`. On `waiting_user` reply with one line and wait: a continue the user asks for never counts against the budget. On `budget_exhausted` (the task is active and the automatic budget is spent) run `<cli> wake <task_id> --wait`, then tell the user. The timer never fires inside a peak window unless `skip_peak_hours` is off; the arm output then carries `skipped_peak`.
 - You need the user, or they asked to pause: `<cli> wake <task_id> --wait`, then end the turn. They say continue: `<cli> wake <task_id> --resume`.
 - Recovery after a restart, guard behaviour and troubleshooting: `references/runbook.md`.
 
 ## Visual work
 
-Frontend and UI deliverables follow the same six steps with `visual-implementer` and `visual-reviewer`; their protocols live in the agent definitions.
+Frontend and UI deliverables follow the same six steps with the same worker and the same reviewer. Capture the screenshots yourself, name their paths in the block spec and in the input you hand to `glm-reviewer`, and read them yourself at acceptance.

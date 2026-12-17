@@ -4,11 +4,12 @@
 
 职责：
     主会话被额度耗尽暂停后的「续跑规划 / 后台睡眠唤醒命令 / 再武装
-    决策」纯函数面：解析 ISO 时刻、按 reset 时刻 + 宽限分钟规划唤醒、
-    生成后台睡眠命令与唤醒消息、按状态与续跑档位决策。供 P1-B 状态
-    机与 P1-C CLI 的 wake 链路调用。本模块是纯函数模块：不读写磁盘，
-    不 import 运行时其它模块，仅 Python 3.7 标准库（datetime / math），
-    零 I/O。唤醒载体为宿主 Bash 的后台模式（sleep N; echo '<message>'）
+    决策」纯函数面：解析 ISO 时刻、按 reset 时刻 + 宽限分钟规划唤醒
+    （自动续跑默认跳过 provider 高峰时段，v3.1 q1 §1）、生成后台睡眠
+    命令与唤醒消息、按状态与续跑档位决策。供 P1-B 状态机与 P1-C CLI
+    的 wake 链路调用。本模块是纯函数模块：不读写磁盘，不 import 运
+    行时其它模块，仅 Python 3.7 标准库（datetime / math），零 I/O。
+    唤醒载体为宿主 Bash 的后台模式（sleep N; echo '<message>'）
     ——宿主一个会话至多允许一条定时任务链，链式再武装不可行（v3
     P1-C2 规格裁定）。
 """
@@ -72,14 +73,78 @@ def _is_plain_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def plan_wake(now, reset_at, grace_minutes) -> "dict | None":
+# —— 高峰期跳过（v3.1 q1 §1.2）——
+
+# provider 以 UTC+8 定义高峰时段（智谱官方口径：周一至周五
+# 14:00–18:00），该时区无夏令时——星期与当日时刻的判定、窗口结束
+# 时刻恒按 PEAK_UTC 取
+PEAK_UTC = timezone(timedelta(hours=8))
+
+
+def in_peak(moment, peak_days, peak_windows) -> bool:
+    """moment（aware datetime）是否落在高峰窗口内。
+
+    按 PEAK_UTC 取 ISO 星期（1 = 星期一 … 7 = 星期日，须在 peak_days
+    内）与当日 "HH:MM" 时刻判定；窗口左闭右开（14:00 算窗口内、
+    18:00 不算）。peak_days / peak_windows 的形状校验归
+    config.validate_config，本函数按合法形状直接消费。
+    """
+    local = moment.astimezone(PEAK_UTC)
+    if local.isoweekday() not in peak_days:
+        return False
+    local_text = local.strftime("%H:%M")
+    for window in peak_windows:
+        if window[0] <= local_text < window[1]:
+            return True
+    return False
+
+
+def peak_end(moment, peak_days, peak_windows):
+    """moment 在某个高峰窗口内 → 该窗口的结束时刻（aware datetime，
+    PEAK_UTC）；否则返回 None。"""
+    local = moment.astimezone(PEAK_UTC)
+    if local.isoweekday() not in peak_days:
+        return None
+    local_text = local.strftime("%H:%M")
+    for window in peak_windows:
+        if window[0] <= local_text < window[1]:
+            return local.replace(
+                hour=int(window[1][:2]), minute=int(window[1][3:]),
+                second=0, microsecond=0)
+    return None
+
+
+def shift_out_of_peak(moment, peak_days, peak_windows,
+                      grace_minutes) -> "tuple":
+    """把 moment 推出高峰窗口 → (新 moment, skipped)。
+
+    循环至多 8 次：end = peak_end(...)，为 None 即停；否则
+    moment = end + grace_minutes 分钟、skipped = True（相邻窗口被
+    连续跳过——窗口切换经同一循环吸收）。moment 恒为 aware datetime。
+    """
+    skipped = False
+    for _ in range(8):
+        end = peak_end(moment, peak_days, peak_windows)
+        if end is None:
+            return moment, skipped
+        moment = end + timedelta(minutes=grace_minutes)
+        skipped = True
+    return moment, skipped
+
+
+def plan_wake(now, reset_at, grace_minutes, peak=None) -> "dict | None":
     """按 reset 时刻 + 宽限分钟规划一次唤醒 → 决策 dict 或 None。
 
     参数：now 为 aware datetime；reset_at 为 ISO 字符串或 None；
-    grace_minutes 为 int >= 0。wake_at = parse_iso_utc(reset_at) +
-    grace_minutes 分钟；reset_at 无法解析或 wake_at <= now → None；
+    grace_minutes 为 int >= 0；peak 为含 skip_peak_hours / peak_days /
+    peak_windows 三键的 dict 或 None。wake_at = parse_iso_utc(reset_at)
+    + grace_minutes 分钟；reset_at 无法解析或 wake_at <= now → None；
     否则返回 {"delay_seconds": >= 1 的整数（整秒上取整），
     "wake_at": wake_at 的 ISO 字符串（UTC、毫秒精度、Z 结尾）}。
+    peak 为 None 或 peak.get("skip_peak_hours") 不为真 → 行为与不跳
+    峰逐字段相同（返回 dict 恰两键）；启用时在 wake_at 算出后调用
+    shift_out_of_peak，落在高峰窗口内的唤醒被推迟到窗口结束 + 宽限
+    分钟，返回 dict 增加 "skipped_peak"（bool）。
     """
     if not isinstance(now, datetime):
         raise ValueError(
@@ -96,12 +161,21 @@ def plan_wake(now, reset_at, grace_minutes) -> "dict | None":
     wake_at = wake_at + timedelta(minutes=grace_minutes)
     if wake_at <= now:
         return None
+    peak_on = peak is not None and peak.get("skip_peak_hours")
+    skipped_peak = False
+    if peak_on:
+        wake_at, skipped_peak = shift_out_of_peak(
+            wake_at, peak.get("peak_days"), peak.get("peak_windows"),
+            grace_minutes)
     seconds = (wake_at - now).total_seconds()
     delay_seconds = max(int(math.ceil(seconds)), 1)
-    return {
+    result = {
         "delay_seconds": delay_seconds,
         "wake_at": _format_iso_ms_z(wake_at),
     }
+    if peak_on:
+        result["skipped_peak"] = skipped_peak
+    return result
 
 
 def shell_single_quote(text) -> str:
@@ -155,25 +229,30 @@ def decide(status, resume_block) -> str:
 
 
 def arm_instruction(task_id, goal, status, resume_block, repo_root,
-                    cli_path, *, now, reset_at, grace_minutes):
+                    cli_path, *, now, reset_at, grace_minutes, peak=None):
     """按序判定续跑再武装决策（命中即短路的决策链）。
 
     依次判定，命中即返回 {"action": "none", "reason": <原因>}：
       1. status ∈ TERMINAL_STATUSES → "terminal"；
-      2. mode != "auto"（resume_block 为 None / 非 dict 时 mode 按
+      2. status == "waiting_user" → "waiting_user"（等用户期间计时
+         器到点不是续跑候选，v3.1 q1 §2——排在 manual 之前）；
+      3. mode != "auto"（resume_block 为 None / 非 dict 时 mode 按
          "manual"）→ "manual"；
-      3. max <= 0 → "budget_zero"；
-      4. count >= max → "budget_exhausted"；
-      5. plan_wake(now, reset_at, grace_minutes) 为 None →
+      4. max <= 0 → "budget_zero"；
+      5. count >= max → "budget_exhausted"；
+      6. plan_wake(now, reset_at, grace_minutes, peak=peak) 为 None →
          "no_reset_at"；
-      6. delay_seconds > MAX_WAKE_DELAY_SECONDS → "reset_too_far"
-         （超过单次后台睡眠上限，例如只剩 weekly 窗口的 reset）。
+      7. delay_seconds > MAX_WAKE_DELAY_SECONDS → "reset_too_far"
+         （检查在高峰推迟之后——推迟后超过单次后台睡眠上限同样拒
+         绝，例如只剩 weekly 窗口的 reset）。
     否则返回后台睡眠载体对象（action="background"）：
       - "delay_seconds"：>= 1 的整数；
       - "wake_at"：ISO 字符串（UTC、毫秒精度、Z 结尾）；
       - "command"：恰为 "sleep %d; echo %s" % (delay_seconds,
         shell_single_quote(message))；
       - "message"：wake_message(task_id, repo_root, cli_path)。
+      - 高峰跳过启用且唤醒被推迟时额外带 "skipped_peak": True；未
+        推迟（或 peak 未启用）时不带这个键（现有输出形状不变）。
     goal 参数不再参与决策（后台睡眠载体没有提示词面），保留在签名中
     以维持调用方兼容。
     """
@@ -186,13 +265,15 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root,
         max_resumes = resume_block.get("max", 0)
     if status in TERMINAL_STATUSES:
         return {"action": "none", "reason": "terminal"}
+    if status == "waiting_user":
+        return {"action": "none", "reason": "waiting_user"}
     if mode != "auto":
         return {"action": "none", "reason": "manual"}
     if max_resumes <= 0:
         return {"action": "none", "reason": "budget_zero"}
     if count >= max_resumes:
         return {"action": "none", "reason": "budget_exhausted"}
-    planned = plan_wake(now, reset_at, grace_minutes)
+    planned = plan_wake(now, reset_at, grace_minutes, peak=peak)
     if planned is None:
         return {"action": "none", "reason": "no_reset_at"}
     delay_seconds = planned["delay_seconds"]
@@ -200,7 +281,7 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root,
         return {"action": "none", "reason": "reset_too_far"}
     wake_at = planned["wake_at"]
     message = wake_message(task_id, repo_root, cli_path)
-    return {
+    instruction = {
         "action": "background",
         "delay_seconds": delay_seconds,
         "wake_at": wake_at,
@@ -208,3 +289,6 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root,
                                           shell_single_quote(message)),
         "message": message,
     }
+    if planned.get("skipped_peak"):
+        instruction["skipped_peak"] = True
+    return instruction

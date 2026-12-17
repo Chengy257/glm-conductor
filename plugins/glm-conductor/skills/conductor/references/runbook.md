@@ -10,7 +10,8 @@
 - **Arm**: whenever `wake.action` or `rearm.action` is `background`, run its `command` with Bash in background mode and record the returned background task id: `<cli> wake <task_id> --armed <id> --wake-at <wake_at>`. Arm before the work that may be interrupted.
 - **Budget**: `max_resumes` (default 3) counts automatic resumes. A manual continue never counts. Past the budget no further timer is armed, and the next automatic resume parks the task in `waiting_user`; a continue the user asks for brings it back.
 - **After completion**: a timer that was still running wakes the session once more; `wake` answers `noop`, so reply with one line.
-- **No timer**: `reset_too_far` (more than six hours to the next reset) or `no_reset_at` (the quota window could not be read) means nothing was armed; the task resumes when the user returns.
+- **No timer**: `reset_too_far` (more than six hours to the wake, before or after a peak-window skip) or `no_reset_at` (the quota window could not be read) means nothing was armed; the task resumes when the user returns.
+- **Peak hours**: with `skip_peak_hours` on (the default), a wake that would fall inside a peak window (`peak_days`, `peak_windows`; by default Monday to Friday, 14:00 to 18:00, UTC+8, when the provider counts usage twice) waits until the window ends plus the grace minutes; the arm output then carries `skipped_peak: true`. A workflow that is already running when a peak window starts is not stopped.
 
 ## Wake turn
 
@@ -32,7 +33,7 @@ After `--resume`, when the output's `rearm.action` is `background`, arm it as ab
 
 ## After an application restart
 
-The sleep is gone. The session-start hook lists unfinished tasks with a `next_action`. For a task whose `resume.wake_state` is `armed`: when `wake_at` has passed, run `wake <task_id> --resume`; otherwise run `wake <task_id>` and arm from its `rearm`.
+The sleep is gone. The session-start hook lists unfinished tasks with a `next_action`. For a task whose `resume.wake_state` is `armed`: when `wake_at` has passed and the last run has already reported, run `wake <task_id> --resume`; when the last run is still `running`, `pending` or paused by a usage cap, wait for it as in the wake-turn table; otherwise run `wake <task_id>` and arm from its `rearm`. A task in `waiting_user` gets no timer.
 
 ## Waiting for the user
 
@@ -68,7 +69,7 @@ Any change to an owned file after acceptance makes the record stale: accept agai
 
 ## Worker model
 
-The default is `account:bigmodel-individual-coding-plan/GLM-5.3-Flash` at the `max` reasoning level (`<cli> config get worker_model`). Override per task with `<cli> start --model <provider/model[$level]>`, or check candidates with `--models <path>`: an id missing from the list is rejected. `glm-reviewer` and the visual roles take the host's agent settings; `<cli> doctor` reports overrides, and an override on `glm-reviewer` contradicts the rule that the reviewer follows the main model.
+The default is `account:bigmodel-individual-coding-plan/GLM-5.3-Flash` at the `max` reasoning level (`<cli> config get worker_model`). Override per task with `<cli> start --model <provider/model[$level]>`, or check candidates with `--models <path>`: an id missing from the list is rejected. `glm-reviewer` has no model of its own and follows the main model; `conductor-scout` names `GLM-5.3-Flash` in its frontmatter. `<cli> doctor` reports the overrides set in the host's agent settings, which take precedence over both; an override on `glm-reviewer` contradicts the rule that the reviewer follows the main model.
 
 ## Blockers
 

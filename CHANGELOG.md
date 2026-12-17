@@ -2,6 +2,29 @@
 
 All notable changes to GLM Conductor are documented here. The 2.x history is preserved on the `archive/v2-docs` branch. In the entries below, `conductor` stands for the plugin's CLI, `python3 <plugin>/runtime/cli.py`.
 
+## 3.1.0 - 2026-12-17
+
+### Added
+
+- Automatic resumes skip peak hours by default. The provider counts usage twice from Monday to Friday, 14:00 to 18:00 (UTC+8); a resume timer that would fire inside a peak window now fires after it. `skip_peak_hours` (default `true`), `peak_days` and `peak_windows` are configuration keys, and `conductor doctor` says when the current time is inside a peak window.
+- `conductor-scout`, a read-only Flash agent the main session dispatches during analysis for wide read-only investigation. It answers with `file:line` citations, writes nothing and runs no command.
+
+### Changed
+
+- After a `fix-first` or `rethink` verdict the guard reason, the recovery hint and the status command say what happens next: fix blocks or a new analysis, a new workflow, then a new reviewer. They no longer say "dispatch `glm-reviewer`" for a review that already happened.
+- The auto-approve hook abstains when a configuration file carries an unknown key, exactly as the CLI rejects it, and reports a file that exists but cannot be opened as unreadable.
+- `wake <task>` returns no timer for a task that waits for the user, and `wake --armed` refuses such a task.
+
+### Removed
+
+- `visual-implementer` and `visual-reviewer`. The main model reads images itself: capture the screenshots in the main session, name their paths in the block spec and in the reviewer's input, and read them yourself at acceptance.
+
+### Fixed
+
+- The Stop hook fails open again when the runtime cannot be imported: it reports `ENFORCEMENT DEGRADED` and exits 0.
+- Documentation and comments that no longer matched the code: `runtime/completion.py` is listed in the architecture, the resume carrier section explains the peak rule, stale counts were removed, and a duplicate message constant and two dead test fragments are gone.
+- A committed test now runs the real `conductor review <task> <reviewer> pending` command and then the real Stop hook, so the pending pass is covered end to end.
+
 ## 3.0.0 - 2026-12-17
 
 A new major version with a single orchestration loop. Not compatible with 2.x task ledgers.

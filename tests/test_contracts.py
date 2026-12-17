@@ -16,8 +16,8 @@
      CreateWorkflow；
   3. agents/ 每个 .md 的 frontmatter 含 name 与 description，且
      name 与文件名（去扩展名）一致；glm-reviewer 不得含 model 键
-     （跟随会话模型，v3 P1-E §5.2），两个视觉角色的 name /
-     description / tools 在场；
+     （跟随主模型），conductor-scout 的 tools 恰为只读工具集且
+     model 钉为 GLM-5.3-Flash；
   4. skills/ 每个子目录都有 SKILL.md，frontmatter 含 name 与
      description，且 name 与目录名一致；
   5. skills/ 与 agents/ 全部文本中，每处非斜杠形态的
@@ -207,7 +207,7 @@ class HooksJsonContractTest(unittest.TestCase):
 
 class AgentFrontmatterContractTest(unittest.TestCase):
     """agents/ frontmatter：name 与文件名一致 + description 在场；
-    两个视觉角色与 glm-reviewer 的绑定面（v3 P1-E §5.2）。"""
+    侦察员的只读工具面与 Flash 模型、glm-reviewer 的不绑定面（v3 P1-E §5.2）。"""
 
     @classmethod
     def setUpClass(cls):
@@ -229,17 +229,21 @@ class AgentFrontmatterContractTest(unittest.TestCase):
                     meta["name"], path.stem,
                     "%s 的 name 应与文件名一致" % path.name)
 
-    def test_visual_roles_have_tools_key(self):
-        for name in ("visual-reviewer", "visual-implementer"):
-            path = self.agents_dir / (name + ".md")
-            self.assertTrue(path.is_file(),
-                            "agents/%s.md 缺失" % name)
-            with io.open(str(path), encoding="utf-8") as fh:
-                meta = _parse_frontmatter(fh.read())
-            self.assertTrue(meta.get("name"))
-            self.assertTrue(meta.get("description"))
-            self.assertTrue(meta.get("tools"),
-                            "%s frontmatter 缺 tools" % name)
+    def test_scout_is_read_only_and_pinned_to_flash(self):
+        path = self.agents_dir / "conductor-scout.md"
+        self.assertTrue(path.is_file(),
+                        "agents/conductor-scout.md 缺失")
+        with io.open(str(path), encoding="utf-8") as fh:
+            meta = _parse_frontmatter(fh.read())
+        self.assertTrue(meta.get("name"))
+        self.assertTrue(meta.get("description"))
+        self.assertEqual(
+            meta.get("tools"), "Read, Glob, Grep, LS, NotebookRead",
+            "conductor-scout 的 tools 应恰为五个只读工具")
+        self.assertEqual(
+            (meta.get("model") or "").strip('"'),
+            "account:bigmodel-individual-coding-plan/GLM-5.3-Flash",
+            "conductor-scout 的 model 应等于 GLM-5.3-Flash（去引号后比较）")
 
     def test_glm_reviewer_has_no_model_key(self):
         path = self.agents_dir / (REVIEWER_NO_MODEL + ".md")

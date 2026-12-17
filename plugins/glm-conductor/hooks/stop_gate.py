@@ -13,8 +13,9 @@
     期 API 侧（主会话 / CLI）可显式调用。
 
 判定序与理由文案：
-    判定序（四查加两放行）、COMPLETION_CHECKS 四查名与全部 block 理
-    由模板的唯一出处是 runtime/completion.py——本外壳不保留第二份副本。
+    判定序（四查加两放行）、四查名（COMPLETION_CHECKS）与全部 block
+    理由模板的唯一出处是 runtime/completion.py——本外壳不保留第二份
+    副本，需要的名字在函数内按名导入。
     摘要：
       1. writer_guard：被其他任务持有 → 拦截并逐字报出持有者 task_id
          与 workflow_run_id；没有持有者且 workflow_runs 非空 → 拦截
@@ -41,9 +42,10 @@
     读 Stop 事件 JSON（read_stop_event，容错）、stdout 单行决策 JSON
     （emit_block_json，block 之外零输出）、stderr 提示（warn_stderr，
     UTF-8 字节写）、账本根定位（ledger_root）、钩子自身崩溃的
-    fail-open 兜底（__main__ 包装：任何异常 stderr 报
+    fail-open 兜底（__main__ 包装：任何异常——含 main 在函数内的
+    runtime 导入失败——stderr 报
     "ENFORCEMENT DEGRADED: stop_gate failed: ..." 后 exit 0，绝不
-    阻断会话）。求值期结构性错误（非 git 仓库 / git 故障的
+    阻断会话；模块顶层不导入 runtime，顶层导入失效不再有外壳可兜）。求值期结构性错误（非 git 仓库 / git 故障的
     ChangeIdError、非法 scope 模式的 OwnershipError 等）按任务隔离
     降级：stderr 一行 "ENFORCEMENT DEGRADED: ..." 报告后放行该任务
     （基础设施故障不是完成证据，沿用 fail-open 契约；前缀与
@@ -81,7 +83,8 @@ evaluate_completion(repo_root, task_id) 契约：
     生效仓库根经 state.resolve_repository_root 解析（repository.root
     绑定优先，账本根回退）。返回判定记录 dict：
       {"decision": "allow" | "pass" | "block",
-       "check":    COMPLETION_CHECKS 之一或 None（block 以外为 None），
+       "check":    runtime.completion.COMPLETION_CHECKS 之一或 None
+                   （block 以外为 None），
        "detail":   结构化字段 dict 或 None，
        "reason":   英文理由或 None（block 以外为 None）}
     判定本体（含 pass 判定的 detail 形状：in_flight / review_pending /
@@ -99,7 +102,10 @@ evaluate_completion(repo_root, task_id) 契约：
 依赖：
     仅 Python 3 标准库 + runtime.completion（判定本体单源）+
     runtime.change_id / runtime.ownership（main 的预算与 status 共享
-    截止期注册面）；3.7 兼容语法（注解引号形式）。
+    截止期注册面）。runtime 不在模块顶层导入：evaluate_completion /
+    _run_guard / main 各自在函数内 import，导入失败被 __main__ 的
+    fail-open 外壳兜住（stderr 一行 ENFORCEMENT DEGRADED 后
+    exit 0）；3.7 兼容语法（注解引号形式）。
 """
 
 import json
@@ -108,21 +114,11 @@ import sys
 import time
 from pathlib import Path
 
-# 接线插件根以复用 runtime（钩子脚本与 runtime/ 同插件）
+# 接线插件根以复用 runtime（钩子脚本与 runtime/ 同插件）；runtime
+# 一律函数内导入——模块顶层 import 失效时 __main__ 的 fail-open 外
+# 壳还兜得住，顶层失效则进程直接以 traceback 退出
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN_ROOT))
-
-# 判定面单源：COMPLETION_CHECKS、block 理由模板与可空标识呈现的唯一
-# 出处是 runtime.completion；本外壳继续引用的名字按名导入（转出口
-# ——测试与观测面仍可经 stop_gate.<NAME> 取用），绝不保留第二份副本
-from runtime.completion import (  # noqa: F401
-    COMPLETION_CHECKS,
-    VALIDATION_MISSING_REASON_TEMPLATE,
-    VALIDATION_STALE_REASON_TEMPLATE,
-    REVIEW_MISSING_REASON_TEMPLATE,
-    REVIEW_STALE_REASON_TEMPLATE,
-    _display_id,
-)
 
 # —— 守卫总预算（hooks.json Stop timeoutMs=5000 的进程内镜像；不改 hooks.json） ——
 HOOK_STOP_TIMEOUT_MS = 5000.0
@@ -290,8 +286,9 @@ def main():
     开启 status 观测共享；finally 恒注销，进程内不残留全局状态。
     """
     deadline = time.monotonic() + _git_observation_budget_seconds()
-    # runtime 模块在函数内 import：其上的 sys.path 接线已就绪，
-    # import 失败会被外层 fail-open 捕获
+    # runtime 模块在函数内 import（模块顶层不导入 runtime）：其上的
+    # sys.path 接线已就绪，import 失败会被 __main__ 的 fail-open 外
+    # 壳捕获（stderr 一行 ENFORCEMENT DEGRADED 后 exit 0）
     from runtime import change_id, ownership
     change_id.set_git_deadline(deadline)
     ownership.set_git_deadline(deadline)
@@ -315,6 +312,9 @@ def _run_guard():
     就地完成。
     """
     from runtime import state
+    # 判定面单源（runtime.completion）：pass 提示要用的名字在函数内
+    # 按名导入（模块顶层无 runtime import）
+    from runtime.completion import _display_id
 
     # 1) 读 stdin（容错）
     read_stop_event()

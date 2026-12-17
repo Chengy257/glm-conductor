@@ -500,8 +500,6 @@ class TestRecordReview(TaskCase):
         with self.assertRaises(ValueError):
             task.record_review(self.repo, "t-main", "glm-reviewer",
                                "pending")
-        task.record_validation(self.repo, "pre", "passed") \
-            if False else None
         task.record_validation(self.repo, "t-main", "passed")
         task.record_launch(self.repo, "t-main", "run-2")
         with self.assertRaises(ValueError):
@@ -582,6 +580,20 @@ class TestArmWake(TaskCase):
         with self.assertRaises(ValueError) as cm:
             task.arm_wake(self.repo, "t-manual", "carrier-bg", "w")
         self.assertIn('resume.mode "auto"', str(cm.exception))
+
+    def test_arm_wake_waiting_user_rejected(self):
+        """waiting_user 任务拒绝武装（v3.1 q1 §2）：等用户期间不给计
+        时器——错误消息指引先 `wake <task_id> --resume`；拒绝后状态与
+        resume 块零写入。"""
+        self.start(task_id="t-auto", resume={"mode": "auto", "max": 2})
+        task.set_status(self.repo, "t-auto", "waiting_user")
+        before = self.load_state_bytes("t-auto")
+        with self.assertRaises(ValueError) as cm:
+            task.arm_wake(self.repo, "t-auto", "carrier-bg", "w")
+        message = str(cm.exception)
+        self.assertIn("waiting_user", message)
+        self.assertIn("--resume", message)
+        self.assertEqual(self.load_state_bytes("t-auto"), before)
 
     def test_arm_wake_empty_id_and_wake_at_rejected(self):
         for carrier_id in ("", None, 42):
@@ -688,7 +700,9 @@ class TestSetStatus(TaskCase):
         self.assertEqual(st["status"], "waiting_user")
         self.assertEqual(st["resume"]["wake_state"], "none")
         self.assertEqual(st["resume"]["carrier_id"], "carrier-bg-1")
-        # 其它目标状态不受影响：转回 active 后再武装不被误清
+        # 其它目标状态不受影响：等用户期间不武装（v3.1 q1 §2），先转
+        # 回 active 再武装；此后同态转 active 不被误清
+        task.set_status(self.repo, "t-auto", "active")
         task.arm_wake(self.repo, "t-auto", "carrier-bg-2", "w2")
         st = task.set_status(self.repo, "t-auto", "active")
         self.assertEqual(st["resume"]["wake_state"], "armed")

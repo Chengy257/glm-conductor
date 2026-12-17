@@ -50,14 +50,17 @@ CLI_SCAN_FILES = (
     "commands/run.md",
 )
 
-# 旧词汇黑名单(规格 §8 第 5 条;统一小写后做子串匹配)
+# 3.1.0 旧词汇黑名单(统一小写后做子串匹配):启动访谈与路由体系的
+# 词汇、已退役且未恢复的 conductor-runner / conductor-impl、已退役的
+# 视觉角色。
 FORBIDDEN_PHRASES = (
     "launch interview",
     "workflow-model-select",
     "worker-model-pin",
-    "conductor-scout",
     "conductor-runner",
     "conductor-impl",
+    "visual-implementer",
+    "visual-reviewer",
     "selective route",
     "route reassessment",
     "croncreate",
@@ -126,11 +129,9 @@ class PromptSurfaceLayoutTest(unittest.TestCase):
         entries = sorted(p.name for p in (SKILL_DIR / "references").iterdir())
         self.assertEqual(entries, ["contracts.md", "runbook.md"])
 
-    def test_agents_are_exactly_three_roles(self):
+    def test_agents_are_exactly_reviewer_and_scout(self):
         entries = sorted(p.name for p in AGENTS_DIR.iterdir())
-        self.assertEqual(
-            entries,
-            ["glm-reviewer.md", "visual-implementer.md", "visual-reviewer.md"])
+        self.assertEqual(entries, ["conductor-scout.md", "glm-reviewer.md"])
 
     def test_commands_are_exactly_run_and_status(self):
         entries = sorted(p.name for p in COMMANDS_DIR.iterdir())

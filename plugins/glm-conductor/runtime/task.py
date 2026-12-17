@@ -34,21 +34,22 @@
         单据（账本根锚定）；落 workflow_started 事件。
     record_validation(repo_root, task_id, status, summary=None,
                       commands=None)
-        任务级验证记录（status ∈ passed/failed）；change_id 经
-        runtime.change_id.compute_change_id 现算现存（相关改动文件集
-        = ownership scope 并集 ∩ git 工作区实际改动）；记录块含
-        recorded_at（v3 顺序闸二的新鲜度锚）。
+        任务级验证记录（status ∈ passed/failed；零 run 任务拒绝——
+        实施必须先交给工作流，compile、CreateWorkflow、launch）；
+        change_id 经 runtime.change_id.compute_change_id 现算现存
+        （相关改动文件集 = ownership scope 并集 ∩ git 工作区实际改
+        动）；记录块含 recorded_at（v3 顺序闸二的新鲜度锚）。
     record_review(repo_root, task_id, reviewer, verdict, findings=None,
                   max_fix_rounds=2)
-        任务级终审记录（verdict ∈ ship/fix-first/rethink）；两个顺序
-        闸：闸一要求 validation 完整记录（status / change_id /
-        recorded_at 齐备）；闸二要求验收后未再启动实施 run
-        （workflow_runs 最大 recorded_at 不得晚于 validation.recorded_at
-        ——先完成全部实施并重新 validate）。裁决对 fix_rounds 的影
-        响：fix-first 加一（超过 max_fix_rounds → 不记录本次评审并把
-        活动任务停泊进 waiting_user——任务停下等用户，R1 §8）、
-        rethink 归零、ship 不变；记录块 round 取本次裁决前已有的
-        fix_rounds。
+        任务级终审记录（verdict ∈ ship/fix-first/rethink/pending）；
+        零 run 任务拒绝；两个顺序闸：闸一要求 validation 完整记录
+        （status / change_id / recorded_at 齐备）；闸二要求验收后未
+        再启动实施 run（workflow_runs 最大 recorded_at 不得晚于
+        validation.recorded_at——先完成全部实施并重新 validate）。
+        裁决对 fix_rounds 的影响：fix-first 加一（超过 max_fix_rounds
+        → 不记录本次评审并把活动任务停泊进 waiting_user——任务停下
+        等用户，R1 §8）、rethink 归零、ship 不变；记录块 round 取本
+        次裁决前已有的 fix_rounds。
     arm_wake(repo_root, task_id, carrier_id, wake_at)
         auto 模式唤醒武装：写入 resume 的 carrier_id / wake_at /
         armed_at（当前时间戳），wake_state 置 "armed"；manual 模式
@@ -627,11 +628,14 @@ def arm_wake(repo_root, task_id, carrier_id, wake_at) -> dict:
     """武装 auto 模式的唤醒载体，返回更新后的状态 dict。
 
     - carrier_id / wake_at 均为非空 str（结构性拒绝 ValueError）；
-    - 任务必须存在且非终态；resume.mode 必须为 "auto"（manual 模式
-      拒绝——自动唤醒只在显式授权的 auto 模式可用）；
+    - 任务必须存在且非终态；status == "waiting_user" 拒绝（等用户期
+      间不给计时器——先经 `wake <task_id> --resume` 转回 active，
+      v3.1 q1 §2）；resume.mode 必须为 "auto"（manual 模式拒绝——自
+      动唤醒只在显式授权的 auto 模式可用）；
     - 锁内设置 resume.carrier_id / wake_at / armed_at（当前时间戳）
       并置 wake_state = "armed"（state.update_task_state 状态事务内
-      对新鲜 state 施加，终态冻结与 auto 模式闸锁内复核）；
+      对新鲜 state 施加，终态冻结、waiting_user 拒绝与 auto 模式闸
+      锁内复核）；
     - 成功后落 wake_armed 事件（payload：carrier_id / wake_at /
       count）。
     """
@@ -641,6 +645,8 @@ def arm_wake(repo_root, task_id, carrier_id, wake_at) -> dict:
         raise ValueError(messages.TASK_ARM_WAKE_AT_EMPTY % (wake_at,))
     st = _load_task_state(repo_root, task_id)
     _ensure_not_terminal(st, "arm_wake")
+    if st.get("status") == "waiting_user":
+        raise ValueError(messages.TASK_ARM_WAITING_USER % task_id)
     resume_block = st.get("resume")
     mode = (resume_block.get("mode")
             if isinstance(resume_block, dict) else None)
@@ -652,6 +658,8 @@ def arm_wake(repo_root, task_id, carrier_id, wake_at) -> dict:
 
     def _mutate(current):
         _ensure_not_terminal(current, "arm_wake")
+        if current.get("status") == "waiting_user":
+            raise ValueError(messages.TASK_ARM_WAITING_USER % task_id)
         block = current["resume"]
         if block.get("mode") != "auto":
             raise ValueError(

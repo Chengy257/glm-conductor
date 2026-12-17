@@ -1,6 +1,6 @@
 {
   "name": "glm-conductor",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Bounded orchestration for coding agents on ZCode Native Workflows. The main session analyzes, decides, writes block specs and accepts the result; a GLM-5.3-Flash workflow implements each batch from a compiled static block list, with deterministic gates and bounded in-worker retries. One read-only final review per task (glm-reviewer), a Stop-hook completion guard (write reservation, ownership, acceptance freshness, final review), main-session resume across quota stops with a bounded budget, and repository-configured confirmation-free workflow submission.",
   "license": "MIT",
   "author": {

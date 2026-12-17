@@ -5,10 +5,10 @@
 v3 裁定测试面（P1-H，S2 收紧口径）：免确认由仓库配置键
 auto_approve_workflow 驱动（合法取值恰为字符串 "all"/"path"/"off"
 ，区分大小写，缺省 all；任一配置文件存在但无法解析 / 顶层非 JSON 对
-象 / 取值不合法——含布尔——弃权 config_unreadable，绝不落回另一来源
-或缺省，与 CLI 对同一文件报 ConfigError 同口径），不再依赖任何任务账
-本状态——账本里不存在任何任务时放行用例依然成立（本块要修的核心问题
-）。
+象 / 含未知键 / 取值不合法——含布尔——弃权 config_unreadable，绝不落
+回另一来源或缺省，与 CLI 对同一文件报 ConfigError 同口径），不再依
+赖任何任务账本状态——账本里不存在任何任务时放行用例依然成立（本块
+要修的核心问题）。
 
 harness 照旧例：子进程直调 permission_request_workflow.py + tempfile
 仓库 + tempfile home，通过 ZCODE_PROJECT_DIR 与 GLM_CONDUCTOR_HOME 注入
@@ -67,13 +67,29 @@ class HookCase(unittest.TestCase):
             json.dump({"auto_approve_workflow": value}, fh)
 
     def write_project_config_without_key(self):
-        """写不含目标键的项目配置（合法 JSON 对象但缺键 → 视为未提供）。"""
+        """写不含目标键的项目配置（合法 JSON 对象、键均为已知键 →
+        视为未提供；未知键是 config_unreadable 用例的夹具，不放这里）。"""
         cfg_dir = os.path.join(self.repo, ".glm-conductor")
         if not os.path.isdir(cfg_dir):
             os.makedirs(cfg_dir)
         with open(os.path.join(cfg_dir, "config.json"), "w",
                   encoding="utf-8") as fh:
-            json.dump({"other_key": 1}, fh)
+            json.dump({"worker_model": "account:team-a/GLM-5.3-Flash"}, fh)
+
+    def write_project_config_dict(self, payload):
+        """以原样 dict 写项目配置（构造含未知键的合法 JSON 对象）。"""
+        cfg_dir = os.path.join(self.repo, ".glm-conductor")
+        if not os.path.isdir(cfg_dir):
+            os.makedirs(cfg_dir)
+        with open(os.path.join(cfg_dir, "config.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(payload, fh)
+
+    def write_user_config_dict(self, payload):
+        """以原样 dict 写用户级 config.json（构造含未知键的合法对象）。"""
+        with open(os.path.join(self.home, "config.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(payload, fh)
 
     def write_raw_project_config(self, text):
         """直写项目配置文件原文（构造损坏 / 非对象 JSON）。"""
@@ -365,11 +381,56 @@ class ConfigPrecedenceTest(HookCase):
                           "all", "inline")
 
     def test_project_config_without_key_falls_to_user_config(self):
-        # 项目文件合法对象但不含目标键 → 视为未提供，落到用户配置
+        # 项目文件合法对象、键均为已知键但不含目标键 → 视为未提供，
+        # 落到用户配置（键集校验只拒未知键，不拒"缺目标键"）
         self.write_project_config_without_key()
         self.write_user_config("off")
         self.assert_abstain(
             self.run_hook(self.event_path(self.in_path())), "disabled")
+
+    def test_project_unknown_key_abstains_even_with_user_config(self):
+        # 项目文件含未知键（other_key 不在 CONFIG_KEYS 键集内）→ 弃权
+        # config_unreadable，绝不落到用户配置的 "off" 或缺省——键名
+        # 拼错时 CLI 拒绝，钩子不再放行（本块要修的口径差）
+        self.write_project_config_dict({"other_key": 1})
+        self.write_user_config("off")
+        self.assert_abstain(
+            self.run_hook(self.event_path(self.in_path())),
+            "config_unreadable",
+            detail_parts=("unknown keys", "other_key"))
+
+    def test_user_unknown_key_abstains_when_project_silent(self):
+        # 用户文件含未知键（项目配置缺失）→ 同样弃权 config_unreadable
+        # （绝不落缺省 "all"）
+        self.write_user_config_dict({"bogus_key": True})
+        self.assert_abstain(
+            self.run_hook(self.event_path(self.in_path())),
+            "config_unreadable",
+            detail_parts=("unknown keys", "bogus_key"))
+
+    def test_project_valid_user_unknown_key_abstains(self):
+        # 项目文件设了合法的键、用户文件含未知键 → 两个文件都读取，
+        # 弃权 config_unreadable（绝不"项目值已足够就跳过用户文件"）
+        self.write_project_config("all")
+        self.write_user_config_dict({"bogus_key": 1})
+        self.assert_abstain(
+            self.run_hook(self.event_inline()),
+            "config_unreadable",
+            detail_parts=("unknown keys",
+                          os.path.join(self.home, "config.json")))
+
+    def test_directory_at_project_config_path_abstains(self):
+        # 项目配置路径上是一个目录（os.mkdir 建出 .glm-conductor/
+        # config.json 目录）→ 打开目录抛 OSError（Windows 与 POSIX
+        # 都成立）→ 弃权 config_unreadable（不再用 os.path.exists 把
+        # 它当"不存在"）
+        cfg_dir = os.path.join(self.repo, ".glm-conductor")
+        os.makedirs(cfg_dir)
+        os.mkdir(os.path.join(cfg_dir, "config.json"))
+        self.assert_abstain(
+            self.run_hook(self.event_path(self.in_path())),
+            "config_unreadable",
+            detail_parts=("cannot be read",))
 
 
 class BoolValueInvalidTest(HookCase):

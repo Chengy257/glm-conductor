@@ -16,7 +16,9 @@
     - 无 run 拦截：零 run → block validation + {"no_run": true}；
     - validation：failed → block；编辑后 change_id 过期 → block（两侧
       change_id 都在 detail）；
-    - review：final_review=True 无记录 → block；ship 过期 → block；
+    - review：final_review=True 无记录 → block（理由逐字锚定缺失模
+      板）；fix-first / rethink → block（理由逐字锚定各自专模板——
+      不再提示重派 glm-reviewer）；ship 过期 → block；
     - 终审进行中：pending 且 change_id 与现算一致 → pass（detail 为
       {"review_pending": True, "reviewer": ...}），任务不动、守卫不释
       放；pending 但 change_id 不一致 → block（评审已过期）；
@@ -25,8 +27,9 @@
       False → 无评审也 allow；
     - 拒绝面：任务缺失 → ValueError。
 
-pending 记录按规格用 state.update_task_state 直接写入（其记账入口
-task.record_review 的 pending 形状归下一个块 S1），不需要任何 mock。
+pending 记录经 task.record_review 记账（"pending" 在裁决词汇内：
+findings 恒 None、不改 fix_rounds，随后的最终裁决会覆盖该记录），
+不需要任何 mock。
 全部离线：git fixture 在 tempfile.TemporaryDirectory 内（仅 git init
 ，unborn 基线）；环境无 git 可执行时依赖门判定的用例自动 skipTest。
 仅 Python 3 标准库，3.7 兼容语法。
@@ -130,26 +133,15 @@ class CompletionCase(unittest.TestCase):
         """记录 passed 验收（task.record_validation 正门）。"""
         return task.record_validation(self.repo, self.tid, "passed")
 
-    def record_pending_review(self, change_id_value,
-                              task_id=None, reviewer="glm-reviewer"):
-        """用状态事务把 review 块直写为 pending（规格 §3 的装置写法）。
+    def record_pending_review(self, task_id=None, reviewer="glm-reviewer"):
+        """经 task.record_review 正门记账 pending（终审进行中登记）。
 
-        task.record_review 对 pending 的记账形状归 S1，本块用
-        state.update_task_state 直接写，不需要任何 mock。
+        "pending" 在裁决词汇内（findings 恒 None、不改 fix_rounds，
+        随后的最终裁决会覆盖此记录），change_id 由 record_review 现场
+        现算，不需要任何 mock。
         """
-        target = task_id or self.tid
-
-        def _mutate(current):
-            current["review"] = {
-                "reviewer": reviewer,
-                "verdict": "pending",
-                "change_id": change_id_value,
-                "findings": None,
-                "round": 0,
-            }
-            return current
-
-        state.update_task_state(self.repo, target, _mutate)
+        return task.record_review(
+            self.repo, task_id or self.tid, reviewer, "pending")
 
     def evaluate(self, task_id=None):
         """驱动被测入口 runtime.completion.evaluate，并顺带断言判定模
@@ -273,7 +265,8 @@ class TestValidationBranch(CompletionCase):
 class TestReviewBranch(CompletionCase):
 
     def test_review_missing_blocks(self):
-        """final_review=True 无评审记录 → block review（verdict=None）。"""
+        """final_review=True 无评审记录 → block review（verdict=None）；
+        理由逐字等于缺失模板插值（与改前逐字相同）。"""
         self.gate_ready(final_review=True)
         self.launch("run-1")
         self.validate_passed()
@@ -282,6 +275,36 @@ class TestReviewBranch(CompletionCase):
         self.assertEqual(result["check"], "review")
         self.assertIsNone(result["detail"]["verdict"])
         self.assertIn("ship", result["reason"])
+        self.assertEqual(
+            result["reason"],
+            completion.REVIEW_MISSING_REASON_TEMPLATE
+            % (self.tid, None, self.tid))
+
+    def test_review_fix_first_blocks_with_dedicated_reason(self):
+        """fix-first 裁决 → block review；理由逐字等于 fix-first 专模板。"""
+        self.gate_ready(final_review=True)
+        self.launch("run-1")
+        self.validate_passed()
+        task.record_review(self.repo, self.tid, "glm-reviewer", "fix-first")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "review")
+        self.assertEqual(
+            result["reason"],
+            completion.FIX_FIRST_REASON_TEMPLATE % (self.tid, self.tid))
+
+    def test_review_rethink_blocks_with_dedicated_reason(self):
+        """rethink 裁决 → block review；理由逐字等于 rethink 专模板。"""
+        self.gate_ready(final_review=True)
+        self.launch("run-1")
+        self.validate_passed()
+        task.record_review(self.repo, self.tid, "glm-reviewer", "rethink")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "review")
+        self.assertEqual(
+            result["reason"],
+            completion.RETHINK_REASON_TEMPLATE % self.tid)
 
     def test_ship_stale_blocks(self):
         """ship 评审后相关文件又有变化（重验不重审）→ block review。"""
@@ -301,8 +324,7 @@ class TestReviewBranch(CompletionCase):
         self.gate_ready(final_review=True)
         self.launch("run-1")
         self.validate_passed()
-        current = self.load()["validation"]["change_id"]
-        self.record_pending_review(current)
+        self.record_pending_review()
         result = self.evaluate()
         self.assertEqual(result["decision"], "pass")
         self.assertIsNone(result["check"])
@@ -320,7 +342,11 @@ class TestReviewBranch(CompletionCase):
         self.gate_ready(final_review=True)
         self.launch("run-1")
         self.validate_passed()
-        self.record_pending_review("sha256:" + "f" * 64)
+        self.record_pending_review()
+        # pending 落记后相关文件再变（评审记录停留在旧 change_id），
+        # 重验刷新验收面：验证新鲜、评审过期 → 首败在评审过期分支
+        self.write_file("src/build.py", "评审后编辑\n")
+        self.validate_passed()
         result = self.evaluate()
         self.assertEqual(result["decision"], "block")
         self.assertEqual(result["check"], "review")

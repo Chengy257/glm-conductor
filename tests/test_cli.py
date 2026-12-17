@@ -43,6 +43,10 @@ FIXED_WINDOW = {
 # wake_at = reset + 缺省宽限 5 分钟；delay = 3900s <= 21600
 EXPECTED_WAKE_AT = "2026-09-01T11:05:00.000Z"
 
+# 高峰内启动用例的配套时钟（星期二 09:20Z = 17:20 UTC+8，窗口内）：
+# wake = reset 09:30Z + 5 分钟宽限 = 09:35Z（17:35 UTC+8）落在窗口内
+PEAK_START_NOW = datetime(2026, 9, 1, 9, 20, 0, tzinfo=timezone.utc)
+
 
 class _FrozenDateTime(datetime):
     """cli.datetime 的冻结时钟（datetime 子类：now() 恒返 FIXED_NOW）。"""
@@ -52,6 +56,16 @@ class _FrozenDateTime(datetime):
         if tz is not None:
             return FIXED_NOW.astimezone(tz)
         return FIXED_NOW.replace(tzinfo=None)
+
+
+class _PeakFrozenDateTime(datetime):
+    """高峰内启动用例的冻结时钟（now() 恒返 PEAK_START_NOW）。"""
+
+    @classmethod
+    def now(cls, tz=None):
+        if tz is not None:
+            return PEAK_START_NOW.astimezone(tz)
+        return PEAK_START_NOW.replace(tzinfo=None)
 
 NODES = [
     {"id": "impl-a", "objective": "Implement A", "depends_on": [],
@@ -179,6 +193,38 @@ class TestStart(CliCase):
         self.assertEqual(p["wake"]["action"], "background")
         self.assertNotIn("\\", p["wake"]["command"])
         self.assertNotIn("\\", p["wake"]["message"])
+
+    def test_start_wake_skips_peak_window(self):
+        # v3.1 q1 §5：高峰内的 reset_at → wake.wake_at 推迟到窗口结束
+        # （14:00–18:00 UTC+8 = 06:00–10:00Z）+ 宽限，并带 skipped_peak。
+        # 夹具时钟 FIXED_NOW（10:00Z = 18:00 UTC+8）恰在窗口右端点外，
+        # 其后的唤醒必然出窗——本用例把 cli.datetime 冻结到 09:20Z
+        # （17:20 UTC+8），reset 09:30Z + 宽限 5 分钟 = 09:35Z（17:35
+        # UTC+8）落在窗口内 → 推迟到 18:05 UTC+8（10:05Z）
+        self.blocks_file()
+        peak_window = dict(FIXED_WINDOW,
+                           reset_at="2026-09-01T09:30:00Z")
+        with mock.patch.object(cli, "datetime", _PeakFrozenDateTime), \
+                mock.patch("runtime.quota.resolver.resolve_window",
+                           return_value=peak_window):
+            code, p = self.run_cli(
+                "start", "t-peak", "goal", "--blocks", "blocks.json",
+                "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        wake = p["wake"]
+        self.assertEqual(wake["action"], "background")
+        self.assertIs(wake["skipped_peak"], True)
+        self.assertEqual(wake["wake_at"], "2026-09-01T10:05:00.000Z")
+        self.assertEqual(wake["delay_seconds"], 2700)
+        self.assertTrue(wake["command"].startswith("sleep 2700; echo "))
+        # wake_at 严格晚于所在窗口的结束时刻（18:00 UTC+8 = 10:00Z）
+        wake_moment = datetime.strptime(
+            wake["wake_at"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+            tzinfo=timezone.utc)
+        self.assertGreater(
+            wake_moment, datetime(2026, 9, 1, 10, 0, tzinfo=timezone.utc))
+        loaded = state.load_state(self.repo, "t-peak")
+        self.assertEqual(loaded["resume"]["mode"], "auto")
 
     def test_start_missing_blocks_flag(self):
         code, p = self.run_cli("start", "t-1", "goal", "--repo", self.repo)
@@ -473,12 +519,6 @@ class TestCompile(CliCase):
         self.assertFalse(os.path.isfile(
             os.path.join(self.repo, "no-such-dir", "wf.ts")))
 
-    def readonly_compile_with_bad_out(self):
-        return self.run_cli(
-            "compile", "blocks.json", "--task", "t-1",
-            "--out", str(Path(self.repo) / "no-such-dir" / "wf.ts"),
-            "--repo", self.repo)
-
     def test_compile_default_out_batch_number(self):
         """缺省输出路径带批次号 k = workflow_runs 长度 + 1（S1 §6）：
         两批块的脚本文件互不覆盖。"""
@@ -681,14 +721,38 @@ class TestReview(CliCase):
         self.assertIn("pending", p["error"])
         self.assertIn("--findings", p["error"])
 
-    def test_review_zero_run_rejected(self):
-        """零 run 任务的 review → 退出码 2（先拒顺序闸一：无验收记录）。"""
+    def test_review_zero_run_with_planted_validation_rejected(self):
+        """零 run 任务的 review → 退出码 2，错误消息含 workflow run。
+
+        经 state.update_task_state 直接植入完整验收块（顺序闸一、二
+        都放行——change_id 现算、recorded_at 取当前时刻；写法参照
+        tests/test_completion_guard.py 的 pending 直写用例），拦下的
+        是零 run 拦截（TASK_NO_WORKFLOW_RUN）本身。"""
+        from runtime import task as task_module
         self.blocks_file()
         self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
                      "--repo", self.repo)
+        st = state.load_state(self.repo, "t-1")
+        planted_change_id = task_module._compute_change_id(st, self.repo)
+
+        def _mutate(current):
+            current["validation"] = {
+                "status": "passed",
+                "change_id": planted_change_id,
+                "summary": None,
+                "commands": None,
+                "recorded_at": datetime.now(timezone.utc).isoformat(
+                    timespec="milliseconds"),
+            }
+            return current
+
+        state.update_task_state(self.repo, "t-1", _mutate)
         code, p = self.run_cli("review", "t-1", "glm-reviewer", "ship",
                                "--repo", self.repo)
         self.assertEqual(code, 2)
+        self.assertIn("workflow run", p["error"])
+        self.assertEqual(state.load_state(self.repo, "t-1")["review"]
+                         ["verdict"], None)
 
     def test_review_cap_park_reports_stop_for_armed_timer(self):
         """上限停泊（S1 §4）：停泊且计时中的载体在挂 → 错误输出附带
@@ -921,6 +985,50 @@ class TestWake(CliCase):
         self.assertEqual(code, 0)
         self.assertEqual(p["action"], "noop")
         self.assertEqual(p["rearm"], {"action": "none", "reason": "manual"})
+
+    def test_wake_readonly_terminal_noop(self):
+        # 块 Y §1：已终结（failed）的 auto 任务只读 wake → action 为
+        # noop、rearm 为 none / terminal（旧行为给 manual /
+        # budget_exhausted，都不对）
+        self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+                     "--repo", self.repo)
+        self.run_cli("finish", "t-1", "fail", "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertEqual(p["action"], "noop")
+        self.assertEqual(p["rearm"],
+                         {"action": "none", "reason": "terminal"})
+
+    def test_wake_readonly_waiting_user_no_timer(self):
+        # v3.1 q1 §2：waiting_user 任务的只读 wake 不给计时器——
+        # rearm 为 none / waiting_user（旧行为可能给出 background 载体）
+        self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+                     "--repo", self.repo)
+        self.run_cli("wake", "t-1", "--wait", "--repo", self.repo)
+        before = self.state_bytes("t-1")
+        code, p = self.run_cli("wake", "t-1", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertEqual(p["action"], "waiting_user")
+        self.assertEqual(p["rearm"],
+                         {"action": "none", "reason": "waiting_user"})
+        self.assertEqual(self.state_bytes("t-1"), before)
+
+    def test_wake_armed_waiting_user_rejected(self):
+        # v3.1 q1 §2：--armed 对 waiting_user 任务退出码 2 且状态不变
+        self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+                     "--repo", self.repo)
+        self.run_cli("wake", "t-1", "--wait", "--repo", self.repo)
+        before = self.state_bytes("t-1")
+        code, p = self.run_cli("wake", "t-1", "--armed", "bg-task-1",
+                               "--wake-at", "2026-09-01T11:05:00Z",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("waiting_user", p["error"])
+        self.assertIn("--resume", p["error"])
+        self.assertEqual(self.state_bytes("t-1"), before)
 
     def test_wake_readonly_rearm_budget_exhausted(self):
         self.blocks_file()
@@ -1237,6 +1345,30 @@ class TestConfig(CliCase):
         code, p = self.run_cli("config", "tail", "--repo", self.repo)
         self.assertEqual(code, 2)
 
+    def test_config_set_peak_keys(self):
+        # v3.1 q1 §5：config set 能写入跳高峰三键（JSON 解析取值）
+        code, p = self.run_cli("config", "set", "skip_peak_hours",
+                               "false", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertIs(p["value"], False)
+        code, p = self.run_cli("config", "set", "peak_days",
+                               "[6, 7]", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["value"], [6, 7])
+        code, p = self.run_cli("config", "set", "peak_windows",
+                               '[["09:00", "11:00"]]', "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["value"], [["09:00", "11:00"]])
+        loaded = config.load_config(self.repo)
+        self.assertIs(loaded["skip_peak_hours"], False)
+        self.assertEqual(loaded["peak_days"], [6, 7])
+        self.assertEqual(loaded["peak_windows"], [["09:00", "11:00"]])
+        # 非法形状被 validate_config 拒绝、零写盘
+        code, p = self.run_cli("config", "set", "peak_windows",
+                               '[["9:00", "11:00"]]', "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("peak_windows", p["error"])
+
 
 class TestDoctor(CliCase):
 
@@ -1255,9 +1387,9 @@ class TestDoctor(CliCase):
         self.assertEqual(p["agent_overrides"], [])
 
     def test_doctor_agent_overrides_fixture(self):
-        # fixture 描述 v3 现行 agent 面：glm-reviewer 仍在 agents/
-        # (stale false)；conductor-scout 已随 P2 删除 (stale true)；
-        # 非本插件的键（visual-judge）不产生条目。
+        # fixture 描述 v3.1 现行 agent 面：glm-reviewer 与 v3.1 恢复
+        # 的只读侦察员 conductor-scout 都在 agents/ 下（stale 均
+        # false）；非本插件的键（visual-judge）不产生条目。
         fixture = {
             "pluginAgentModelSelectionOverrides": {
                 "plugin:other@market:visual-judge": {
@@ -1279,7 +1411,7 @@ class TestDoctor(CliCase):
             ["conductor-scout", "glm-reviewer"])
         self.assertEqual(entries[0]["model"], "account:p/m0")
         self.assertEqual(entries[0]["reasoning_level"], "max")
-        self.assertTrue(entries[0]["stale"])
+        self.assertFalse(entries[0]["stale"])
         self.assertFalse(entries[1]["stale"])
         names = [c["name"] for c in p["checks"]]
         self.assertIn("reviewer_override", names)
@@ -1297,6 +1429,46 @@ class TestDoctor(CliCase):
         self.assertFalse(p["ok"])
         config_check = [c for c in p["checks"] if c["name"] == "config"][0]
         self.assertEqual(config_check["status"], "fail")
+
+    def test_doctor_quota_peak_note_inside_window(self):
+        # v3.1 q1 §5：高峰内（星期二 07:00Z = 15:00 UTC+8）quota detail
+        # 末尾追加 peak 提示（结束时刻按 UTC+8 显示；时钟经 _utc_now
+        # 注入固定）
+        peak_now = datetime(2026, 9, 1, 7, 0, tzinfo=timezone.utc)
+        with mock.patch.object(cli, "_utc_now", return_value=peak_now):
+            code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        quota_check = [c for c in p["checks"]
+                       if c["name"] == "quota"][0]
+        self.assertEqual(quota_check["status"], "ok")
+        self.assertTrue(quota_check["detail"].endswith(
+            "; peak hours until 18:00 (UTC+8), automatic resumes wait"))
+
+    def test_doctor_quota_no_peak_note_outside_window(self):
+        # 非高峰（星期二 10:00Z = 18:00 UTC+8，右端点不算窗口内）：
+        # 现有输出不变
+        outside_now = datetime(2026, 9, 1, 10, 0, tzinfo=timezone.utc)
+        with mock.patch.object(cli, "_utc_now", return_value=outside_now):
+            code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        quota_check = [c for c in p["checks"]
+                       if c["name"] == "quota"][0]
+        self.assertNotIn("peak hours", quota_check["detail"])
+        self.assertEqual(
+            quota_check["detail"],
+            "quota window status 'AVAILABLE' (remaining_percent 90.0)")
+
+    def test_doctor_quota_peak_note_disabled_by_config(self):
+        # skip_peak_hours false：即使在高峰内也不追加提示
+        self.write_json(Path(".glm-conductor") / "config.json",
+                        {"skip_peak_hours": False})
+        peak_now = datetime(2026, 9, 1, 7, 0, tzinfo=timezone.utc)
+        with mock.patch.object(cli, "_utc_now", return_value=peak_now):
+            code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        quota_check = [c for c in p["checks"]
+                       if c["name"] == "quota"][0]
+        self.assertNotIn("peak hours", quota_check["detail"])
 
 
 class TestCommandsContract(CliCase):

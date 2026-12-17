@@ -18,7 +18,13 @@ stop_gate 覆盖（stdin 给 {}）：
     - 任务 active、已 launch 未验收 → 退出码 0，stdout 空，stderr 含
       实施中放行提示（in-flight allow）；
     - 任务 active、终审进行中（pending 评审且 change_id 新鲜）→ 退出
-      码 0，stdout 空，stderr 含 "final review in flight" 提示（S2）；
+      码 0，stdout 空，stderr 含 "final review in flight" 提示；
+    - pending 记账经进程内 CLI（review ... pending）落账后真实钩子
+      同样放行（stdout 空、stderr 含 "final review in flight
+      (glm-reviewer)"、任务仍 active）；
+    - runtime 无法导入（坏 runtime 包）→ 退出码 0、stdout 空、stderr
+      含 ENFORCEMENT DEGRADED（fail-open 外壳兜住 import 期失效）；
+      AST 断言模块顶层无 runtime import；
     - 任务 waiting_user → 退出码 0，stdout 空（有意停止点放行）；
     - 验收通过且新鲜、final_review 为 False → 退出码 0，stdout 空，
       盘上任务状态变为 completed、仓库写锁已释放；
@@ -44,6 +50,8 @@ git init，unborn 基线，绝不提交、绝不触碰仓库内真实账本）�
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_hooks_process -v
 """
 
+import ast
+import io
 import json
 import os
 import shutil
@@ -52,6 +60,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 PLUGIN_TESTS_ROOT = Path(__file__).resolve().parents[1]
@@ -63,7 +72,7 @@ sys.path.insert(0, str(PLUGIN_ROOT / "hooks"))
 STOP_GATE = PLUGIN_ROOT / "hooks" / "stop_gate.py"
 PERMISSION_HOOK = PLUGIN_ROOT / "hooks" / "permission_request_workflow.py"
 
-from runtime import state, task, work_unit, writer_guard  # noqa: E402
+from runtime import cli, state, task, work_unit, writer_guard  # noqa: E402
 import stop_gate  # noqa: E402
 
 WORKER_MODEL = "account:team-a/GLM-5.3-Flash"
@@ -193,8 +202,9 @@ class StopGateProcessCase(TempRepoCase):
         stdout 空，stderr 一行 "final review in flight" 提示（含任务
         id 与审查者名），任务不完成、守卫不释放。
 
-        pending 记录按规格 §3 用 state.update_task_state 直接写入
-        （record_review 的 pending 记账形状归 S1）。
+        本用例用 state.update_task_state 直接写状态文件；经 CLI 记账
+        （review ... pending）落账的链路由
+        test_pending_review_command_then_hook_lets_turn_end 覆盖。
         """
         self.init_git()
         self.write_file("src/build.py")
@@ -225,6 +235,39 @@ class StopGateProcessCase(TempRepoCase):
         self.assertEqual(
             writer_guard.inspect(self.bound_root())["task_id"], self.tid)
 
+    def test_pending_review_command_then_hook_lets_turn_end(self):
+        """pending 记账经进程内 CLI 正门（review ... pending）落账，
+        随后真实 Stop 钩子放行：退出码 0、stdout 空、stderr 含
+        "final review in flight (glm-reviewer)"、任务仍 active。
+
+        夹具与 test_pending_review_task_allows_with_stderr_note 相同
+        （git init、块内文件、final_review=True 的任务、launch、
+        record_validation passed），差别只在 pending 记账走 CLI
+        （cli.main + redirect_stdout 捕获，tests/test_cli.py 的
+        run_cli 写法）而非直接写状态文件。
+        """
+        self.init_git()
+        self.write_file("src/build.py")
+        self.make_task(final_review=True)
+        self.launch("run-1")
+        task.record_validation(self.repo, self.tid, "passed")
+        # 进程内 CLI 正门落账（run_cli 写法：redirect_stdout 捕获输出）
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = cli.main(["review", self.tid, "glm-reviewer", "pending",
+                             "--repo", self.repo])
+        self.assertEqual(code, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["review"]["verdict"], "pending")
+        self.assertEqual(payload["review"]["reviewer"], "glm-reviewer")
+        # 真实钩子子进程：终审进行中 → 放行（stdout 空 + stderr 提示）
+        proc = self.run_gate("{}")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("final review in flight (glm-reviewer)", proc.stderr)
+        self.assertNotIn("ENFORCEMENT DEGRADED", proc.stderr)
+        self.assertEqual(self.load()["status"], "active")
+
     def test_waiting_user_task_allowed_silently(self):
         """任务 waiting_user → 退出码 0，stdout 空（有意停止点放行）。"""
         self.write_file("src/build.py")
@@ -250,11 +293,77 @@ class StopGateProcessCase(TempRepoCase):
         self.assertIsNone(writer_guard.inspect(self.bound_root()))
 
     def test_no_task_at_all_silent_allow(self):
-        """没有任何任务 → 退出码 0，stdout、stderr 均为空。"""
+        """没有任何任务 → 退出码 0，stdout、stderr 报文均为空。"""
         proc = self.run_gate("{}")
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout, "")
         self.assertEqual(proc.stderr, "")
+
+
+class StopGateSourceCase(unittest.TestCase):
+    """stop_gate.py 源码结构与 import 期失效验收：模块顶层不得有任何
+    指向 runtime 的导入（判定面在函数内按名导入）；runtime 无法导入
+    时必须落进 __main__ 的 fail-open 外壳（ENFORCEMENT DEGRADED +
+    exit 0 + stdout 空），而不是以退出码 1 与 traceback 结束。"""
+
+    def test_no_module_level_runtime_import(self):
+        """AST 解析 stop_gate.py：模块顶层（ast.Module.body 的直接子
+        节点，不看函数体内部）没有任何 Import / ImportFrom 指向
+        runtime。"""
+        source = STOP_GATE.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        for node in tree.body:  # 仅模块顶层直接子节点
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertFalse(
+                        alias.name.startswith("runtime"),
+                        "模块顶层出现 runtime import: import %s"
+                        % (alias.name,))
+            elif isinstance(node, ast.ImportFrom):
+                self.assertFalse(
+                    node.module is not None
+                    and node.module.startswith("runtime"),
+                    "模块顶层出现 runtime import: from %s import ..."
+                    % (node.module,))
+
+    def test_runtime_import_failure_fails_open(self):
+        """runtime 包导入失败（语法错误）→ 退出码 0、stdout 空、
+        stderr 含 ENFORCEMENT DEGRADED：import 期失效被 __main__ 的
+        fail-open 外壳兜住。夹具：临时目录拼最小插件树——hooks/
+        stop_gate.py 原样复制，runtime/__init__.py 内容恰为 "def ("
+        （语法错误）；ZCODE_PROJECT_DIR 指向一个空的临时 git 仓库。"""
+        # 最小插件树：复制的钩子 + 坏 runtime 包
+        tree = tempfile.mkdtemp(prefix="glm-gate-tree-")
+        self.addCleanup(shutil.rmtree, tree, True)
+        hooks_dir = os.path.join(tree, "hooks")
+        os.makedirs(hooks_dir)
+        shutil.copyfile(str(STOP_GATE), os.path.join(hooks_dir,
+                                                     "stop_gate.py"))
+        runtime_dir = os.path.join(tree, "runtime")
+        os.makedirs(runtime_dir)
+        with open(os.path.join(runtime_dir, "__init__.py"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("def (")
+        # 空的临时 git 仓库（账本根）
+        ledger = tempfile.mkdtemp(prefix="glm-gate-ledger-")
+        self.addCleanup(shutil.rmtree, ledger, True)
+        try:
+            init = subprocess.run(
+                ["git", "init", "-q"], cwd=ledger,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except FileNotFoundError:
+            self.skipTest("环境无 git 可执行")
+        if init.returncode != 0:
+            raise AssertionError("测试装置 git init 失败")
+        proc = subprocess.run(
+            [sys.executable, os.path.join(hooks_dir, "stop_gate.py")],
+            input="{}", text=True, capture_output=True,
+            encoding="utf-8", errors="replace", timeout=10,
+            cwd=ledger,
+            env=dict(os.environ, PYTHONUTF8="1", ZCODE_PROJECT_DIR=ledger))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("ENFORCEMENT DEGRADED", proc.stderr)
 
 
 # —— permission_request_workflow.py（完整进程入口） ——

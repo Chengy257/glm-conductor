@@ -51,10 +51,11 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor" / "hooks"))
 
-from runtime import change_id, journal, ownership, state, task, work_unit  # noqa: E402
+from runtime import change_id, completion, journal, ownership, state, task, work_unit  # noqa: E402
 import stop_gate  # noqa: E402
 
-# v2.6.1 W3b 英文化：降级短语与理由文案断言与 stop_gate 模板单源对齐。
+# v2.6.1 W3b 英文化：降级短语与 stop_gate 模板单源对齐；理由文案断言与
+# runtime.completion 模板单源对齐。
 ALLOWING_TASK_PHRASE = (
     stop_gate.DEGRADED_TASK_SKIP_MESSAGE_TEMPLATE.split("; ")[1])
 
@@ -498,7 +499,7 @@ class TestNormalBlockPathUnaffected(GuardBudgetCase):
         self.assertEqual(len(lines), 1, "block 决策必须恰单行")
         decision = json.loads(lines[0])
         self.assertEqual(decision["decision"], "block")
-        self.assertIn(stop_gate.VALIDATION_MISSING_REASON_TEMPLATE
+        self.assertIn(completion.VALIDATION_MISSING_REASON_TEMPLATE
                       % (self.tid, "failed", self.tid), decision["reason"])
         # reason 内换行已被 json 转义——物理单行不因中文多行理由破坏
         self.assertNotIn("\n", json.dumps(decision, ensure_ascii=False))

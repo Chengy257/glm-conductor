@@ -116,6 +116,17 @@ ACTION_HINT_FINAL_REVIEW_PENDING_TEMPLATE = (
     "The final review is in flight: wait for its result, then record"
     " it with review <task_id> <reviewer> <verdict>.")
 
+# fix-first / rethink 裁决后的操作提示（裁决后不再提示重派 glm-
+# reviewer——先修复 / 回分析重写块规格；两模板不带 <task_id> 占位，
+# 直接使用）
+ACTION_HINT_FIX_FIRST_TEMPLATE = (
+    "The final review was fix-first: write the fix blocks, hand them "
+    "to a new workflow, accept again, then dispatch a new glm-reviewer.")
+
+ACTION_HINT_RETHINK_TEMPLATE = (
+    "The final review was rethink: go back to analysis, write new "
+    "block specs and hand them to a workflow.")
+
 # 字段缺失 / 形状异常时的占位值（恢复层照实呈现不猜测）
 FALLBACK_NO_GOAL = "(no goal)"
 FALLBACK_UNKNOWN = "unknown"
@@ -179,7 +190,9 @@ def next_action(task_state) -> str:
          compile + launch）；
       4. validation.status != "passed" → validate；
       5. final_review 为 True 且（review.verdict != "ship" 或
-         review.round != fix_rounds）→ final_review；
+         review.round != fix_rounds）→ 裁决分叉：fix-first / rethink →
+         implement（先写修复块 / 回分析重写块规格，不再在未修复代码
+         上重派终审）；pending / 无裁决 / 其它 → final_review；
       6. 否则 → finish。
     非 dict（不可能形状）→ implement（保守兜底）。
     """
@@ -202,6 +215,11 @@ def next_action(task_state) -> str:
     if task_state.get("final_review") is True \
             and (review.get("verdict") != "ship"
                  or review.get("round") != fix_rounds):
+        # fix-first / rethink 裁决 → 回实施面（先修复 / 重写块规格），
+        # 不再指向终审面（在未修复代码上重派终审只会空转并多计一轮
+        # fix_rounds）——Q2
+        if review.get("verdict") in ("fix-first", "rethink"):
+            return NEXT_ACTION_IMPLEMENT
         return NEXT_ACTION_FINAL_REVIEW
     return NEXT_ACTION_FINISH
 
@@ -305,9 +323,10 @@ def _render_task(entry):
 
     段序冻结：空行 / Task / Goal / Status / Next action / Hint。Next
     action 恒为 NEXT_ACTIONS 词汇逐字（测试锚定）；Hint 为对应操作
-    提示（<task_id> 已替换为实际任务 id），validate 按验收状态分叉
-    （failed → 回实施面提示）、final_review 按裁决分叉（pending →
-    终审进行中提示），其余动作保持现有提示（S1 §7）。
+    提示（<task_id> 已替换为实际任务 id），implement 按裁决分叉
+    （fix-first / rethink → 修复 / 回分析专模板，不带占位直接使用）、
+    validate 按验收状态分叉（failed → 回实施面提示）、final_review
+    按裁决分叉（pending → 终审进行中提示），其余保持现有提示（Q2）。
     """
     task_id = entry.get("task_id")
     task_id = task_id if isinstance(task_id, str) and task_id \
@@ -328,10 +347,17 @@ def _render_task(entry):
         NEXT_ACTION_LINE_TEMPLATE % action,
     ]
     hint = _action_hint(action, task_id)
-    # validate 按验收状态分叉：failed → 回实施面提示（未记录保持
-    # 现有原文）；final_review 按裁决分叉：pending → 终审进行中提示
-    # （其它裁决保持现有提示）——S1 §7
-    if action == NEXT_ACTION_VALIDATE \
+    # validate 按验收状态分叉：failed → 回实施面提示（未记录保持现
+    # 有原文）；implement 按裁决分叉：fix-first / rethink → 修复 /
+    # 回分析专模板（无 <task_id> 占位，直接使用）；final_review 按
+    # 裁决分叉：pending → 终审进行中提示（其它裁决保持现有提示）——Q2
+    if action == NEXT_ACTION_IMPLEMENT \
+            and entry.get("review_verdict") == "fix-first":
+        hint = ACTION_HINT_FIX_FIRST_TEMPLATE
+    elif action == NEXT_ACTION_IMPLEMENT \
+            and entry.get("review_verdict") == "rethink":
+        hint = ACTION_HINT_RETHINK_TEMPLATE
+    elif action == NEXT_ACTION_VALIDATE \
             and entry.get("validation_status") == "failed":
         hint = ACTION_HINT_VALIDATE_FAILED_TEMPLATE.replace(
             "<task_id>", task_id)

@@ -116,9 +116,6 @@ CLI_FINISH_OUTCOME_INVALID = (
     "finish: outcome %r is not in the allowed values"
     " (complete, fail, cancel).")
 CLI_FINISH_NOT_READY = "task is not ready to complete: %s"
-CLI_FINISH_OUTCOME_INVALID = (
-    "finish: outcome %r is not in the allowed values"
-    " (complete, fail, cancel).")
 
 CLI_USAGE_STATUS = (
     "status accepts at most one <task_id>"
@@ -298,6 +295,11 @@ TASK_ARM_WAKE_AT_EMPTY = (
 TASK_ARM_MODE_INVALID = (
     "arm_wake: task %s has resume.mode=%r; arming a wake requires "
     "resume.mode \"auto\"")
+TASK_ARM_WAITING_USER = (
+    "arm_wake: task %s is waiting for the user (status "
+    "\"waiting_user\"); automatic wake timers are not armed while "
+    "the task waits — resume it first with `wake <task_id> "
+    "--resume`")
 TASK_WAKE_MODE_INVALID = (
     "record_wake_resumed: task %s has resume.mode=%r; recording a "
     "wake resume requires resume.mode \"auto\"")

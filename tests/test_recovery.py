@@ -10,7 +10,9 @@
       条目恰十五键；多任务按 task_id 排序；损坏 state.json 进
       corrupt 桶；终态任务不出现；
     - next_action：六条分支各有正例（R1 §7 新增 wait）；wait 分支覆
-      盖「最后一次 run 晚于验收」与「有 run 无验收记录」；
+      盖「最后一次 run 晚于验收」与「有 run 无验收记录」；终审面按
+      裁决分流（fix-first / rethink → implement，pending / 无裁决 →
+      final_review，Q2 裁决分流）；
     - last_run_after_validation：无 run → False；有 run 且未验收 →
       True；验收晚于最后一次 run → False；验收后又 launch → True；
       recorded_at 不是合法 ISO → False；
@@ -214,11 +216,43 @@ class TestNextAction(TempRepoCase):
         self.start("rec-round-6f")
         self.launch_at("rec-round-6f", "run-1", T0)
         self.validate_at("rec-round-6f", "passed", T1)
-        self.review_at("rec-round-6f", "fix-first", 0)
+        # ship 但 round(1) != fix_rounds(0)：轮次不一致同样先回终审面
+        # （fix-first / rethink 裁决的 implement 分流见下面两个用例）
+        self.review_at("rec-round-6f", "ship", 1)
         loaded = state.load_state(self.repo, "rec-round-6f")
-        # fix-first：verdict != ship，且 round(0) != fix_rounds(1)
         self.assertEqual(recovery.next_action(loaded),
                          recovery.NEXT_ACTION_FINAL_REVIEW)
+
+    def test_final_review_branch_when_review_pending(self):
+        self.start("rec-pend-8j")
+        self.launch_at("rec-pend-8j", "run-1", T0)
+        self.validate_at("rec-pend-8j", "passed", T1)
+        # pending：终审进行中，仍是终审面（等结果），不回实施面
+        self.review_at("rec-pend-8j", "pending", 0)
+        loaded = state.load_state(self.repo, "rec-pend-8j")
+        self.assertEqual(recovery.next_action(loaded),
+                         recovery.NEXT_ACTION_FINAL_REVIEW)
+
+    def test_implement_branch_when_review_fix_first(self):
+        self.start("rec-fix-9i")
+        self.launch_at("rec-fix-9i", "run-1", T0)
+        self.validate_at("rec-fix-9i", "passed", T1)
+        # fix-first：裁决后回实施面（先写修复块走新工作流），不再指
+        # 向终审面（在未修复代码上重派终审只会多计一轮 fix_rounds）
+        self.review_at("rec-fix-9i", "fix-first", 0)
+        loaded = state.load_state(self.repo, "rec-fix-9i")
+        self.assertEqual(recovery.next_action(loaded),
+                         recovery.NEXT_ACTION_IMPLEMENT)
+
+    def test_implement_branch_when_review_rethink(self):
+        self.start("rec-reth-ak")
+        self.launch_at("rec-reth-ak", "run-1", T0)
+        self.validate_at("rec-reth-ak", "passed", T1)
+        # rethink：裁决后回实施面（重写块规格走新工作流）
+        self.review_at("rec-reth-ak", "rethink", 0)
+        loaded = state.load_state(self.repo, "rec-reth-ak")
+        self.assertEqual(recovery.next_action(loaded),
+                         recovery.NEXT_ACTION_IMPLEMENT)
 
     def test_finish_branch_with_fresh_ship_review(self):
         self.start("rec-finish-7g")
@@ -473,6 +507,40 @@ class TestRender(TempRepoCase):
             "Hint: The final review is in flight: wait for its result, "
             "then record it with review rec-rev-5e <reviewer> <verdict>.",
             text)
+
+    def test_implement_hint_fix_first_verbatim(self):
+        # fix-first 裁决 → implement + 修复面专提示（逐字：模板不带
+        # <task_id> 占位，渲染层直接使用；常量本身与规格文本逐字一致）
+        self.assertEqual(
+            recovery.ACTION_HINT_FIX_FIRST_TEMPLATE,
+            "The final review was fix-first: write the fix blocks, hand "
+            "them to a new workflow, accept again, then dispatch a new "
+            "glm-reviewer.")
+        self.start("rec-hint-fix-bk")
+        self.launch_at("rec-hint-fix-bk", "run-1", T0)
+        self.validate_at("rec-hint-fix-bk", "passed", T1)
+        self.review_at("rec-hint-fix-bk", "fix-first", 0)
+        text = recovery.render_resume_context(
+            recovery.build_recovery_summary(self.repo))
+        self.assertIn("Next action: implement", text)
+        self.assertIn(
+            "Hint: " + recovery.ACTION_HINT_FIX_FIRST_TEMPLATE, text)
+
+    def test_implement_hint_rethink_verbatim(self):
+        # rethink 裁决 → implement + 回分析面专提示（逐字，无占位）
+        self.assertEqual(
+            recovery.ACTION_HINT_RETHINK_TEMPLATE,
+            "The final review was rethink: go back to analysis, write "
+            "new block specs and hand them to a workflow.")
+        self.start("rec-hint-reth-cl")
+        self.launch_at("rec-hint-reth-cl", "run-1", T0)
+        self.validate_at("rec-hint-reth-cl", "passed", T1)
+        self.review_at("rec-hint-reth-cl", "rethink", 0)
+        text = recovery.render_resume_context(
+            recovery.build_recovery_summary(self.repo))
+        self.assertIn("Next action: implement", text)
+        self.assertIn(
+            "Hint: " + recovery.ACTION_HINT_RETHINK_TEMPLATE, text)
 
     def test_finish_hint_substitutes_task_id(self):
         self.start("rec-fin-5e")

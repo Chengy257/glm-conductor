@@ -39,6 +39,9 @@ DEFAULTS = {
     "auto_resume": True,
     "max_resumes": 3,
     "wake_grace_minutes": 5,
+    "skip_peak_hours": True,
+    "peak_days": [1, 2, 3, 4, 5],
+    "peak_windows": [["14:00", "18:00"]],
     "auto_approve_workflow": "all",
     "assure": "standard",
     "final_review": True,
@@ -97,6 +100,21 @@ _ERR_WORKER_MODEL_EMPTY_MODEL = (
 _ERR_WORKER_MODEL_BAD_LEVEL = (
     "worker_model '$' level must be one of %s" % ", ".join(REASONING_LEVELS)
 )
+_ERR_SKIP_PEAK_NOT_BOOL = "skip_peak_hours must be a boolean"
+_ERR_PEAK_DAYS_NOT_LIST = "peak_days must be a non-empty list"
+_ERR_PEAK_DAYS_ITEM = (
+    "peak_days[%d] must be an int in range [1, 7]"
+    " (booleans are not ints)")
+_ERR_PEAK_WINDOWS_NOT_LIST = "peak_windows must be a non-empty list"
+_ERR_PEAK_WINDOWS_ITEM = (
+    "peak_windows[%d] must be a list of exactly two strings")
+_ERR_PEAK_WINDOW_TIME = (
+    "peak_windows[%d][%d] must be an \"HH:MM\" time"
+    " (zero-padded 24-hour clock, 00:00 to 23:59)")
+_ERR_PEAK_WINDOW_ORDER = (
+    "peak_windows[%d] start must be earlier than end"
+    " (windows do not cross midnight; split a midnight-crossing"
+    " window into two)")
 
 
 def _user_config_path_from(environ):
@@ -158,6 +176,22 @@ def _is_plain_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_hhmm(text) -> bool:
+    """text 恰为合法 "HH:MM"（24 小时制、零填充，00:00 到 23:59）→ True。
+
+    零填充逐字符校验（只认 ASCII 数字，绝不接受 "9:00" 这类缺零或
+    "24:00" 的越界时刻）。
+    """
+    if not isinstance(text, str) or len(text) != 5 or text[2] != ":":
+        return False
+    for part, upper in ((text[:2], 23), (text[3:], 59)):
+        if not all(char in "0123456789" for char in part):
+            return False
+        if int(part) > upper:
+            return False
+    return True
+
+
 def validate_config(config) -> "list[str]":
     """校验合并后配置 → 英文错误列表（空列表 = 合法；绝不抛异常）。
 
@@ -165,9 +199,14 @@ def validate_config(config) -> "list[str]":
     final_review 为 bool；auto_approve_workflow ∈ AUTO_APPROVE_MODES
     （布尔值报错）；max_resumes ∈ [0, 20]、wake_grace_minutes ∈
     [0, 120]、max_fix_rounds ∈ [0, 5]（int 且 bool 不算）；assure ∈
-    ASSURE_LEVELS；交叉约束 1：assure == "strict" 时 final_review
-    必须为 True；交叉约束 2：auto_resume 为 True 时 max_resumes
-    必须 >= 1。config 非 dict → ["config must be a JSON object"]。
+    ASSURE_LEVELS；skip_peak_hours 为 bool；peak_days 为非空 list、
+    元素为 [1, 7] 内的 int（bool 不算，ISO 星期：1 是星期一、7 是星
+    期日）；peak_windows 为非空 list、元素为恰含两个 "HH:MM" 字符串
+    的 list（24 小时制、零填充，开始早于结束——窗口不跨午夜，跨午
+    夜的窗口拆成两个表达）；交叉约束 1：assure == "strict" 时
+    final_review 必须为 True；交叉约束 2：auto_resume 为 True 时
+    max_resumes 必须 >= 1。config 非 dict →
+    ["config must be a JSON object"]。
     """
     if not isinstance(config, dict):
         return [_ERR_NOT_OBJECT]
@@ -194,6 +233,29 @@ def validate_config(config) -> "list[str]":
     fix_rounds = config.get("max_fix_rounds")
     if not _is_plain_int(fix_rounds) or not 0 <= fix_rounds <= 5:
         errors.append(_ERR_RANGE % ("max_fix_rounds", 0, 5))
+    peak_days = config.get("peak_days")
+    if not isinstance(peak_days, list) or not peak_days:
+        errors.append(_ERR_PEAK_DAYS_NOT_LIST)
+    else:
+        for index, item in enumerate(peak_days):
+            if not _is_plain_int(item) or not 1 <= item <= 7:
+                errors.append(_ERR_PEAK_DAYS_ITEM % index)
+    peak_windows = config.get("peak_windows")
+    if not isinstance(peak_windows, list) or not peak_windows:
+        errors.append(_ERR_PEAK_WINDOWS_NOT_LIST)
+    else:
+        for index, window in enumerate(peak_windows):
+            if (not isinstance(window, list) or len(window) != 2
+                    or not all(isinstance(side, str) for side in window)):
+                errors.append(_ERR_PEAK_WINDOWS_ITEM % index)
+            elif not _is_hhmm(window[0]):
+                errors.append(_ERR_PEAK_WINDOW_TIME % (index, 0))
+            elif not _is_hhmm(window[1]):
+                errors.append(_ERR_PEAK_WINDOW_TIME % (index, 1))
+            elif window[0] >= window[1]:
+                errors.append(_ERR_PEAK_WINDOW_ORDER % index)
+    if not isinstance(config.get("skip_peak_hours"), bool):
+        errors.append(_ERR_SKIP_PEAK_NOT_BOOL)
     if (config.get("assure") == "strict"
             and config.get("final_review") is not True):
         errors.append(_ERR_CROSS_STRICT)
@@ -223,11 +285,14 @@ def _read_config_object(path):
 def load_config(repo_root, *, environ=None):
     """合并 DEFAULTS ← 用户配置 ← 项目配置 → 校验后的新 dict。
 
-    单文件：不存在 → 跳过；JSON 损坏 / 顶层非对象 → ConfigError
-    （消息含路径）；含未知键 → ConfigError（消息列出未知键、路径与
-    全部合法键名）。合并后 validate_config 非空 → ConfigError（消息
-    为用 "; " 连接的错误列表）。environ 缺省取 os.environ（测试可注
-    入）；返回新 dict，绝不改写 DEFAULTS。
+    缺省值含自动续跑跳高峰三键（skip_peak_hours / peak_days /
+    peak_windows，v3.1 q1 §1.1）：skip_peak_hours 为真时自动续跑的
+    唤醒时刻落在高峰窗口内即推迟到窗口结束 + 宽限分钟。单文件：不
+    存在 → 跳过；JSON 损坏 / 顶层非对象 → ConfigError（消息含路径）；
+    含未知键 → ConfigError（消息列出未知键、路径与全部合法键名）。
+    合并后 validate_config 非空 → ConfigError（消息为用 "; " 连接的
+    错误列表）。environ 缺省取 os.environ（测试可注入）；返回新
+    dict，绝不改写 DEFAULTS。
     """
     env = os.environ if environ is None else environ
     merged = dict(DEFAULTS)

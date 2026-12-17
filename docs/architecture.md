@@ -6,7 +6,7 @@ GLM Conductor 3.0 is a ZCode plugin with three parts: a **skill and two commands
 
 | Step | Who | Command |
 |---|---|---|
-| 1 analyze | main session | reads the code, read-only reconnaissance |
+| 1 analyze | main session, `conductor-scout` | reads the code; the scout for wide read-only investigation |
 | 2 decide | main session | writes the block specs and the block list, `conductor start` |
 | 3 implement | Flash workflow | `conductor compile`, `CreateWorkflow(path)`, `conductor launch` |
 | 4 accept | main session | reads the diff, re-runs the verification, `conductor validate` |
@@ -21,7 +21,7 @@ Conductor owns this semantic loop. ZCode owns execution: workflow runs, subagent
 plugins/glm-conductor/
   skills/conductor/            SKILL.md, references/contracts.md, references/runbook.md
   commands/run.md, status.md   /glm-conductor:run, /glm-conductor:status
-  agents/                      glm-reviewer, visual-implementer, visual-reviewer
+  agents/                      glm-reviewer, conductor-scout
   hooks/hooks.json             SessionStart, Stop, PermissionRequest
   hooks/stop_gate.py           completion guard
   hooks/session_start.py       resume context at session start
@@ -37,9 +37,10 @@ plugins/glm-conductor/
 |---|---|---|
 | `cli.py` | Ten commands: argument parsing, one JSON line, exit codes 0 / 2 / 1 |
 | `config.py` | `DEFAULTS`, the single source of defaults; merges user and project files; validation |
-| `resume.py` | Pure functions of the resume carrier: wake planning, the wake line, the re-arm decision |
+| `resume.py` | Pure functions of the resume carrier: wake planning with peak-hour skipping, the wake line, the re-arm decision |
 | `state.py` | The task schema, the five states, `update_task_state`: a single-lock read-modify-write transaction |
 | `task.py` | Lifecycle operations on top of `state.py`: start, launch, validate, review, wake, finish |
+| `completion.py` | The completion decision of the Stop guard, `evaluate(repo_root, task_id)`, shared with `conductor finish <task> complete` |
 | `journal.py` | Append-only `events.jsonl` with a closed vocabulary of eight events |
 | `recovery.py` | Recovery summary and `next_action` for the session-start hook |
 | `writer_guard.py` | One write reservation per repository |
@@ -100,6 +101,8 @@ For every task with `status == "active"`, in this order; the first failure block
 
 All pass: `task.complete` runs and the turn is allowed.
 
+The decision lives in `runtime.completion.evaluate(repo_root, task_id)`. `hooks/stop_gate.py` is only the process shell (budget, stdin, stderr, fail-open), and `conductor finish <task> complete` calls the same function.
+
 ## Ordering rules in the task layer
 
 - `record_review` requires a validation record, and requires that no run was launched after it: the final review can only happen after all implementation.
@@ -108,7 +111,7 @@ All pass: `task.complete` runs and the turn is allowed.
 
 ## Resume carrier
 
-The host allows one automation per session for its whole lifetime, so a chain of scheduled wakes cannot work. The carrier is a background command. `conductor start` returns `{"action": "background", "delay_seconds", "wake_at", "command": "sleep N; echo '<wake line>'"}`; the main session runs the command in the background and records the background task id with `conductor wake --armed`. A quota stop ends the turn; the host-side process keeps counting; its exit wakes the session. `wake <task>` decides from the task state and the budget; `--resume` counts and returns the next command. The limit: an application restart kills the process. The session-start hook then lists the task, and the main session re-arms from the read-only decision's `rearm`. A timer that fires while the task is in `waiting_user` leads to no resume: `wake` answers `waiting_user` and the main session replies with one line. One that fires during a turn that was not interrupted is answered `resume_candidate`; the main session replies with one line because nothing was interrupted.
+The host allows one automation per session for its whole lifetime, so a chain of scheduled wakes cannot work. The carrier is a background command. `conductor start` returns `{"action": "background", "delay_seconds", "wake_at", "command": "sleep N; echo '<wake line>'"}`; the main session runs the command in the background and records the background task id with `conductor wake --armed`. A quota stop ends the turn; the host-side process keeps counting; its exit wakes the session. `wake <task>` decides from the task state and the budget; `--resume` counts and returns the next command. The limit: an application restart kills the process. The session-start hook then lists the task, and the main session re-arms from the read-only decision's `rearm`. A timer that fires while the task is in `waiting_user` leads to no resume: `wake` answers `waiting_user` and the main session replies with one line. One that fires during a turn that was not interrupted is answered `resume_candidate`; the main session replies with one line because nothing was interrupted. Peak hours: by default the timer never fires from Monday to Friday, 14:00 to 18:00 (UTC+8), when the provider counts usage twice. `plan_wake` moves a wake that would land inside a peak window to the end of that window plus the grace minutes; `skip_peak_hours`, `peak_days` and `peak_windows` configure it. A task in `waiting_user` is never armed.
 
 ## Workflow script
 
@@ -120,4 +123,4 @@ Verified on ZCode 4.2.1: dynamic workflows (`CreateWorkflow` by `path`, `report`
 
 ## Scale
 
-About 10,700 lines of Python in the runtime and hooks, 210 lines of skill text, three agents, two commands, ten CLI commands and about 860 tests.
+The runtime and hooks are about eleven thousand lines of Python. The prompt surface is one skill and its size is bounded by `tests/test_prompt_surface.py`; the agents are `glm-reviewer` and `conductor-scout`. The suite under `tests/` covers every module, the hooks as real processes, and the published files as contracts.

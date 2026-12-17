@@ -164,6 +164,111 @@ class ValidateConfigTests(unittest.TestCase):
                          ["config must be a JSON object"])
 
 
+class PeakKeysTests(unittest.TestCase):
+    """v3.1 q1 §1.1：自动续跑跳高峰三键的缺省值 / 校验 / 可写面。"""
+
+    def test_defaults_values(self):
+        self.assertIs(config.DEFAULTS["skip_peak_hours"], True)
+        self.assertEqual(config.DEFAULTS["peak_days"], [1, 2, 3, 4, 5])
+        self.assertEqual(config.DEFAULTS["peak_windows"],
+                         [["14:00", "18:00"]])
+
+    def test_keys_are_editable(self):
+        # EDITABLE_KEYS 由 DEFAULTS 派生 → config get/set 自然支持
+        for key in ("skip_peak_hours", "peak_days", "peak_windows"):
+            self.assertIn(key, config.EDITABLE_KEYS)
+
+    def test_skip_peak_hours_non_bool_rejected(self):
+        for bad in (1, "true", None, 0):
+            errors = config.validate_config(
+                dict(config.DEFAULTS, skip_peak_hours=bad))
+            self.assertTrue(
+                any("skip_peak_hours" in item for item in errors),
+                repr(bad))
+
+    def test_peak_days_invalid_shapes_rejected(self):
+        cases = [
+            [],                                # 空 list
+            "1,2,3",                           # 非 list
+            [True, 2],                         # bool 冒充 int
+            [0],                               # 星期越界（下）
+            [8],                               # 星期越界（上）
+            ["1"],                             # 元素是字符串
+            [1, "2"],                          # 混入字符串元素
+            None,                              # 非 list
+        ]
+        for bad in cases:
+            errors = config.validate_config(
+                dict(config.DEFAULTS, peak_days=bad))
+            self.assertTrue(
+                any("peak_days" in item for item in errors), repr(bad))
+
+    def test_peak_windows_invalid_shapes_rejected(self):
+        cases = [
+            [],                                  # 空 list
+            "14:00",                             # 非 list
+            ["14:00"],                           # 元素不是 list
+            [["14:00"]],                         # 恰含两个字符串：只有一个
+            [["14:00", "18:00", "20:00"]],       # 三个
+            [["14:00", 18]],                     # 结束不是字符串
+            [["9:00", "18:00"]],                 # 非零填充
+            [["24:00", "25:00"]],                # 越界时刻
+            [["18:00", "14:00"]],                # 结束不晚于开始
+            [["14:00", "14:00"]],                # 相等
+            [["14:00", "18:00"], ["9:00", "12:00"]],  # 第二个非零填充
+            None,                                # 非 list
+        ]
+        for bad in cases:
+            errors = config.validate_config(
+                dict(config.DEFAULTS, peak_windows=bad))
+            self.assertTrue(
+                any("peak_windows" in item for item in errors), repr(bad))
+
+    def test_peak_windows_valid_variants_pass(self):
+        for good_windows in (
+            [["00:00", "23:59"]],
+            [["14:00", "18:00"], ["20:00", "21:00"]],
+            [["09:00", "11:00"]],
+        ):
+            self.assertEqual(config.validate_config(
+                dict(config.DEFAULTS, peak_windows=good_windows)), [])
+        # peak_days 的合法变体（含周末与子集）
+        for good_days in ([6, 7], [1], [1, 2, 3, 4, 5, 6, 7]):
+            self.assertEqual(config.validate_config(
+                dict(config.DEFAULTS, peak_days=good_days)), [])
+
+    def test_load_config_accepts_peak_keys(self):
+        # config set 写入后的项目文件形状可被 load_config 原样读回
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(
+                Path(repo) / ".glm-conductor" / "config.json",
+                {"skip_peak_hours": False, "peak_days": [6, 7],
+                 "peak_windows": [["09:00", "11:00"]]})
+            loaded = config.load_config(repo,
+                                        environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertIs(loaded["skip_peak_hours"], False)
+            self.assertEqual(loaded["peak_days"], [6, 7])
+            self.assertEqual(loaded["peak_windows"], [["09:00", "11:00"]])
+
+    def test_hook_config_keys_match_defaults(self):
+        """钩子面 CONFIG_KEYS 与 config.DEFAULTS 键集同步（q1 §1.1）。
+
+        按文件路径导入钩子模块（只用标准库，零运行时 import）；同一
+        轮的钩子块已把跳高峰三键列进 CONFIG_KEYS，两个块都落地后本
+        断言成立。
+        """
+        import importlib.util
+        hook_path = (Path(__file__).resolve().parents[1]
+                     / "plugins" / "glm-conductor" / "hooks"
+                     / "permission_request_workflow.py")
+        hook_spec = importlib.util.spec_from_file_location(
+            "permission_request_workflow_q1", str(hook_path))
+        hook = importlib.util.module_from_spec(hook_spec)
+        hook_spec.loader.exec_module(hook)
+        self.assertEqual(hook.CONFIG_KEYS, tuple(sorted(config.DEFAULTS)))
+
+
 class SplitWorkerModelTests(unittest.TestCase):
     """split_worker_model 合法 / 非法形态。"""
 

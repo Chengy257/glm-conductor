@@ -44,7 +44,9 @@
              裁决，必须能结束回合去等结果）；change_id 不一致 →
              block（评审已过期——评审后相关文件又有变化）；
            - review.verdict == "ship" 且 change_id 新鲜 → 通过；
-           - 其它（无记录 / fix-first / rethink）→ block；
+           - 其它（无记录 / fix-first / rethink）→ block（理由按裁决
+             分叉：无记录 / 未知裁决用缺失模板，fix-first / rethink
+             各用专模板——不再提示在未修复代码上重派审查者）；
          final_review 为 False 时跳过本步。
       全部通过 → task.complete（completed + 释放写者守卫 + journal
       task_finished 事件）→ allow。这是本模块唯一的写操作。
@@ -155,14 +157,33 @@ NO_RUN_REASON_TEMPLATE = (
     "start the run (`launch %s <run_id>`); once it reports, record "
     "validation (`validate %s passed`) and request completion again.")
 
-# 查 6 失败理由：终审缺失 / 过期（pending 与现算 change_id 不一致走
-# 过期分支——评审后相关文件又有变化，评审已过期）
+# 查 6 失败理由：终审未 ship——无裁决与其它未知裁决用缺失模板；
+# fix-first / rethink 各用专模板（先修复 / 回分析，不再在未修复代
+# 码上重派 glm-reviewer）；pending 与现算 change_id 不一致走下面的
+# 过期分支（评审后相关文件又有变化，评审已过期）
 REVIEW_MISSING_REASON_TEMPLATE = (
     "Completion blocked: task %s has final_review enabled but no "
     "ship review yet (review.verdict=%r).\n"
     "Dispatch glm-reviewer once for the final review and record "
     "the verdict (`review %s <reviewer> <verdict>`), then request "
     "completion.")
+
+# 查 6 失败理由：fix-first 专模板——先写修复块走新工作流、重新验收，
+# 再派新审查者（不再在未修复代码上重派 glm-reviewer）
+FIX_FIRST_REASON_TEMPLATE = (
+    "Completion blocked: the final review returned fix-first for "
+    "task %s.\n"
+    "Write the fix blocks and hand them to a new workflow, accept "
+    "again, then dispatch a new glm-reviewer and record its verdict "
+    "(`review %s <reviewer> <verdict>`).")
+
+# 查 6 失败理由：rethink 专模板——回分析面重写块规格，再验收评审
+RETHINK_REASON_TEMPLATE = (
+    "Completion blocked: the final review returned rethink for "
+    "task %s.\n"
+    "Go back to analysis, write new block specs, hand them to a "
+    "workflow, then accept and review again.")
+
 REVIEW_STALE_REASON_TEMPLATE = (
     "Completion blocked: the review record is stale — "
     "task-relevant files changed again after the review "
@@ -256,7 +277,13 @@ def _validation_stale_reason(task_id, recorded, current) -> str:
 
 
 def _review_missing_reason(task_id, verdict) -> str:
-    """查 6 失败理由（无 ship 分支）：final_review 任务必须有 ship 终审。"""
+    """查 6 失败理由（无 ship 分支）：按裁决分叉——fix-first / rethink
+    各用专模板（先修复 / 回分析，不再在未修复代码上重派审查者）；
+    无裁决与其它未知裁决保持缺失模板（点名当前 verdict）。"""
+    if verdict == "fix-first":
+        return FIX_FIRST_REASON_TEMPLATE % (task_id, task_id)
+    if verdict == "rethink":
+        return RETHINK_REASON_TEMPLATE % task_id
     return REVIEW_MISSING_REASON_TEMPLATE % (task_id, verdict, task_id)
 
 

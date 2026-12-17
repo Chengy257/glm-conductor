@@ -94,6 +94,12 @@ def _carrier_posix(path):
     return pathlib.Path(path).as_posix()
 
 
+def _utc_now():
+    """当前 UTC 时刻（doctor 高峰提示的可注入时钟锚点；测试
+    monkeypatch 本函数即可固定 doctor 看到的当前时刻）。"""
+    return datetime.now(timezone.utc)
+
+
 def _parse_args(command, args, value_flags=(), boolean_flags=(),
                 repeatable=(), usage=""):
     """手写旗标解析（v3 薄壳统一入口；沿用现有手写风格，不引入 argparse）。
@@ -342,7 +348,8 @@ def _cmd_start(args):
     }
     st = task.start_task(repo, task_id, goal, nodes, options)
 
-    # 5) 续跑武装指令（auto 模式才规划唤醒）
+    # 5) 续跑武装指令（auto 模式才规划唤醒；peak 配置随之生效——
+    #    唤醒落在高峰窗口内即推迟到窗口结束 + 宽限分钟）
     if merged["auto_resume"]:
         from runtime.quota import resolver
         now = datetime.now(timezone.utc)
@@ -352,7 +359,8 @@ def _cmd_start(args):
             _carrier_posix(_repo_absolute(repo)),
             _carrier_posix(pathlib.Path(__file__).resolve()),
             now=now, reset_at=reset_at,
-            grace_minutes=merged["wake_grace_minutes"])
+            grace_minutes=merged["wake_grace_minutes"],
+            peak=merged)
     else:
         wake = {"action": "none", "reason": "manual"}
 
@@ -745,7 +753,8 @@ def _cmd_status(args):
 def _cmd_wake(args):
     """wake <task_id> [--resume | --wait | --armed <id> --wake-at <iso>]：
     四种互斥形态——只读判定（无标志；不改动任务状态，但会刷新额度
-    窗口缓存——resolve_window 写 .glm-conductor/quota-cache.json）/
+    窗口缓存——resolve_window 写 .glm-conductor/quota-cache.json；
+    已终结任务 rearm 为 none / terminal）/
     置 waiting_user（--wait；计时中的载体一并清理并输出 stop 指令，
     R1 §3）/ 统一继续入口（--resume；waiting_user 的「继续」不消耗
     自动预算、配置先于一切写盘，active 的 auto 任务预算用完时停泊进
@@ -854,7 +863,8 @@ def _cmd_wake(args):
             _carrier_posix(_repo_absolute(repo)),
             _carrier_posix(pathlib.Path(__file__).resolve()),
             now=now, reset_at=reset_at,
-            grace_minutes=cfg["wake_grace_minutes"])
+            grace_minutes=cfg["wake_grace_minutes"],
+            peak=cfg)
         _emit({
             "task_id": task_id,
             "action": "resume",
@@ -868,18 +878,18 @@ def _cmd_wake(args):
     # 形态 1：无标志（只读判定：不改动任务状态；会刷新额度窗口缓存
     # ——它调用 resolve_window，后者会写 .glm-conductor/quota-cache.
     # json）。rearm 键供应用重启后丢失后台睡眠的新会话重新武装载体：
-    # mode == "auto" 且 count < max 时是 arm_instruction 的结果
-    # （reset_at 经 resolve_window 获取，其余参数同 --resume），否则
-    # none / manual 或 none / budget_exhausted。
+    # decide 判为 resume_candidate 时是 arm_instruction 的结果
+    # （reset_at 经 resolve_window 获取，其余参数同 --resume）；
+    # waiting_user 任务不给计时器（v3.1 q1 §2），已终结任务给
+    # none / terminal，其余情况输出 none / manual 或
+    # none / budget_exhausted。
     st = state.load_state(repo, task_id)
     if st is None:
         raise ValueError(messages.CLI_TASK_MISSING % (task_id, repo))
     action = resume.decide(st.get("status"), st.get("resume"))
     block = st.get("resume") if isinstance(st.get("resume"), dict) else {}
     mode = block.get("mode")
-    count = block.get("count", 0)
-    mx = block.get("max", 0)
-    if mode == "auto" and count < mx:
+    if action == resume.ACTION_RESUME_CANDIDATE:
         cfg = config.load_config(repo)
         from runtime.quota import resolver
         now = datetime.now(timezone.utc)
@@ -889,11 +899,18 @@ def _cmd_wake(args):
             _carrier_posix(_repo_absolute(repo)),
             _carrier_posix(pathlib.Path(__file__).resolve()),
             now=now, reset_at=reset_at,
-            grace_minutes=cfg["wake_grace_minutes"])
+            grace_minutes=cfg["wake_grace_minutes"],
+            peak=cfg)
     else:
         rearm = {"action": "none",
-                 "reason": ("manual" if mode != "auto"
-                            else "budget_exhausted")}
+                 "reason": ("waiting_user"
+                            if action == resume.ACTION_WAITING_USER
+                            else ("terminal"
+                                  if action == resume.ACTION_NOOP
+                                  and st.get("status")
+                                  in state.TERMINAL_STATUSES
+                                  else ("manual" if mode != "auto"
+                                        else "budget_exhausted")))}
     _emit({
         "task_id": task_id,
         "action": action,
@@ -1075,8 +1092,9 @@ def _collect_agent_overrides():
 
 
 def _cmd_doctor(args):
-    """doctor：只读诊断（自身成功时恒退出 0；任一检查 fail → 顶层
-    "ok": false）。"""
+    """doctor：不改动任务状态；会刷新额度窗口缓存
+    （.glm-conductor/quota-cache.json）（自身成功时恒退出 0；任一检
+    查 fail → 顶层 "ok": false）。"""
     positions, flags, _multi = _parse_args(
         "doctor", args, value_flags=("--repo",),
         usage=messages.CLI_USAGE_DOCTOR)
@@ -1196,18 +1214,27 @@ def _cmd_doctor(args):
                % (holder.get("task_id"),
                   holder.get("workflow_run_id")))
 
-    # quota：resolve_window 结果原样放入顶层 "quota"（信息性检查）
+    # quota：resolve_window 结果原样放入顶层 "quota"（信息性检查）；
+    # skip_peak_hours 为真且当前时刻落在高峰窗口内时，detail 末尾追
+    # 加高峰提示（v3.1 q1 §1.3；结束时刻按 UTC+8 显示）
     from runtime.quota import resolver
     window = resolver.resolve_window(repo)
     if window.get("status") in (None, "UNKNOWN"):
-        _check("quota", "warn",
-               "quota window status %r (source %r)"
-               % (window.get("status"), window.get("source")))
+        quota_status = "warn"
+        quota_detail = ("quota window status %r (source %r)"
+                        % (window.get("status"), window.get("source")))
     else:
-        _check("quota", "ok",
-               "quota window status %r (remaining_percent %r)"
-               % (window.get("status"),
-                  window.get("remaining_percent")))
+        quota_status = "ok"
+        quota_detail = ("quota window status %r (remaining_percent %r)"
+                        % (window.get("status"),
+                           window.get("remaining_percent")))
+    if cfg is not None and cfg.get("skip_peak_hours"):
+        peak_end = resume.peak_end(
+            _utc_now(), cfg.get("peak_days"), cfg.get("peak_windows"))
+        if peak_end is not None:
+            quota_detail += ("; peak hours until %s (UTC+8), automatic"
+                             " resumes wait" % peak_end.strftime("%H:%M"))
+    _check("quota", quota_status, quota_detail)
 
     # agent_overrides + 条件性 reviewer_override warn
     overrides = _collect_agent_overrides()

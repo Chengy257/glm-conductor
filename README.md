@@ -2,7 +2,7 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-![Version](https://img.shields.io/badge/version-3.0.0-blue.svg)
+![Version](https://img.shields.io/badge/version-3.1.0-blue.svg)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![ZCode Plugin](https://img.shields.io/badge/ZCode-plugin-green.svg)
 ![Python](https://img.shields.io/badge/python-3.7%2B-blue.svg)
@@ -44,10 +44,11 @@ In the examples below, `conductor` stands for `python3 <plugin>/runtime/cli.py`.
 
 - **One loop, no routing.** No launch interview and no route matrix: every change follows the same six steps. The only knob is assurance. `standard` (default) delivers in batches; `strict` specifies every block before any implementation and always runs the final review.
 - **Review once.** `glm-reviewer` runs a single final review after the last block lands and you have accepted. The CLI rejects a review record while implementation is still in flight, and caps fix rounds at two.
-- **Deterministic completion guard.** When the main session ends a turn, a Stop hook checks every active task: the repository write reservation, the block ownership, whether the acceptance record still matches the current change, and the final review. All pass: the task is completed automatically. Anything missing: the turn is blocked with one reason.
-- **Resume across quota stops.** `conductor start` arms a background timer for the next quota reset. When the 5-hour cap cuts the session, the timer wakes it and the task resumes from repository facts, up to `max_resumes` (default 3) times.
+- **Deterministic completion guard.** When the main session ends a turn, a Stop hook checks every active task: the repository write reservation, at least one workflow run, the block ownership, whether the acceptance record still matches the current change, and the final review. All pass: the task is completed automatically. Anything missing: the turn is blocked with one reason.
+- **Resume across quota stops.** `conductor start` arms a background timer for the next quota reset. When the 5-hour cap cuts the session, the timer wakes it and the task resumes from repository facts, up to `max_resumes` (default 3) times. The timer does not fire inside a peak window (by default Monday to Friday, 14:00 to 18:00 UTC+8, when the provider counts usage twice): a resume that would land there waits until the window ends.
 - **Confirmation-free workflow submission.** One repository setting, `auto_approve_workflow` (`all` by default), lets the workflow start without an approval card. The task card lists every gate command before the run starts.
 - **Cost by default, override when needed.** Workers run on `GLM-5.3-Flash` at the `max` reasoning level. `--model <provider/model[$level]>` or `conductor config set worker_model ...` picks any model your ZCode account can address.
+- **A cheap scout for wide reads.** During analysis the main session can hand one bounded question to `conductor-scout`, a read-only `GLM-5.3-Flash` agent that answers with `file:line` citations, writes nothing and runs no command.
 - **Zero third-party dependencies.** Python 3.7+ standard library only, hardened for Windows and POSIX.
 
 ---
@@ -94,6 +95,9 @@ Defaults live in the plugin. Override them per user (`~/.glm-conductor/config.js
 | `auto_resume` | `true` | Arm a resume timer when a task starts |
 | `max_resumes` | `3` | Automatic resumes per task; a manual continue never counts |
 | `wake_grace_minutes` | `5` | Minutes after the quota reset before the timer fires |
+| `skip_peak_hours` | `true` | Never fire the resume timer inside a peak window; wait until it ends |
+| `peak_days` | `[1, 2, 3, 4, 5]` | Days of the peak windows, 1 for Monday to 7 for Sunday |
+| `peak_windows` | `[["14:00", "18:00"]]` | Peak windows in UTC+8, each `["HH:MM", "HH:MM"]` inside one day |
 | `auto_approve_workflow` | `all` | `all` (in-repository script files, inline and saved submissions), `path` (in-repository script files only) or `off` |
 | `assure` | `standard` | `standard` or `strict` |
 | `final_review` | `true` | Run one `glm-reviewer` review per task |
@@ -114,7 +118,7 @@ Defaults live in the plugin. Override them per user (`~/.glm-conductor/config.js
 | `status [<task>]` | Tasks, write reservation, effective configuration |
 | `wake <task> [--resume\|--wait\|--armed <id> --wake-at <iso>]` | Resume decision and accounting |
 | `config <get\|set\|list> [--user]` | Read or change the defaults |
-| `doctor` | Interpreter, hooks, configuration, quota window, model overrides |
+| `doctor` | Interpreter, hooks, configuration, quota window, peak window, model overrides |
 
 ## Safety
 
@@ -125,6 +129,7 @@ With `auto_approve_workflow` set to `all`, workflow scripts and the gate command
 - [Architecture](./docs/architecture.md): modules, task state, the guard, the resume carrier.
 - [Troubleshooting](./docs/troubleshooting.md): blocked turns, stale reservations, paused workflows, quota stops.
 - [Decision record](./docs/decisions/ADR-001-v3-scope.md): why v3.0 removed the routing system.
+- [Decision record](./docs/decisions/ADR-002-v3.1-roles-and-peak.md): why 3.1 retired the visual roles, restored the scout and skips peak hours.
 - [Changelog](./CHANGELOG.md). The v2 documentation and history live on the `archive/v2-docs` branch.
 
 ## Development
