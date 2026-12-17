@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""GLM Conductor v2 ownership 路径所有权匹配层（v2 工作块 B2.1）。
+"""GLM Conductor v3.2 ownership 路径所有权层。
 
 职责：
-    Ownership Gate Layer A（Stop 完成门）的两个确定性输入来源：
-      - 匹配语义：把 state.json ownership.files 声明的路径模式编译为
-        正则并判定某路径是否被覆盖；classify_paths() 把 diff 实际改动
-        文件分为 owned_hits / out_of_scope 两桶，供「touched ⊆ owned?」
-        判定使用（未命中即 block 完成门）；
-      - touched 清单：git_touched_files() 列出当前 git 工作区全部改动
-        文件（仓库相对路径、正斜杠），作为「实际改动文件」的来源。
+    三个确定性函数面：
+      - 匹配语义：把任务 blocks 声明的路径模式编译为正则并判定某路径
+        是否被覆盖；classify_paths() 把实际改动路径分为 owned_hits /
+        out_of_scope 两桶，供「实际改动 ⊆ ownership 并集」判定使用；
+        scope_report() 把一次交付观测的事实清单按所有权分为 in_scope
+        / out_of_scope / pre_existing 三桶（既有改动豁免口径）；
+      - touched 清单：git_touched_files() 由 delivery.observe 的事实
+        记录派生当前全部改动路径（仓库相对路径、正斜杠、去重排序）；
+      - 预算与观测共享：git 子进程预算与观测共享的单一实现在
+        runtime.delivery，本模块原名再导出，现有消费者不受影响。
 
-三种声明形式（v2.0 设计，已蒸馏入 docs/architecture.md）：
+三种声明形式：
       - exact file:       "src/auth.ts"    只匹配该文件自身；
       - directory prefix: "src/auth/**"    匹配目录自身与全部后代
                           （零段语义使 "src/auth" 自身也命中，目录前缀
@@ -28,115 +31,46 @@
 拒绝隐式扩张：
     任何超出声明模式的路径都不算 owned——匹配只做「路径是否命中某条
     声明」，绝不做目录展开或猜测式放宽；未命中即 out_of_scope，
-    Layer A 据此拦截完成门（touched ⊆ owned? no → BLOCK）。
+    完成守卫据此拦截完成门。
 
-v2.4 Phase 1 追加（P1-C 编译期阶段规划）：
-    plan_stages() 把已校验静态节点（runtime.work_unit / 
+编译期阶段规划：
+    plan_stages() 把已校验静态节点（runtime.work_unit /
     runtime.dependency）规划为 ownership 两两不相交的并行阶段；
     scopes_overlap() 判定两个 scope 的路径语言是否相交（完备判定，
     两端都可用 glob）；OwnershipConflictError 报告歧义 / 非法模式。
-    既有路径语义函数原样保留（Stop 完成门依赖不变）；
-    plan_stages 对 runtime.work_unit / runtime.dependency 采用函数内
-    懒导入，保持既有导入区不动。
+    既有路径语义函数签名与行为不变；plan_stages 对 runtime.work_unit
+    / runtime.dependency 采用函数内懒导入。
 
 依赖：
-    仅 Python 3 标准库（re / subprocess），零第三方依赖，
-    `python3 -S` 可运行。风格对齐 runtime/state.py / runtime/journal.py。
-
-来源：
-    v2.0 设计（已蒸馏入 docs/architecture.md：ownership path rules）
-    + v2 升级计划工作块 B2.1。
+    仅 Python 3 标准库（re）+ runtime.delivery（预算 / 共享单一实现
+    的原名再导出面），零第三方依赖，`python3 -S` 可运行。风格对齐
+    runtime/state.py / runtime/journal.py。
 """
 
-import os
 import re
-import subprocess
-import time
+
+from runtime import delivery
+from runtime.delivery import (
+    DeliveryError,
+    DEFAULT_GIT_TIMEOUT_SECONDS as DEFAULT_GIT_TIMEOUT_SECONDS,
+    GIT_TIMEOUT_ENV_VAR as GIT_TIMEOUT_ENV_VAR,
+    begin_status_sharing as begin_status_sharing,
+    clear_git_deadline as clear_git_deadline,
+    effective_git_timeout as effective_git_timeout,
+    end_status_sharing as end_status_sharing,
+    get_git_timeout as get_git_timeout,
+    set_git_deadline as set_git_deadline,
+)
 
 
 class OwnershipError(Exception):
-    """ownership 匹配层的结构性错误（非法模式、git 调用失败等）。"""
+    """ownership 层的结构性错误（非法模式、git 交付观测失败等）。"""
 
 
-# 默认 git 子进程超时（秒）；可由环境变量 GLM_CONDUCTOR_GIT_TIMEOUT 覆盖（范围 1.0~30.0 秒）
-DEFAULT_GIT_TIMEOUT_SECONDS = 3.0
-GIT_TIMEOUT_ENV_VAR = "GLM_CONDUCTOR_GIT_TIMEOUT"
-
-
-def get_git_timeout() -> float:
-    """获取 git 子进程超时（秒）。默认 3.0s；支持环境变量覆盖（1.0~30.0s）。"""
-    raw = os.environ.get(GIT_TIMEOUT_ENV_VAR)
-    if raw is not None and raw.strip() != "":
-        try:
-            val = float(raw)
-            if 1.0 <= val <= 30.0:
-                return val
-        except (ValueError, TypeError):
-            pass
-    return DEFAULT_GIT_TIMEOUT_SECONDS
-
-
-# —— 共享单调截止期与 status 观测共享（Stop 完成守卫 opt-in，v2.6.0 Phase C WP-R3） ——
-#
-# Stop 完成守卫（hooks/stop_gate.py）在本进程内注册共享单调截止期后，
-# 单次 git 子进程超时 = min(env 配置值, 距截止期剩余总预算)——env 调大
-# 也绝不击穿钩子 timeoutMs=5000 总预算。同一守卫回合内同仓库根复用
-# 同一次 git status 输出（拒绝 3s+3s+3s 串行叠加）；回合结束即注销。
-# 未注册 / 未开启（CLI / 直接调用）时行为与历史完全一致。
-
-_DEADLINE = None  # time.monotonic 绝对值或 None（未注册）
-_STATUS_SHARING = False  # 守卫回合内的 status 共享开关
-_SHARED_STATUS = {}  # normcase 绝对仓库根 -> git status --porcelain -z 原始输出
-
-
-def set_git_deadline(deadline) -> None:
-    """注册共享单调截止期（time.monotonic 绝对值；None 注销）。
-
-    仅 Stop 完成守卫进程调用：注册后 git_touched_files 的单次 git
-    超时被 effective_git_timeout() 钳制在剩余总预算内；预算耗尽时不
-    发起子进程、直接抛 OwnershipError（结构性错误，走调用方降级路径）。
-    """
-    global _DEADLINE
-    _DEADLINE = deadline
-
-
-def clear_git_deadline() -> None:
-    """注销共享单调截止期（等价 set_git_deadline(None)；幂等）。"""
-    set_git_deadline(None)
-
-
-def effective_git_timeout() -> float:
-    """单次 git 子进程超时（秒）= min(env 配置值, 距共享截止期剩余预算)。
-
-    未注册截止期时恒等于 get_git_timeout()；已注册且剩余预算更小时
-    取剩余预算——绝不因 env 调大而击穿守卫总预算。返回值可能 ≤0
-    （预算已尽），调用方必须先于 spawn 拒绝。
-    """
-    timeout = get_git_timeout()
-    if _DEADLINE is not None:
-        remaining = _DEADLINE - time.monotonic()
-        if remaining < timeout:
-            timeout = remaining
-    return timeout
-
-
-def begin_status_sharing() -> None:
-    """开启 status 观测共享（Stop 完成守卫回合入口；幂等）。
-
-    开启后同一仓库根的首次 git_touched_files 调用发起真实 git status
-    并缓存原始输出，其后同根调用直接解析缓存（同一观测瞬点，安全
-    复用——求值全程在同一守卫回合内完成）；仅钩子进程开启，CLI /
-    直接调用方零影响。
-    """
-    global _STATUS_SHARING
-    _STATUS_SHARING = True
-
-
-def end_status_sharing() -> None:
-    """关闭并丢弃 status 观测共享（守卫回合 finally 注销；幂等）。"""
-    global _STATUS_SHARING
-    _STATUS_SHARING = False
-    _SHARED_STATUS.clear()
+# git 子进程预算与观测共享的单一实现见 runtime.delivery；其中八个预
+# 算 / 共享名字为原名再导出面，现有消费者（hooks/stop_gate.py、
+# runtime/completion.py、runtime/task.py）继续从 runtime.ownership
+# 导入即可（导入面不变）；DeliveryError 供 git_touched_files 包装转换。
 
 
 # "**" 段的主体占位：零或多段（跨 "/" 的任意段序列，含空串）
@@ -290,115 +224,98 @@ def classify_paths(paths, owned_patterns) -> tuple:
     return (owned_hits, out_of_scope)
 
 
-# —— git touched 清单 ——
+# —— git touched 清单（由 delivery.observe 的事实记录派生） ——
 
 def git_touched_files(repo_root) -> "list[str]":
-    """列出当前 git 工作区全部改动文件（仓库相对路径、正斜杠）。
+    """列出当前全部改动路径（仓库相对路径、正斜杠、去重排序）。
 
-    命令（逐字）：git -c core.quotepath=false status --porcelain=v1 -z -uall
-      - cwd=repo_root；-z 以 NUL 分隔，规避文件名空格/引号问题；
-      - -uall 把未跟踪目录展开到文件级；
-      - core.quotepath=false 保证非 ASCII 文件名原样输出。
+    由 delivery.observe(repo_root) 的一次只读交付观测派生：committed
+    / index / worktree / untracked 四层事实的路径并集，含 rename /
+    copy 的源路径（orig_path），剔除 `.glm-conductor/`（目录自身与
+    其下路径；编排器自身账本，否则创建 state.json 本身就会被判越
+    界——自指拦截）。sharing 开启时复用同一次观测（缓存见
+    runtime.delivery）。
 
-    解析（porcelain v1 -z 格式）：
-      - 按 "\\0" 切分；每条目前两字符为 XY 状态码、第三字符为空格、
-        其余为路径；条目为空串跳过；异常格式条目容错跳过；
-      - X 或 Y 为 R 或 C（rename/copy）时，紧跟的下一段是原路径
-        （-z 格式下 origPath 作为独立 NUL 段跟在该条目之后）——
-        原路径与新路径都计入 touched；
-      - 返回顺序保持 git 输出顺序。
-
-    运行时状态目录豁免：
-      - `.glm-conductor/` 前缀的路径一律剔除（state.json / events.jsonl /
-        checkpoint 等编排器自身账本）。Layer A 校验的是「用户仓库的实际
-        改动 ⊆ 声明 ownership」，编排器运行时状态不属于用户仓库改动——
-        否则创建 state.json 本身就会被判越界（自指拦截）。该目录按
-        continuity 契约本就应写入 .git/info/exclude 本地排除，此处豁免
-        保证未排除时完成门同样正确。
-
-    失败：git 可执行不存在 / 返回非零（非 git 仓库等）/ 超时 → 抛
-    OwnershipError（消息含 returncode 与 stderr 摘要）。
-    单次子进程超时 = min(GLM_CONDUCTOR_GIT_TIMEOUT 配置值（默认 3.0
-    秒，范围 1.0~30.0）, 距 Stop 完成守卫共享单调截止期的剩余总预算)
-    （本模块 set_git_deadline 注册）：env 调大也绝不击穿钩子
-    timeoutMs=5000 总额；git 挂起时 OwnershipError 先于宿主整进程击杀
-    触发（钩子内 fail-open + ENFORCEMENT DEGRADED 报告），而不是被
-    运行时整进程击杀（那样降级不可见）；预算已耗尽则不发起子进程、
-    直接抛 OwnershipError（无界重试不存在）。守卫回合内同仓库根复用
-    同一次 status 输出（begin_status_sharing opt-in；CLI / 直接调用
-    不受影响）。
+    失败：delivery 观测的任何 DeliveryError（非 git 目录、未合并冲
+    突、脏子模块、git 失败 / 超时、预算耗尽）包装为 OwnershipError
+    上抛（消息原样保留，消费方降级路径不变）。
     """
-    if _STATUS_SHARING:
-        cache_key = os.path.normcase(os.path.abspath(str(repo_root)))
-        cached = _SHARED_STATUS.get(cache_key)
-        if cached is not None:
-            return _parse_porcelain_z(cached)
-    command = [
-        "git", "-c", "core.quotepath=false",
-        "status", "--porcelain=v1", "-z", "-uall",
-    ]
-    timeout = effective_git_timeout()
-    if timeout <= 0:
-        raise OwnershipError(
-            "git observation budget exhausted (shared Stop completion-gate"
-            " deadline has passed); skipping status (repo=%s)"
-            % (repo_root,))
     try:
-        proc = subprocess.run(
-            command, cwd=str(repo_root),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-    except FileNotFoundError as exc:
-        raise OwnershipError(
-            "git call failed: git executable not found (%s)" % exc) from exc
-    except subprocess.TimeoutExpired as exc:
-        raise OwnershipError(
-            "git call failed: status timed out (>%.1f s, repo=%s; if the"
-            " repository is very large or has many dirty files, adjust the"
-            " threshold via the GLM_CONDUCTOR_GIT_TIMEOUT environment"
-            " variable)"
-            % (timeout, repo_root)) from exc
-    if proc.returncode != 0:
-        stderr_summary = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise OwnershipError(
-            "git call failed: status returned returncode=%d (repo=%s);"
-            " stderr: %s"
-            % (proc.returncode, repo_root, stderr_summary[:200]))
-    stdout_text = proc.stdout.decode("utf-8", errors="replace")
-    if _STATUS_SHARING:
-        _SHARED_STATUS[cache_key] = stdout_text
-    return _parse_porcelain_z(stdout_text)
+        observation = delivery.observe(repo_root)
+    except DeliveryError as exc:
+        raise OwnershipError(str(exc)) from exc
+    touched = set()
+    for fact in observation["facts"]:
+        for path in (fact["path"], fact["orig_path"]):
+            if path is None:
+                continue
+            if path == ".glm-conductor" or path.startswith(".glm-conductor/"):
+                continue
+            touched.add(path)
+    return sorted(touched)
 
 
-def _parse_porcelain_z(text: str) -> "list[str]":
-    """解析 git status --porcelain=v1 -z 输出，返回 touched 路径列表。
+# —— scope_report：事实清单按所有权分桶（既有改动豁免） ——
 
-    rename/copy 条目（X 或 Y 为 R/C）后面紧跟一个独立的 NUL 段存放
-    原路径，原路径与新路径都计入。`.glm-conductor/` 前缀路径剔除
-    （运行时状态目录豁免，见 git_touched_files docstring）。
+# 事实记录的十二键（合同 2.3 形状；豁免比较与排序的规范键序）
+_FACT_KEYS = ("path", "layer", "status", "orig_path", "head_mode", "head_oid",
+              "index_mode", "index_oid", "worktree_mode", "worktree_oid",
+              "type", "target")
+
+
+def _fact_key(record) -> tuple:
+    """事实记录的规范比较键（十二键按固定顺序取值元组）。"""
+    return tuple(record[key] for key in _FACT_KEYS)
+
+
+def _same_records(list_a, list_b) -> bool:
+    """两组事实记录的清单相等（多重集口径：排序后逐条 dict 相等）。"""
+    return sorted(list_a, key=_fact_key) == sorted(list_b, key=_fact_key)
+
+
+def scope_report(facts, scopes, dirty_at_start):
+    """把交付观测事实按所有权分为三桶（元素为路径字符串，去重排序）：
+      {"in_scope": [...], "out_of_scope": [...], "pre_existing": [...]}
+
+    既有改动豁免：某路径当前的全部 index / worktree / untracked 层记
+    录与 dirty_at_start 里该路径的记录完全相同（清单相等）、且该路径
+    没有 committed 层记录 → pre_existing，不进另两桶；committed 层记
+    录永不豁免。其余路径（含 R / C 的 orig_path）被任一 ownership 模
+    式命中 → in_scope，否则 out_of_scope。
     """
-    touched = []
-    entries = text.split("\0")
-    index = 0
-    while index < len(entries):
-        entry = entries[index]
-        index += 1
-        if entry == "":
+    dirty_by_path = {}
+    for record in dirty_at_start:
+        dirty_by_path.setdefault(record["path"], []).append(record)
+    current_by_path = {}
+    for fact in facts:
+        current_by_path.setdefault(fact["path"], []).append(fact)
+    in_scope = set()
+    out_of_scope = set()
+    pre_existing = set()
+    for path, records in current_by_path.items():
+        committed = [r for r in records if r["layer"] == "committed"]
+        others = [r for r in records if r["layer"] != "committed"]
+        if committed:
+            # committed 层记录永不豁免
+            pass
+        elif others and _same_records(others, dirty_by_path.get(path, [])):
+            # 既有改动豁免：当前全部非 committed 记录与起始快照全等
+            pre_existing.add(path)
             continue
-        # 正常条目：XY + 空格 + 路径（至少 4 字符）；异常格式容错跳过
-        if len(entry) < 4 or entry[2] != " ":
-            continue
-        paths = [entry[3:]]
-        status_x, status_y = entry[0], entry[1]
-        if status_x in ("R", "C") or status_y in ("R", "C"):
-            if index < len(entries):
-                origin = entries[index]
-                index += 1
-                if origin != "":
-                    paths.append(origin)
-        for path in paths:
-            if not (path == ".glm-conductor" or path.startswith(".glm-conductor/")):
-                touched.append(path)
-    return touched
+        candidates = set([path])
+        for record in records:
+            if record["orig_path"]:
+                candidates.add(record["orig_path"])
+        for candidate in candidates:
+            if match_path(candidate, scopes):
+                in_scope.add(candidate)
+            else:
+                out_of_scope.add(candidate)
+    return {
+        "in_scope": sorted(in_scope),
+        "out_of_scope": sorted(out_of_scope),
+        "pre_existing": sorted(pre_existing),
+    }
 
 
 # —— v2.4 编译期阶段规划（Phase 1 工作包 P1-C；本节纯追加，上方语义不动） ——

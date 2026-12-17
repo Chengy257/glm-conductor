@@ -1,0 +1,528 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""runtime.delivery 单元测试（v3.2 交付身份观测）。
+
+运行：
+    cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_delivery -v
+
+覆盖（规格逐项）：干净仓库 / committed 层（base_head 给出与否）/
+同文件 unstaged→staged→再修改的分层对象号 / untracked 与 .gitignore /
+worktree 删除 / mode 变化（POSIX）/ 符号链接 / detached 与 unborn /
+compare（observed_at 忽略）/ 未合并冲突阻塞 / `.glm-conductor/` 豁
+免 / 只读性（.git/objects 文件数不变）/ 观测共享（两次 observe 恰
+一次子进程）。
+
+全部离线：git fixture 在 tempfile.TemporaryDirectory 内（git init +
+config + 初始提交，subprocess 调 git），绝不触碰仓库内真实账本；
+OS / 文件原语零 mock（共享用例仅包一层计数包装）。环境无 git 可执
+行时 git fixture 用例自动 skipTest（CI 有 git，正常执行）。
+"""
+
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
+from runtime import delivery
+
+# 事实记录的十二键（合同形状：每条记录恰含这些键）
+FACT_KEYS = ("path", "layer", "status", "orig_path", "head_mode", "head_oid",
+             "index_mode", "index_oid", "worktree_mode", "worktree_oid",
+             "type", "target")
+
+
+def run_git(repo, *args):
+    """在 fixture 仓库里执行 git 子命令（测试装置专用，失败即断言错误）。"""
+    proc = subprocess.run(
+        ["git"] + list(args), cwd=str(repo),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        raise AssertionError(
+            "git fixture %s failed (returncode=%d): %s"
+            % (" ".join(args), proc.returncode,
+               proc.stderr.decode("utf-8", errors="replace")))
+    return proc.stdout.decode("utf-8", errors="replace")
+
+
+class TempDirCase(unittest.TestCase):
+    """提供临时目录 self.repo 与 Windows 安全清理的测试基类。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._force_cleanup)
+        self.repo = Path(self._tmp.name)
+
+    def _force_cleanup(self):
+        """解除 git 只读对象后清理临时目录（Windows 只读位会导致
+        TemporaryDirectory.cleanup() PermissionError）。"""
+        git_dir = os.path.join(self._tmp.name, ".git")
+        if os.path.isdir(git_dir):
+            for dirpath, _dirnames, filenames in os.walk(git_dir):
+                for name in filenames:
+                    try:
+                        os.chmod(os.path.join(dirpath, name), stat.S_IWRITE)
+                    except OSError:
+                        pass
+        self._tmp.cleanup()
+
+    def write(self, rel, data):
+        """写入仓库相对路径文件（bytes 内容），父目录自动创建。"""
+        target = self.repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+    def facts_of(self, observation):
+        return dict(((fact["path"], fact["layer"]), fact)
+                    for fact in observation["facts"])
+
+
+# —— git 仓库 fixture：init + 配置 + 初始提交（含 base.txt） ——
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class GitRepoFixture(TempDirCase):
+    """git init + 身份配置 + core.autocrlf=false + 初始提交（含 base.txt）。"""
+
+    def setUp(self):
+        TempDirCase.setUp(self)
+        run_git(self.repo, "init")
+        for key, value in (("user.email", "delivery@example.com"),
+                           ("user.name", "Delivery Gate"),
+                           ("core.autocrlf", "false")):
+            run_git(self.repo, "config", key, value)
+        self.write("base.txt", b"base content\n")
+        run_git(self.repo, "add", ".")
+        run_git(self.repo, "commit", "-m", "init")
+
+    def head(self):
+        """当前 HEAD 修订号（测试装置自取，不经被测模块）。"""
+        return run_git(self.repo, "rev-parse", "HEAD").strip()
+
+    def blob(self, rel):
+        """工作区文件的对象号（测试装置自取：git hash-object，无 -w）。"""
+        proc = subprocess.run(
+            ["git", "hash-object", str(self.repo / rel)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if proc.returncode != 0:
+            raise AssertionError("fixture hash-object failed")
+        return proc.stdout.decode("utf-8", errors="replace").strip()
+
+    def facts_of(self, observation):
+        """按 (path, layer) 取 facts 里的记录。"""
+        return dict(((fact["path"], fact["layer"]), fact)
+                    for fact in observation["facts"])
+
+
+# —— 1. 干净仓库：facts 为空，head / branch 有值 ——
+
+class TestCleanRepo(GitRepoFixture):
+
+    def test_clean_repo_empty_facts_with_head_and_branch(self):
+        observation = delivery.observe(self.repo)
+        self.assertEqual(observation["facts"], [])
+        self.assertTrue(observation["head"])
+        self.assertTrue(observation["branch"])
+        self.assertTrue(observation["observed_at"])
+        # 每条事实记录恰含十二键（空清单时以装置记录校验形状口径，
+        # 有事实的用例逐条断言）
+        for record in observation["facts"]:
+            self.assertEqual(tuple(sorted(record.keys())),
+                             tuple(sorted(FACT_KEYS)))
+
+    def test_fact_records_have_exactly_twelve_keys(self):
+        self.write("a.txt", b"a\n")
+        observation = delivery.observe(self.repo)
+        self.assertEqual(len(observation["facts"]), 1)
+        record = observation["facts"][0]
+        self.assertEqual(tuple(sorted(record.keys())),
+                         tuple(sorted(FACT_KEYS)))
+        self.assertEqual(record["path"], "a.txt")
+        self.assertEqual(record["layer"], "untracked")
+        self.assertEqual(record["status"], "?")
+
+    def test_sorting_by_path_then_layer(self):
+        # 同路径多层记录相邻；不同路径按 path 排序（layer 字典序）
+        self.write("a.txt", b"v1\n")
+        run_git(self.repo, "add", "a.txt")
+        self.write("a.txt", b"v2\n")
+        self.write("z.txt", b"z\n")
+        observation = delivery.observe(self.repo)
+        self.assertEqual(
+            [(f["path"], f["layer"]) for f in observation["facts"]],
+            [("a.txt", "index"), ("a.txt", "worktree"),
+             ("z.txt", "untracked")])
+
+
+
+# —— 2. committed 层：base_head 给出时四种变化各成记录；不给出时无 committed 记录 ——
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class TestCommittedLayer(GitRepoFixture):
+
+    def setUp(self):
+        GitRepoFixture.setUp(self)
+        # 基线前 seed 提交：删除目标与重命名源先入库（rename 检出需要
+        # base 与 HEAD 两侧都有可配对的条目）
+        self.write("del-me.txt", b"going-away-content")
+        self.write("mv-old.txt", b"rename-me-content")
+        run_git(self.repo, "add", ".")
+        run_git(self.repo, "commit", "-qm", "seed")
+        self.base = self.head()
+        # 基线后提交：修改 base.txt、新增 added.txt、删除 del-me.txt、
+        # 重命名 mv-old.txt → mv-new.txt
+        self.write("base.txt", b"base-content-v2")
+        self.write("added.txt", b"added-content")
+        run_git(self.repo, "rm", "-q", "del-me.txt")
+        run_git(self.repo, "mv", "mv-old.txt", "mv-new.txt")
+        run_git(self.repo, "add", ".")
+        run_git(self.repo, "commit", "-qm", "second")
+
+    def rev(self, spec):
+        return run_git(self.repo, "rev-parse", spec).strip()
+
+    def test_four_change_kinds_each_one_record(self):
+        observation = delivery.observe(self.repo, base_head=self.base)
+        facts = self.facts_of(observation)
+        self.assertEqual(facts[("base.txt", "committed")]["status"], "M")
+        self.assertEqual(facts[("mv-new.txt", "committed")]["status"], "R")
+        self.assertEqual(
+            facts[("mv-new.txt", "committed")]["orig_path"], "mv-old.txt")
+        self.assertEqual(facts[("del-me.txt", "committed")]["status"], "D")
+        self.assertEqual(facts[("added.txt", "committed")]["status"], "A")
+        self.assertIsNone(facts[("added.txt", "committed")]["head_oid"])
+        self.assertIsNotNone(facts[("added.txt", "committed")]["index_oid"])
+
+    def test_without_base_head_no_committed_records(self):
+        observation = delivery.observe(self.repo)
+        committed = [f for f in observation["facts"]
+                     if f["layer"] == "committed"]
+        self.assertEqual(committed, [])
+
+    def test_committed_layer_side_assignment(self):
+        # head_* 记 base 侧、index_* 记当前 HEAD 侧；D 条目当前侧不适用
+        observation = delivery.observe(self.repo, base_head=self.base)
+        facts = self.facts_of(observation)
+        modified = facts[("base.txt", "committed")]
+        self.assertEqual(modified["head_oid"], self.rev(self.base + ":base.txt"))
+        self.assertEqual(modified["index_oid"], self.rev("HEAD:base.txt"))
+        self.assertNotEqual(modified["head_oid"], modified["index_oid"])
+        deleted = facts[("del-me.txt", "committed")]
+        self.assertEqual(deleted["head_oid"], self.rev(self.base + ":del-me.txt"))
+        self.assertIsNone(deleted["index_mode"])
+        self.assertIsNone(deleted["index_oid"])
+        self.assertEqual(deleted["head_mode"], "100644")
+class TestThreeStatesOneFile(GitRepoFixture):
+
+    def test_layer_records_with_pairwise_distinct_oids(self):
+        self.write("f.txt", b"v0\n")
+        run_git(self.repo, "add", ".")
+        run_git(self.repo, "commit", "-qm", "v0")
+        v0 = run_git(self.repo, "rev-parse", "HEAD:f.txt").strip()
+        self.write("f.txt", b"v1\n")
+        run_git(self.repo, "add", "f.txt")   # staged
+        self.write("f.txt", b"v2\n")          # 再修改（unstaged）
+        observation = delivery.observe(self.repo)
+        facts = self.facts_of(observation)
+        index_record = facts[("f.txt", "index")]
+        worktree_record = facts[("f.txt", "worktree")]
+        self.assertEqual(index_record["status"], "M")
+        self.assertEqual(worktree_record["status"], "M")
+        # index 层：HEAD 侧 = v0，index 侧 = v1
+        self.assertEqual(index_record["head_oid"], v0)
+        v1 = index_record["index_oid"]
+        v2 = worktree_record["worktree_oid"]
+        self.assertEqual(worktree_record["index_oid"], v1)
+        # 三个对象号两两不同
+        self.assertNotEqual(v0, v1)
+        self.assertNotEqual(v1, v2)
+        self.assertNotEqual(v0, v2)
+
+
+# —— 4. 未跟踪文件成记录且对象号可由 git hash-object 复核；忽略文件不出现 ——
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class TestUntrackedAndIgnored(GitRepoFixture):
+
+    def test_untracked_oid_matches_hash_object(self):
+        self.write("dir/新文件.txt", b"unicode content\n")
+        self.write("with space.txt", b"s\n")
+        observation = delivery.observe(self.repo)
+        facts = self.facts_of(observation)
+        u1 = facts[("dir/新文件.txt", "untracked")]
+        u2 = facts[("with space.txt", "untracked")]
+        self.assertEqual(u1["status"], "?")
+        self.assertEqual(u1["worktree_oid"],
+                         run_git(self.repo, "hash-object", "dir/新文件.txt").strip())
+        self.assertEqual(u2["worktree_oid"],
+                         run_git(self.repo, "hash-object", "with space.txt").strip())
+
+    def test_gitignored_file_absent(self):
+        self.write(".gitignore", b"ignored.txt\n")
+        self.write("ignored.txt", b"secret\n")
+        self.write("kept.txt", b"k\n")
+        run_git(self.repo, "add", ".gitignore")
+        observation = delivery.observe(self.repo)
+        paths = {f["path"] for f in observation["facts"]}
+        self.assertNotIn("ignored.txt", paths)
+        self.assertIn("kept.txt", paths)
+        self.assertIn(".gitignore", paths)  # 已暂存 → index 层记录
+
+
+# —— 5. worktree 层删除：D 记录、工作区侧不适用 ——
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class TestWorktreeDeletion(GitRepoFixture):
+
+    def test_deletion_record_with_none_worktree_side(self):
+        self.write("gone.txt", b"delete me\n")
+        run_git(self.repo, "add", ".")
+        run_git(self.repo, "commit", "-qm", "add gone")
+        oid = run_git(self.repo, "rev-parse", "HEAD:gone.txt").strip()
+        (self.repo / "gone.txt").unlink()
+        observation = delivery.observe(self.repo)
+        facts = self.facts_of(observation)
+        record = facts[("gone.txt", "worktree")]
+        self.assertEqual(record["status"], "D")
+        self.assertEqual(record["index_oid"], oid)
+        self.assertEqual(record["index_mode"], "100644")
+        self.assertIsNone(record["worktree_mode"])
+        self.assertIsNone(record["worktree_oid"])
+        self.assertEqual(record["type"], "file")
+
+
+# —— 6. mode 变化（仅 POSIX）；7. 符号链接（无法创建则跳过） ——
+
+@unittest.skipUnless(shutil.which("git") and os.name != "nt",
+                     "needs git and POSIX mode bits; skip elsewhere")
+class TestModeChange(GitRepoFixture):
+
+    def test_exec_bit_change_is_worktree_record(self):
+        self.write("script.sh", b"#!/bin/sh\n")
+        run_git(self.repo, "add", ".")
+        run_git(self.repo, "commit", "-qm", "add script")
+        (self.repo / "script.sh").chmod(0o755)
+        observation = delivery.observe(self.repo)
+        record = self.facts_of(observation)[("script.sh", "worktree")]
+        self.assertEqual(record["status"], "M")
+        self.assertEqual(record["index_mode"], "100644")
+        self.assertEqual(record["worktree_mode"], "100755")
+        # 内容未变 → 工作区对象号与 index 侧相同
+        self.assertEqual(record["worktree_oid"], record["index_oid"])
+
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class TestSymlink(GitRepoFixture):
+
+    def setUp(self):
+        GitRepoFixture.setUp(self)
+        try:
+            os.symlink("base.txt", str(self.repo / "link.txt"))
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink not supported on this filesystem")
+
+    def test_untracked_symlink_record(self):
+        observation = delivery.observe(self.repo)
+        record = self.facts_of(observation)[("link.txt", "untracked")]
+        self.assertEqual(record["type"], "symlink")
+        self.assertEqual(record["target"], "base.txt")
+        self.assertEqual(record["worktree_mode"], "120000")
+        self.assertIsNone(record["worktree_oid"])
+
+    def test_no_symlink_facts_without_support(self):
+        # 对照：符号链接创建成功时，普通文件不会误判为 symlink
+        self.write("plain.txt", b"p\n")
+        observation = delivery.observe(self.repo)
+        plain = self.facts_of(observation)[("plain.txt", "untracked")]
+        self.assertEqual(plain["type"], "file")
+        self.assertIsNone(plain["target"])
+
+
+# —— 8. detached HEAD → branch None；unborn 仓库 → head None ——
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class TestHeadAndBranch(GitRepoFixture):
+
+    def test_detached_head_branch_none(self):
+        run_git(self.repo, "checkout", "--detach")
+        observation = delivery.observe(self.repo)
+        self.assertIsNone(observation["branch"])
+        self.assertTrue(observation["head"])
+
+
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class TestUnbornRepo(TempDirCase):
+    """git init 后无任何提交：head 为 None，index 层与空树比较。"""
+
+    def setUp(self):
+        TempDirCase.setUp(self)
+        run_git(self.repo, "init")
+        for key, value in (("user.email", "delivery@example.com"),
+                           ("user.name", "Delivery Gate"),
+                           ("core.autocrlf", "false")):
+            run_git(self.repo, "config", key, value)
+
+    def test_unborn_repo_head_none(self):
+        observation = delivery.observe(self.repo)
+        self.assertIsNone(observation["head"])
+        self.assertTrue(observation["branch"])  # symbolic-ref 正常返回分支名
+        self.assertEqual(observation["facts"], [])
+
+    def test_unborn_repo_staged_file_index_layer(self):
+        # unborn 仓库的 index 层与空树比较：暂存文件 → head 侧不适用
+        self.write("staged.txt", b"s\n")
+        run_git(self.repo, "add", "staged.txt")
+        observation = delivery.observe(self.repo)
+        record = self.facts_of(observation)[("staged.txt", "index")]
+        self.assertEqual(record["status"], "A")
+        self.assertIsNone(record["head_oid"])
+        self.assertIsNone(record["head_mode"])
+        self.assertIsNotNone(record["index_oid"])
+
+
+# —— 9. compare：同一交付 True（observed_at 忽略）；字节 / 分支 / HEAD 变化 False ——
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class TestCompare(GitRepoFixture):
+
+    def test_same_delivery_equal_ignoring_observed_at(self):
+        self.write("a.txt", b"a\n")
+        first = delivery.observe(self.repo)
+        second = delivery.observe(self.repo)
+        second["observed_at"] = "1999-01-01T00:00:00.000+00:00"
+        self.assertTrue(delivery.compare(first, second))
+
+    def test_one_byte_change_is_false(self):
+        self.write("a.txt", b"a\n")
+        first = delivery.observe(self.repo)
+        self.write("a.txt", b"b\n")
+        second = delivery.observe(self.repo)
+        self.assertFalse(delivery.compare(first, second))
+
+    def test_branch_switch_is_false_with_identical_facts(self):
+        # facts 全等但分支不同 → 交付身份不同（branch 参与比较）
+        self.write("a.txt", b"a\n")
+        first = delivery.observe(self.repo)
+        run_git(self.repo, "checkout", "-qb", "side")
+        second = delivery.observe(self.repo)
+        self.assertEqual(first["facts"], second["facts"])
+        self.assertFalse(delivery.compare(first, second))
+
+    def test_head_advance_is_false(self):
+        self.write("a.txt", b"a\n")
+        first = delivery.observe(self.repo)
+        run_git(self.repo, "commit", "--allow-empty", "-m", "bump")
+        second = delivery.observe(self.repo)
+        self.assertFalse(delivery.compare(first, second))
+
+    def test_compare_ignores_extra_keys(self):
+        # compare 只看 head/branch/facts；observed_at 变化不影响
+        self.write("a.txt", b"a\n")
+        first = delivery.observe(self.repo)
+        second = delivery.observe(self.repo)
+        second["observed_at"] = first["observed_at"] + "x"
+        self.assertTrue(delivery.compare(first, second))
+
+
+# —— 10. 未合并冲突 → DeliveryError（点名路径） ——
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class TestConflictRaises(GitRepoFixture):
+
+    def test_merge_conflict_raises_delivery_error(self):
+        initial_branch = run_git(
+            self.repo, "symbolic-ref", "--short", "HEAD").strip()
+        run_git(self.repo, "checkout", "-qb", "side")
+        self.write("base.txt", b"side content\n")
+        run_git(self.repo, "commit", "-qam", "side")
+        run_git(self.repo, "checkout", "-q", initial_branch)
+        self.write("base.txt", b"master content\n")
+        run_git(self.repo, "commit", "-qam", "master-side")
+        merge = subprocess.run(
+            ["git", "merge", "side"], cwd=str(self.repo),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertNotEqual(
+            merge.returncode, 0, "测试装置期望冲突合并（非零退出）")
+        with self.assertRaises(delivery.DeliveryError) as ctx:
+            delivery.observe(self.repo)
+        self.assertIn("base.txt", str(ctx.exception))
+
+
+# —— 11. `.glm-conductor/` 下的路径一律不出现在 facts ——
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class TestBookkeepingExempt(GitRepoFixture):
+
+    def test_bookkeeping_paths_absent_from_facts(self):
+        # 未跟踪 + 已跟踪改写两种形态都不出现
+        self.write(".glm-conductor/state.json", b"{}\n")
+        self.write(".glm-conductor/seed.txt", b"seed\n")
+        run_git(self.repo, "add", ".glm-conductor/seed.txt")
+        run_git(self.repo, "commit", "-qm", "seed")
+        self.write(".glm-conductor/seed.txt", b"rewritten\n")
+        self.write(".glm-conductor/tasks/t-1/events.jsonl", b"\n")
+        observation = delivery.observe(self.repo)
+        self.assertEqual(observation["facts"], [])
+
+
+# —— 12. 只读性：观测前后 .git/objects 下文件数不变 ——
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class TestReadOnlyObservation(GitRepoFixture):
+
+    def _object_file_count(self):
+        """统计 .git/objects 下的文件数（含松散对象与信息文件）。"""
+        total = 0
+        objects_dir = os.path.join(str(self.repo), ".git", "objects")
+        for _dirpath, _dirnames, filenames in os.walk(objects_dir):
+            total += len(filenames)
+        return total
+
+    def test_object_count_unchanged_by_observation(self):
+        self.write("base.txt", b"changed\n")
+        run_git(self.repo, "add", "base.txt")
+        self.write("fresh.txt", b"fresh\n")
+        base = self.head()
+        before = self._object_file_count()
+        observation = delivery.observe(self.repo, base_head=base)
+        after = self._object_file_count()
+        self.assertEqual(before, after)
+        self.assertTrue(observation["facts"])
+
+    def test_object_count_unchanged_on_repeated_observation(self):
+        self.write("fresh.txt", b"fresh\n")
+        delivery.observe(self.repo)
+        before = self._object_file_count()
+        delivery.observe(self.repo)
+        after = self._object_file_count()
+        self.assertEqual(before, after)
+
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class TestSharing(GitRepoFixture):
+
+    def test_sharing_reuses_one_observation(self):
+        self.write("a.txt", b"a\n")
+        with mock.patch.object(delivery.subprocess, "run",
+                               wraps=subprocess.run) as fake:
+            delivery.begin_status_sharing()
+            self.addCleanup(delivery.end_status_sharing)
+            first = delivery.observe(self.repo)
+            single = fake.call_count  # 一次整段观测的子进程数（缓存已填充）
+            second = delivery.observe(self.repo)
+            self.assertEqual(fake.call_count, single)
+            self.assertTrue(delivery.compare(first, second))
+            delivery.end_status_sharing()
+            delivery.observe(self.repo)
+            self.assertGreater(fake.call_count, single)  # 关闭后重新发起
+        self.assertFalse(delivery._STATUS_SHARING)
+        self.assertEqual(delivery._SHARED_OBSERVATION, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

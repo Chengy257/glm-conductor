@@ -399,3 +399,69 @@ class TestGitTimeout(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# —— scope_report（v3.2 交付观测分桶：既有改动豁免口径） ——
+
+def _fact(path, layer, status, orig_path=None, index_oid=None,
+          worktree_oid=None):
+    """构造最小事实记录（其余不适用侧为 None；测试专用装置）。"""
+    return {
+        "path": path,
+        "layer": layer,
+        "status": status,
+        "orig_path": orig_path,
+        "head_mode": None,
+        "head_oid": None,
+        "index_mode": None,
+        "index_oid": index_oid,
+        "worktree_mode": None,
+        "worktree_oid": worktree_oid,
+        "type": "file",
+        "target": None,
+    }
+
+
+class TestScopeReport(unittest.TestCase):
+    """scope_report 四类规格场景（事实记录用装置直接构造）。"""
+
+    def test_committed_out_of_scope_identified(self):
+        # 越界已提交改动被识别：committed 层记录永不豁免（即使同一
+        # 路径起始时也有既有改动）；rename 的源路径一并参与分桶
+        leaked = _fact("src/leaked-new.txt", "committed", "R",
+                       orig_path="src/leaked-old.txt", index_oid="b" * 40)
+        dirty = _fact("src/leaked-new.txt", "worktree", "M",
+                      worktree_oid="a" * 40)
+        report = ownership.scope_report(
+            [leaked], ["src/allowed/**"], [dirty])
+        self.assertEqual(report["in_scope"], [])
+        self.assertEqual(report["out_of_scope"],
+                         ["src/leaked-new.txt", "src/leaked-old.txt"])
+        self.assertEqual(report["pre_existing"], [])
+
+    def test_untouched_pre_existing_exempt(self):
+        # 未触碰的既有改动豁免：当前记录与 dirty_at_start 全等 →
+        # pre_existing，不进 in_scope / out_of_scope
+        current = _fact("user.txt", "worktree", "M", worktree_oid="a" * 40)
+        report = ownership.scope_report([current], ["src/**"], [current])
+        self.assertEqual(report["pre_existing"], ["user.txt"])
+        self.assertEqual(report["in_scope"], [])
+        self.assertEqual(report["out_of_scope"], [])
+
+    def test_remodified_pre_existing_not_exempt(self):
+        # 被再次修改的既有改动不豁免：worktree 层对象号变了 → 不全等
+        # → 按 ownership 正常分桶（glob 命中 → in_scope）
+        before = _fact("user.txt", "worktree", "M", worktree_oid="a" * 40)
+        after = _fact("user.txt", "worktree", "M", worktree_oid="b" * 40)
+        report = ownership.scope_report([after], ["user.txt"], [before])
+        self.assertEqual(report["in_scope"], ["user.txt"])
+        self.assertEqual(report["out_of_scope"], [])
+        self.assertEqual(report["pre_existing"], [])
+
+    def test_glob_hit_in_scope(self):
+        # glob 命中：目录前缀形式按路径段边界命中后代文件
+        fact = _fact("src/auth/x.ts", "worktree", "M", worktree_oid="c" * 40)
+        report = ownership.scope_report([fact], ["src/auth/**"], [])
+        self.assertEqual(report["in_scope"], ["src/auth/x.ts"])
+        self.assertEqual(report["out_of_scope"], [])
+        self.assertEqual(report["pre_existing"], [])
