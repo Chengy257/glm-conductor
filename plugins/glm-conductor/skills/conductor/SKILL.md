@@ -1,6 +1,6 @@
 ---
 name: conductor
-description: GLM Conductor v3 orchestration. The main session analyzes, decides, writes block specs and accepts the result; Flash workflows implement. Use for /glm-conductor:run, /glm-conductor:status, and any request to build, change, fix or review a deliverable with Conductor.
+description: GLM Conductor v3 orchestration. The main session analyzes, decides, writes block specs and accepts the result; Flash workflows implement. Use for /glm-conductor and any request to build, change, fix or review a deliverable with Conductor.
 ---
 
 # GLM Conductor
@@ -22,7 +22,7 @@ ZCode owns execution (workflow runs, subagent lifecycle, scheduling); Conductor 
 ```
 [1] analyze     read the code; read-only reconnaissance with conductor-scout
 [2] decide      block specs + block list -> <cli> start -> show the task card
-[3] implement   <cli> compile -> CreateWorkflow(path) -> <cli> launch -> end the turn
+[3] implement   <cli> compile -> <cli> reserve --batch <k> -> CreateWorkflow(path) -> <cli> launch <run> --batch <k> -> end the turn
 [4] accept      read the full diff, re-run verification -> <cli> validate passed
 [5] review      glm-reviewer, once, after all implementation -> <cli> review <verdict>
 [6] close       the Stop guard completes the task when [4] and [5] are recorded
@@ -47,18 +47,21 @@ Create a task for anything that delivers a change to the repository. Do not crea
 3. `<cli> start <task_id> "<goal>" --blocks <blocks.json> [--assure strict] [--no-review] [--model <id>] [--models <path>]`. Show the `task_card` to the user verbatim.
 4. If `wake.action` is `background`: run `wake.command` with Bash in background mode, then `<cli> wake <task_id> --armed <background task id> --wake-at <wake.wake_at>`. This is the resume timer; see "Waiting and resuming".
 
+The wake line the timer prints is a full command (`<cli> wake <task_id> --resume --carrier <id> --repo <path>`); run it verbatim — the CLI counts a resume only from the carrier it armed.
+
 ## [3] Implement
 
 - `<cli> compile <blocks.json> --task <task_id>` merges the blocks into the task and writes a workflow script for the blocks in that file only (default `.glm-conductor/workflow-<task_id>-<k>.ts`, `k` the batch number); blocks that landed in an earlier batch are not run again. Show the output's `gates` to the user before submitting.
-- Load the `dynamic-workflows` skill, then `CreateWorkflow(path=<script>, subagent_model=<the task's worker_model>)`. Submit by `path` only.
-- As soon as the run id exists: `<cli> launch <task_id> <run_id>` (add `--kind fix` for a fix round). Then end the turn; the host wakes you with the completion notification.
+- Take the write reservation first: `<cli> reserve <task_id> --batch <k>`; nothing may be submitted without it. Load the `dynamic-workflows` skill, then `CreateWorkflow(path=<script>, subagent_model=<the task's worker_model>)`. Submit by `path` only.
+- As soon as the run id exists: `<cli> launch <task_id> <run_id> --batch <k>`. When the submission returns no run id (error, interruption): `<cli> reserve <task_id> --batch <k> --unknown`, then verify with ListWorkflowRuns before anything else — bind the run you find, release only when you are sure none was started. Then end the turn; the host wakes you with the completion notification.
+- On the completion notification, write the per-block results to a JSON file ({ "<block id>": { "status": "…", "gate": "…" } }) and record the facts: `<cli> result <task_id> --batch <k> --run <run_id> --state completed --source workflow_reported --blocks <file>`. Read the state yourself from GetWorkflowRun? Use `--source host_observed`. No facts at all: `--state unknown --source unknown`. Never presume a result.
 - A block that returns `partial` or `blocked` is a spec problem: find the cause, refine that block's spec, hand it to a new workflow. Do not compare blocks with each other and do not call a reviewer here.
 
 ## [4] Accept
 
 - Read the whole diff yourself. Check that every changed path is inside the blocks' ownership, then re-run the verification commands.
 - When the user asks for a commit, commit before `validate`: the acceptance record is bound to the repository state including HEAD. Never commit between `validate` and the end of the task.
-- `<cli> validate <task_id> passed --summary "<what you verified>" --commands "<command>" ...`. On failure: `<cli> validate <task_id> failed`, write fix blocks, go back to [3].
+- `<cli> validate <task_id> passed --summary "<what you verified>" --commands "<exit code> <command>" ...` (--evidence static_only for a delivery with no gate that must really run). On failure: `<cli> validate <task_id> failed`, write fix blocks, go back to [3].
 
 ## [5] Review: once, after all implementation
 
@@ -72,9 +75,10 @@ With fresh acceptance and a `ship` review (or `--no-review`), the Stop guard com
 
 ## Waiting and resuming
 
-- The resume timer is a background `sleep`; when it exits, the host wakes you with a line starting `[glm-conductor wake] task <task_id>`. Run `<cli> wake <task_id>` and follow the wake-turn table in `references/runbook.md` before adding `--resume`. On `waiting_user` reply with one line and wait: a continue the user asks for never counts against the budget. On `budget_exhausted` (the task is active and the automatic budget is spent) run `<cli> wake <task_id> --wait`, then tell the user. The timer never fires inside a peak window unless `skip_peak_hours` is off; the arm output then carries `skipped_peak`.
+- The resume timer is a background `sleep`; when it exits, the host wakes you with a line starting `[glm-conductor wake] task <task_id>`. Follow the wake-turn table in `references/runbook.md`; the wake line already carries `--resume` and the carrier id. On `waiting_user` reply with one line and wait: a continue the user asks for never counts against the budget. On `budget_exhausted` (the task is active and the automatic budget is spent) run `<cli> wake <task_id> --wait`, then tell the user. The timer never fires inside a peak window unless `skip_peak_hours` is off; the arm output then carries `skipped_peak`.
 - You need the user, or they asked to pause: `<cli> wake <task_id> --wait`, then end the turn. They say continue: `<cli> wake <task_id> --resume`.
 - Recovery after a restart, guard behaviour and troubleshooting: `references/runbook.md`.
+- To hand the task to another session or machine: `<cli> handoff <task_id>` (read-only; prints Markdown, or JSON with `--json`; it changes no delivery state and backs up no files).
 
 ## Visual work
 
