@@ -152,7 +152,9 @@ class TestTerminalAllow(CompletionCase):
 class TestWriterGuardBranch(CompletionCase):
 
     def test_guard_conflict_blocks_with_holder_id(self):
-        """守卫被他人持有 → block writer_guard，点名持有者 task_id。"""
+        """守卫被他人持有 → block writer_guard，点名持有者 task_id，
+        并附残留清理规则说明（终态持有者的残留由下一次 reserve 自动清
+        除）。"""
         self.make_task(final_review=False)
         support.acquire_guard(self.bound_root(self.tid), "other-task")
         result = self.evaluate()
@@ -160,7 +162,8 @@ class TestWriterGuardBranch(CompletionCase):
         self.assertEqual(result["check"], "writer_guard")
         self.assertEqual(result["detail"], {"holder_task_id": "other-task"})
         self.assertIn("other-task", result["reason"])
-        self.assertIn("other-task", result["reason"])
+        self.assertIn(
+            "clears its leftover record automatically", result["reason"])
         self.assertEqual(self.load(self.tid)["status"], "active")
         support.release_guard(self.bound_root(self.tid), "other-task")
 
@@ -203,8 +206,9 @@ class TestCancelBranch(CompletionCase):
         self.assertEqual(self.load(self.tid)["status"], "active")
 
     def test_cancel_with_reserved_unsubmitted_blocks(self):
-        """取消未确认 + 已预约未提交 → block cancel {batches}；理由给
-        release 与 finish cancel。"""
+        """取消未确认 + 已预约未提交 → block cancel {batches}；理由把
+        两类批次分开指引（release 先行；未知提交先核实、绝不重派），
+        最后给 finish cancel。"""
         self.make_task(final_review=False)
         number = support.compile_batch(self.repo, self.tid, [self.node()])
         support.reserve(self.repo, self.tid, number)
@@ -214,6 +218,9 @@ class TestCancelBranch(CompletionCase):
         self.assertEqual(result["check"], "cancel")
         self.assertEqual(result["detail"], {"batches": [number]})
         self.assertIn("--release", result["reason"])
+        self.assertIn("Reserved but never submitted", result["reason"])
+        self.assertIn("Unknown submission outcome", result["reason"])
+        self.assertIn("never re-dispatch", result["reason"])
         self.assertIn("finish %s cancel" % self.tid, result["reason"])
 
     def test_cancel_with_unknown_submit_blocks(self):

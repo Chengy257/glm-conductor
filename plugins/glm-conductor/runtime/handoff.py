@@ -224,9 +224,12 @@ def render_handoff_markdown(data):
                                         policy_sources.get(key) or "unknown"))
     lines.append("")
     lines.append("## Roles")
+    # 未钉模型的角色：effective 行读作「继承会话模型、未钉」（与
+    # Models 小节同一口径）；来源缺失才写 unknown
     for slot in ("worker", "scout", "reviewer"):
-        lines.append("- effective %s: %s" % (slot, effective.get(slot)
-                                             or "unknown"))
+        lines.append("- effective %s: %s"
+                     % (slot,
+                        _effective_model_text(effective.get(slot))))
     for slot in ("worker", "scout", "reviewer"):
         lines.append("- source %s: %s" % (slot, role_sources.get(slot)
                                           or "unknown"))

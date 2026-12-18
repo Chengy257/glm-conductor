@@ -1054,6 +1054,44 @@ class PersonaTest(unittest.TestCase):
         self.assertIn("- command: npm test", ask)
         self.assertIn("- allowed attempts: 3", ask)
 
+    def test_build_ask_gate_attempts_capped_by_policy(self):
+        # ask 文本里的尝试次数套用策略上限：块声明 5、上限 2 →
+        # allowed attempts: 2；门循环上界同口径（编译器传同一上限）
+        node = work_unit.new_node(
+            "impl-capped", "带门块", ownership=("src/capped/**",),
+            gate=("npm", "test"), max_attempts=5)
+        ask = persona.build_ask(node, TASK_CONTEXT, max_gate_attempts=2)
+        self.assertIn("- allowed attempts: 2", ask)
+        self.assertNotIn("allowed attempts: 5", ask)
+        source = compiler.compile_workflow([node], TASK_CONTEXT,
+                                           max_gate_attempts=2)
+        self.assertIn(
+            "for (let attempt_impl_2dcapped = 1;"
+            " attempt_impl_2dcapped <= 2;",
+            source)
+
+    def test_build_ask_gate_attempts_uncapped(self):
+        # 不传上限 → ask 文本按块声明报告（5）
+        node = work_unit.new_node(
+            "impl-uncapped", "带门块", ownership=("src/uncapped/**",),
+            gate=("npm", "test"), max_attempts=5)
+        ask = persona.build_ask(node, TASK_CONTEXT)
+        self.assertIn("- allowed attempts: 5", ask)
+
+    def test_build_ask_gate_attempts_default_capped_at_one(self):
+        # 块未声明（缺省 2）、上限 1 → allowed attempts: 1；门循环
+        # 上界同口径
+        node = work_unit.new_node(
+            "impl-one", "带门块", ownership=("src/one/**",),
+            gate=("npm", "test"))
+        ask = persona.build_ask(node, TASK_CONTEXT, max_gate_attempts=1)
+        self.assertIn("- allowed attempts: 1", ask)
+        source = compiler.compile_workflow([node], TASK_CONTEXT,
+                                           max_gate_attempts=1)
+        self.assertIn(
+            "for (let attempt_impl_2done = 1; attempt_impl_2done <= 1;",
+            source)
+
     def test_build_ask_gate_section_undeclared(self):
         bare = work_unit.new_node("impl-bare", "只有必填的目标",
                                   ownership=("src/bare/**",))

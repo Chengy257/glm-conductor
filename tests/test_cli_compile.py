@@ -208,9 +208,10 @@ class CompileBatchRegistrationTest(CompileCase):
         self.assertEqual([b["batch"] for b in loaded["batches"]], [1, 2])
 
     def test_compile_same_script_path_rejected(self):
-        """同一脚本路径不得复用（record_batch 的脚本重用闸）：第二次
-        编译对同一 --out 退出码 2；脚本文件已经写出——如实报告、不回
-        删，批次登记保持只有第一批。"""
+        """同一脚本路径不得复用（写盘之前拒绝，task.assert_script_
+        unused）：显式 --out 第二次编译退出码 2（消息点名路径与既有
+        批次号），盘上旧脚本的字节与第一次编译完全相同（不被覆盖），
+        批次登记保持只有第一批。"""
         Path(self.repo, "dag.json").write_text(
             json.dumps(TWO_NODE_DAG), encoding="utf-8")
         self.run_cli("start", "t-b", "goal", "--blocks", "dag.json",
@@ -219,6 +220,7 @@ class CompileBatchRegistrationTest(CompileCase):
         code, p = self.run_cli("compile", "dag.json", "--task", "t-b",
                                "--out", out, "--repo", self.repo)
         self.assertEqual(code, 0, p)
+        first_bytes = Path(out).read_bytes()
         Path(self.repo, "more.json").write_text(json.dumps({"nodes": [
             {"id": "impl-c", "objective": "C", "depends_on": [],
              "ownership": ["src/c/**"]},
@@ -227,8 +229,10 @@ class CompileBatchRegistrationTest(CompileCase):
                                "--out", out, "--repo", self.repo)
         self.assertEqual(code, 2)
         self.assertIn("already the script of batch 1", p["error"])
-        # 脚本文件如实保留（登记失败不回删），批次登记未增加
-        self.assertTrue(os.path.isfile(out))
+        # 消息点名脚本路径（写盘前预检传的是 posix 形式的绝对路径）
+        self.assertIn(Path(out).as_posix(), p["error"])
+        # 盘上旧脚本不被覆盖：字节与第一次编译完全相同
+        self.assertEqual(Path(out).read_bytes(), first_bytes)
         loaded = state.load_state(self.repo, "t-b")
         self.assertEqual([b["batch"] for b in loaded["batches"]], [1])
 

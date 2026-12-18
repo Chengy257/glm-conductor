@@ -31,7 +31,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 from tests import support_v32 as support  # noqa: E402
-from runtime import cli, config, journal, state  # noqa: E402
+from runtime import cli, config, journal, recovery, state, task  # noqa: E402
 
 # 固定时钟与固定 reset_at 配套（唤醒规划与真实时钟解耦）：FIXED_NOW
 # （星期二 10:00Z = 18:00 UTC+8，恰在高峰窗口右端点外）→ RESET_AT
@@ -400,18 +400,59 @@ class TestStart(CliCase):
         self.assertIn("models: scout requested default -> effective", card)
 
     def test_start_task_card_trusted_workspace(self):
-        # 用户级信任清单包含本仓库 → 卡上的信任子句为已信任
+        # 用户级信任清单包含本仓库 → 卡上的信任子句为已信任。信任的
+        # 锚点是钩子比对的工作区目录：夹具显式把 ZCODE_PROJECT_DIR 钉
+        # 在仓库上（不依赖「缺省回退 --repo」这一巧合）
         blocks = self.blocks_file()
         self.write_json(Path(".glm-conductor") / "config.json", {})
         with open(os.path.join(self.home, "config.json"), "w",
                   encoding="utf-8") as handle:
             json.dump({"trusted_workspaces": [self.repo]}, handle)
-        code, p = self.run_cli(
-            "start", "t-trust", "goal", "--blocks", blocks,
-            "--repo", self.repo)
+        with mock.patch.dict(os.environ,
+                             {"ZCODE_PROJECT_DIR": self.repo}):
+            code, p = self.run_cli(
+                "start", "t-trust", "goal", "--blocks", blocks,
+                "--repo", self.repo)
         self.assertEqual(code, 0, p)
         self.assertIn("workspace trusted", p["task_card"])
         self.assertNotIn("first submit prompts once", p["task_card"])
+
+    def test_start_trust_anchors_to_workspace_dir_not_git_root(self):
+        # 打开的工作区（ZCODE_PROJECT_DIR）与 --repo 不同时，信任按
+        # 工作区目录判断：仓库已信任而工作区未信任 → 卡片如实报
+        # not trusted yet（钩子比对的就是工作区目录）
+        blocks = self.blocks_file()
+        with open(os.path.join(self.home, "config.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump({"trusted_workspaces": [self.repo]}, handle)
+        with mock.patch.dict(os.environ,
+                             {"ZCODE_PROJECT_DIR": self.home}):
+            code, p = self.run_cli(
+                "start", "t-trust2", "goal", "--blocks", blocks,
+                "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertIn("not trusted yet", p["task_card"])
+
+    def test_start_trust_trusted_workspace_when_repo_elsewhere(self):
+        # 反向：环境变量指向已信任的仓库、--repo 是别处（另一 git
+        # 仓库）→ 卡片仍报 workspace trusted（锚点是环境变量指的工作
+        # 区目录，不是 --repo 解析的 Git 根）
+        blocks = self.blocks_file()
+        other = os.path.join(self.home, "other-repo")
+        os.makedirs(other)
+        support.run_git(other, "init")
+        support.run_git(other, "config", "user.email", "s@example.com")
+        support.run_git(other, "config", "user.name", "S")
+        with open(os.path.join(self.home, "config.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump({"trusted_workspaces": [self.repo]}, handle)
+        with mock.patch.dict(os.environ,
+                             {"ZCODE_PROJECT_DIR": self.repo}):
+            code, p = self.run_cli(
+                "start", "t-trust3", "goal", "--blocks", blocks,
+                "--repo", other)
+        self.assertEqual(code, 0, p)
+        self.assertIn("workspace trusted", p["task_card"])
 
     def test_start_high_risk_authorizations_listed(self):
         # 高风险授权开启时逐项列出（git_push + allow_downloads）
@@ -978,6 +1019,64 @@ class TestReserve(CliCase):
         self.assertEqual(code, 2)
         self.assertIn("error", p)
 
+    def test_reserve_rejected_flag_records_refused_submission(self):
+        # 被拒绝的提交有账可记：--rejected 登记提交结局 rejected 并按
+        # 释放逻辑释放预约；journal 的 batch_reserved 事件带
+        # submit: "rejected"；结果不再是「未知、待核实」
+        # （next_action != verify_submit）
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--rejected", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(sorted(p.keys()),
+                         ["batch", "reservation", "submit", "task_id"])
+        self.assertEqual(p["submit"], "rejected")
+        self.assertEqual(p["reservation"], "released")
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["batches"][0]["submit"], "rejected")
+        self.assertEqual(loaded["batches"][0]["reservation"], "released")
+        event = journal.tail_events(self.repo, "t-1",
+                                    event="batch_reserved")[-1]
+        self.assertEqual(event["submit"], "rejected")
+        self.assertNotEqual(recovery.next_action(loaded), "verify_submit")
+
+    def test_reserve_rejected_with_release_together_rejected(self):
+        # --release / --unknown / --rejected 至多其一；同给 → 用法错误
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--release", "--rejected",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("at most one of", p["error"])
+
+    def test_reserve_rejected_after_run_bound_refused_state_unchanged(self):
+        # 批次已绑定 run：--rejected 被任务层前置拒绝，消息含 release
+        # precondition 的措辞，状态零变更；领域层拒绝按合同 2.5 映射
+        # 退出码 2（cli.main 对 ValueError 恒为 2）
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", "t-1", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        before = self.state_bytes("t-1")
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--rejected", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("must be a reserved batch", p["error"])
+        self.assertEqual(self.state_bytes("t-1"), before)
+
     def test_reserve_release_never_reserved_rejected(self):
         blocks = self.blocks_file()
         self.run_cli("start", "t-1", "goal", "--blocks", blocks,
@@ -1006,6 +1105,30 @@ class TestReserve(CliCase):
                                "--repo", self.repo)
         self.assertEqual(code, 2)
         self.assertIn("live reservation", p["error"])
+
+    def test_reserve_waiting_user_rejected(self):
+        # 暂停 / 停泊（waiting_user）的任务不派发：reserve 拒绝，状态
+        # 与守卫记录不变；回 active 后照常取得
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        task.set_status(self.repo, "t-1", "waiting_user")
+        before = self.state_bytes("t-1")
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("waiting for the user", p["error"])
+        self.assertIn("wake", p["error"])
+        self.assertIn("--extra-round", p["error"])
+        self.assertEqual(self.state_bytes("t-1"), before)
+        task.set_status(self.repo, "t-1", "active")
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["reservation"], "reserved")
 
 
 class TestLaunch(CliCase):
@@ -1627,6 +1750,36 @@ class TestFinish(CliCase):
         self.assertEqual(code, 2)
         self.assertEqual(sorted(p.keys()), ["error"])
         self.assertIn("in flight", p["error"])
+
+    def test_finish_cancel_unknown_submit_refused(self):
+        # 未知提交闸：cancel 被拒（消息写明核实与释放两条出路），
+        # 「取消待确认」不登记（in_flight 为空 → 原样上抛），状态不变
+        blocks = self.owned_blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--no-resume", "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--unknown", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        code, p = self.run_cli("finish", "t-1", "cancel",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertEqual(sorted(p.keys()), ["error"])
+        self.assertIn("submission outcome is unknown", p["error"])
+        self.assertIn("launch", p["error"])
+        self.assertIn("--release", p["error"])
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["status"], "active")
+        self.assertIsNone(loaded["cancel"])
+        # 释放预约（submit 复位）后 cancel 照常收尾
+        self.run_cli("reserve", "t-1", "--batch", "1", "--release",
+                     "--repo", self.repo)
+        code, p = self.run_cli("finish", "t-1", "cancel",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["status"], "cancelled")
 
     def test_finish_armed_timer_outputs_stop_on_cancel_and_fail(self):
         # 计时器武装着收尾（FX-D）：wake 取自收尾之前的快照——armed

@@ -36,8 +36,10 @@ TASK_JOURNAL_EVENTS = journal.TASK_EVENTS
 # cancel 收尾产生）
 _SETTABLE_STATUSES = ("active", "waiting_user")
 
-# mark_submit 的 submit 词汇（恰两值；accepted 只能经 bind_run 产生，
-# not_submitted 只能经 record_batch 产生）
+# mark_submit 的 submit 词汇（恰两值）；accepted 只能经 bind_run 产生；
+# not_submitted 描述「当前这次预约」的提交结果——record_batch 登记、
+# reserve 取得预约与 release_reservation 释放预约时（重）置，rejected /
+# unknown 经 mark_submit 登记
 _SUBMIT_MARKS = ("rejected", "unknown")
 
 # —— 内部助手 ——
@@ -70,6 +72,16 @@ def _ensure_not_terminal(st, op) -> None:
         raise ValueError(
             messages.TASK_TERMINAL_FROZEN
             % (op, st.get("task_id"), status))
+
+
+def _ensure_not_waiting_user(st, task_id) -> None:
+    """暂停 / 停泊（waiting_user）的任务不派发：reserve 拒绝（规格
+    红线——暂停阻止新派发但不虚构已停止 Worker）。先经 wake <task>
+    --resume 或授权追加修复轮（review … --extra-round）回到 active。"""
+    if st.get("status") == "waiting_user":
+        raise ValueError(
+            messages.TASK_RESERVE_WAITING_USER
+            % (task_id, task_id, task_id))
 
 
 def _ensure_transition_allowed(st, new_status, op) -> None:
@@ -472,6 +484,24 @@ def load_task(repo_root, task_id) -> "dict | None":
     return state.load_state(repo_root, task_id)
 # —— 批次登记与预约 ——
 
+def assert_script_unused(st, script) -> None:
+    """script 不得等于本任务任何既有批次的 script（批次源码不被覆盖
+    的公共前置检查）。
+
+    对 st["batches"] 里每条 dict 批次比较 script（非 dict 批次容错
+    跳过）；命中即抛 ValueError（TASK_BATCH_SCRIPT_REUSED，点名路径
+    与既有批次号）。record_batch 的锁内检查与 compile 写盘之前的
+    预检共用本函数（compile 先拒绝复用，再写脚本文件——旧脚本不被
+    覆盖）。
+    """
+    for existing_batch in st.get("batches") or []:
+        if isinstance(existing_batch, dict) \
+                and existing_batch.get("script") == script:
+            raise ValueError(
+                messages.TASK_BATCH_SCRIPT_REUSED
+                % (script, existing_batch.get("batch")))
+
+
 def record_batch(repo_root, task_id, blocks, script, kind="implement",
                  depends_on_batches=()) -> dict:
     """登记一个新批次，返回更新后的状态 dict。
@@ -518,12 +548,7 @@ def record_batch(repo_root, task_id, blocks, script, kind="implement",
                    and not isinstance(b.get("batch"), bool)]
         number = max(numbers) + 1 if numbers else 1
         merged = merge_blocks(current.get("blocks") or [], blocks)
-        for existing_batch in batches:
-            if isinstance(existing_batch, dict) \
-                    and existing_batch.get("script") == script:
-                raise ValueError(
-                    messages.TASK_BATCH_SCRIPT_REUSED
-                    % (script, existing_batch.get("batch")))
+        assert_script_unused(current, script)
         candidate = dict(current)
         candidate["blocks"] = merged
         ids = []
@@ -612,35 +637,75 @@ def _release_guard_if_unreserved(new_state, repo_root, task_id) -> None:
     writer_guard.release(root, task_id)
 
 
-def reserve(repo_root, task_id, batch) -> dict:
-    """为批次取得预约（写者守卫 acquire + 批次 reservation=reserved），
-    返回更新后的状态 dict。按固定顺序：
+def _holder_finished(root, holder) -> bool:
+    """守卫持有者是否已结束且不可能还有 Worker 在执行（规格 3.7 的
+    清理条件）：任务终态、没有在途批次、没有提交结果未知的批次。
+    持有者状态读不出（缺失 / 损坏 / 结构非法）→ False：不猜，照常
+    冲突拒绝。"""
+    if not isinstance(holder, str) or holder == "":
+        return False
+    try:
+        st = state.load_state(root, holder)
+    except Exception:
+        return False
+    if not isinstance(st, dict) \
+            or st.get("status") not in state.TERMINAL_STATUSES:
+        return False
+    if in_flight_batches(st):
+        return False
+    return not any(
+        isinstance(batch, dict) and batch.get("submit") == "unknown"
+        for batch in st.get("batches") or [])
 
-      1. 读状态；终态拒绝；批次须存在；
+
+def reserve(repo_root, task_id, batch) -> dict:
+    """为批次取得预约（写者守卫 acquire + 批次 reservation=reserved、
+    submit 重置回 not_submitted），返回更新后的状态 dict。按固定顺序：
+
+      1. 读状态；终态拒绝；waiting_user（暂停 / 停泊）拒绝——暂停的
+         任务不派发（先 wake <task> --resume 或授权追加修复轮回到
+         active）；批次须存在；
       2. 该批次已有 run → 拒绝；同一任务另一批次持有活预约 → 拒绝；
-         本批次已是 reserved 且无 run → 幂等返回当前状态；
+         本批次已是 reserved 且无 run → 幂等路径：状态零变更，写者守
+         卫缺记录时由本任务补回（acquire 同任务幂等）；守卫被别的任
+         务持有 → 冲突拒绝（点名持有者）；
       3. run 预算：冻结策略 policy.max_workflow_runs 非 None 且任务
          里 run 非 None 的批次数已达上限 → 不取预约，先把任务停泊进
          waiting_user（一次状态事务），再拒绝；
-      4. 锁外：prior = writer_guard.inspect(root)；outcome =
-         writer_guard.acquire(root, task_id)；冲突 → 拒绝（点名持有
-         者 task_id）；
-      5. 锁内复核第 2 步的不变量，通过后置 reservation = "reserved"；
-      6. 补偿：第 5 步因复核失败或任何 ValueError 抛出，且 prior 不
-         是本任务（即本次是新取得），先 writer_guard.release 再上抛
-         ——不留错误预约；
+      4. 锁外：prior = writer_guard.inspect(root)；acquire 冲突时，
+         持有者已终态、且没有在途批次、没有提交结果未知的批次 → 清
+         掉残留记录后再 acquire 一次；仍冲突 → 拒绝（点名持有者
+         task_id）；
+      5. 锁内复核第 2 步的不变量，通过后置 reservation = "reserved"
+         并把 submit 重置回 not_submitted（submit 恒描述「当前这次预
+         约」的提交结果；该路径上的批次一定没有 run，不触碰「有 run
+         必须 accepted」的状态校验）；
+      6. 补偿：第 5 步因复核失败或任何异常抛出，且本次是新取得守卫
+         （prior 不是本任务），先 writer_guard.release 再上抛——不留
+         错误预约；
       7. journal batch_reserved（payload：batch）。
     """
     st = _load_task_state(repo_root, task_id)
     _ensure_not_terminal(st, "reserve")
+    _ensure_not_waiting_user(st, task_id)
     number = _batch_arg_number(batch)
     record = _require_batch(st, task_id, number)
     _ensure_reserve_invariants(record, task_id, number, st)
+    root = state.resolve_repository_root(st, repo_root)
     if record.get("reservation") == "reserved":
-        return st  # 幂等返回当前状态
-    # run 预算（既有闸之后追加）：冻结策略 max_workflow_runs 非 None
-    # 且任务里 run 非 None 的批次数已达上限 → 不取预约、不取写者守卫
-    # ，先把任务停泊进 waiting_user（一次状态事务），再拒绝
+        # 幂等路径：批次已 reserved → 状态零变更；写者守卫缺记录时
+        # 由本任务补回（acquire 同任务幂等），被别的任务持有 → 冲突
+        # 拒绝（点名持有者），不改任何状态
+        outcome = writer_guard.acquire(root, task_id)
+        if not outcome.get("ok"):
+            conflict = outcome.get("conflict") or {}
+            raise ValueError(
+                messages.TASK_RESERVE_GUARD_CONFLICT
+                % (conflict.get("task_id"), task_id, number))
+        return st
+    # run 预算（幂等路径之后追加）：冻结策略 max_workflow_runs 非
+    # None 且任务里 run 非 None 的批次数已达上限 → 不取预约、不取写
+    # 者守卫，先把任务停泊进 waiting_user（一次状态事务），再拒绝
     policy = st.get("policy") if isinstance(st.get("policy"), dict) else {}
     limit = policy.get("max_workflow_runs")
     if limit is not None:
@@ -652,30 +717,41 @@ def reserve(repo_root, task_id, batch) -> dict:
             raise ValueError(
                 messages.TASK_RESERVE_RUN_BUDGET_EXHAUSTED
                 % (task_id, used, limit, number))
-    root = state.resolve_repository_root(st, repo_root)
     prior = writer_guard.inspect(root)
+    newly_acquired = not (
+        isinstance(prior, dict) and prior.get("task_id") == task_id)
     outcome = writer_guard.acquire(root, task_id)
+    if not outcome.get("ok"):
+        # 守卫残留的恢复规则：持有者已终态、且没有在途批次、没有提交
+        # 结果未知的批次 → 清掉残留记录后照常取得（持有者状态读不出
+        # 、未终态、仍有在途或未知提交 → 照常冲突拒绝，不猜）
+        holder = (outcome.get("conflict") or {}).get("task_id")
+        if _holder_finished(root, holder):
+            writer_guard.release(root, holder)
+            outcome = writer_guard.acquire(root, task_id)
     if not outcome.get("ok"):
         conflict = outcome.get("conflict") or {}
         raise ValueError(
             messages.TASK_RESERVE_GUARD_CONFLICT
             % (conflict.get("task_id"), task_id, number))
-    newly_acquired = not (
-        isinstance(prior, dict) and prior.get("task_id") == task_id)
     try:
         def _mutate(current):
-            # 锁内复核第 2 步不变量（终态冻结一并复核）
+            # 锁内复核第 2 步不变量（终态冻结、暂停不派发一并复核）
             _ensure_not_terminal(current, "reserve")
+            _ensure_not_waiting_user(current, task_id)
             fresh = _require_batch(current, task_id, number)
             _ensure_reserve_invariants(fresh, task_id, number, current)
             if fresh.get("reservation") == "reserved":
                 # 预检与锁之间已被本任务置为 reserved → 零变更放行
                 return current
             fresh["reservation"] = "reserved"
+            fresh["submit"] = "not_submitted"
             return current
 
         new_state = state.update_task_state(repo_root, task_id, _mutate)
-    except ValueError:
+    except Exception:
+        # 补偿接住状态事务的任何异常（LockBusyError / OSError 等），
+        # 不只 ValueError：本次新取得的守卫先释放再上抛
         if newly_acquired:
             writer_guard.release(root, task_id)
         raise
@@ -689,8 +765,11 @@ def release_reservation(repo_root, task_id, batch) -> dict:
     """释放「明确未提交 / 被拒绝」批次的预约，返回更新后的状态 dict。
 
     - 批次须 reserved 且无 run（已绑定的预约不能这样释放）→ 置
-      released；本任务再无 reserved 批次时释放写者守卫；journal
-      batch_reserved（payload：batch、released: true）；
+      released 并把 submit 重置回 not_submitted（submit 恒描述「当前
+      这次预约」的提交结果——释放即回到「未提交」初值，不把上一次
+      mark_submit 的 unknown / rejected 残留给下一次预约）；本任务再
+      无 reserved 批次时释放写者守卫；journal batch_reserved（payload：
+      batch、released: true）；
     - 任务保持可重试（同一批次可再次 reserve）。
     """
     st = _load_task_state(repo_root, task_id)
@@ -706,6 +785,7 @@ def release_reservation(repo_root, task_id, batch) -> dict:
         _ensure_release_precondition(fresh, task_id, number,
                                      "release_reservation")
         fresh["reservation"] = "released"
+        fresh["submit"] = "not_submitted"
         return current
 
     new_state = state.update_task_state(repo_root, task_id, _mutate)
@@ -1262,6 +1342,30 @@ def _ensure_review_fact_gates(st, task_id) -> None:
             % (", ".join(str(n) for n in numbers), task_id))
 
 
+def _ensure_new_delivery_since_fix_verdict(st, verdict, task_id) -> None:
+    """同一交付不得再审（规格 3.6）：已有 fix-first / rethink 裁决、
+    本次裁决与之不同、且当前验收的交付与那次终审记录的交付相同（中
+    间没有新实施）→ 拒绝——没有新实施不得重复审同一交付。同一裁决
+    的重复登记仍走幂等返回（不消耗修复轮，本闸放行）。"""
+    existing = st.get("review")
+    if not isinstance(existing, dict) \
+            or existing.get("verdict") not in ("fix-first", "rethink"):
+        return
+    if verdict == existing.get("verdict"):
+        return
+    validation = st.get("validation")
+    recorded_delivery = existing.get("delivery")
+    current_delivery = (validation.get("delivery")
+                        if isinstance(validation, dict) else None)
+    if not isinstance(recorded_delivery, dict) \
+            or not isinstance(current_delivery, dict):
+        return
+    if delivery.compare(recorded_delivery, current_delivery):
+        raise ValueError(
+            messages.TASK_REVIEW_SAME_DELIVERY
+            % (task_id, existing.get("verdict"), verdict, task_id))
+
+
 def record_review(repo_root, task_id, reviewer, verdict, findings=None,
                   max_fix_rounds=2, dispatch_agent=None,
                   extra_round=False, interrupted=False) -> dict:
@@ -1280,6 +1384,9 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
       interrupted=True 而现有 dispatch.state 不是 "interrupted"——
       把进行中的终审改记为被中断，照常写入；已是 "interrupted" 再
       登记则幂等；
+    - 同一交付不得再审（_ensure_new_delivery_since_fix_verdict）：
+      已有 fix-first / rethink 裁决且交付未变时，登记其它裁决拒绝
+      ——没有新实施不得重复审同一交付（同一裁决的重复登记仍幂等）；
     - 顺序闸按事实（_ensure_review_fact_gates）；不再比较时间戳；
     - 修复轮上限：fix-first / rethink 都计入（fix_rounds 加一，不再
       归零）；fix_rounds + 1 > max_fix_rounds 且 extra_round 为假 →
@@ -1349,6 +1456,9 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
             if not (verdict == "pending" and interrupted
                     and not already_interrupted):
                 return st
+    # 同一交付不得再审（规格 3.6）：fix-first / rethink 之后交付未变
+    # 时，登记其它裁决拒绝——置于幂等返回之后、修复轮上限预检之前
+    _ensure_new_delivery_since_fix_verdict(st, verdict, task_id)
     # 修复轮上限预检（锁外快速失败）：fix-first / rethink 命中且没有
     # extra_round 授权 → 不记录本次评审——先把活动任务停泊进
     # waiting_user（一次状态事务；已是 waiting_user 不重复迁移），再
@@ -1364,9 +1474,11 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
     recorded = {"round": None, "extra_round": bool(extra_round)}
 
     def _mutate(current):
-        # 锁内复核全部前置（事实闸 + 上限），随后写入恰七键记录块
+        # 锁内复核全部前置（事实闸 + 同一交付闸 + 上限），随后写入恰
+        # 七键记录块
         _ensure_not_terminal(current, "record_review")
         _ensure_review_fact_gates(current, task_id)
+        _ensure_new_delivery_since_fix_verdict(current, verdict, task_id)
         current_fix_rounds = current.get("fix_rounds")
         if isinstance(current_fix_rounds, bool) \
                 or not isinstance(current_fix_rounds, int):
@@ -1592,13 +1704,29 @@ def _ensure_no_in_flight(st, task_id, op) -> None:
                run.get("state")))
 
 
+def _ensure_no_unknown_submit(st, task_id, op) -> None:
+    """fail / cancel 的未知提交闸：存在 submit == "unknown" 的批次 →
+    拒绝（未知提交按「可能正在执行」对待——保持占用、先核实：有 run
+    就 launch 绑定并登记终态；确认没有 run 才释放预约）。"""
+    unknown = [
+        batch.get("batch") for batch in (st.get("batches") or [])
+        if isinstance(batch, dict) and batch.get("submit") == "unknown"]
+    if unknown:
+        raise ValueError(
+            messages.TASK_FINISH_SUBMIT_UNKNOWN
+            % (op, task_id, ", ".join(str(n) for n in unknown),
+               task_id, task_id))
+
+
 def _finish(repo_root, task_id, terminal_status, outcome, *,
             require_idle) -> dict:
-    """终态收尾公共通道：在途闸（fail / cancel）+ 终态迁移 +
-    task_finished 事件 + 写者守卫释放。
+    """终态收尾公共通道：在途闸与未知提交闸（fail / cancel）+ 终态
+    迁移 + 写者守卫释放 + task_finished 事件。
 
-    - fail / cancel 先查 in_flight_batches，非空 → 拒绝；cancel 成功
-      时置 cancel.confirmed_at = now（cancel 为 None 时先建）；
+    - fail / cancel 先查在途批次，非空 → 拒绝；再查提交结果未知的批
+      次（未知提交按「可能正在执行」对待——保持占用、先核实），非空
+      → 拒绝；cancel 成功时置 cancel.confirmed_at = now（cancel 为
+      None 时先建）；
     - 迁移门同 set_status（旧 == 目标终态 → 同终态重放放行：不重复
       施加终态，但事件与守卫释放幂等重做——hook 重入安全；跨终态
       迁移一律拒绝）；实际迁移与重放判定一并经 state.update_task_
@@ -1612,7 +1740,9 @@ def _finish(repo_root, task_id, terminal_status, outcome, *,
       carrier_id / wake_at / armed_at 原样保留作历史（state 的 resume
       校验本就允许 wake_state == "none" 而非空 carrier_id，无需放宽）；
       同终态重放走零变更放行，不重复改；
-    - 事件与守卫释放在确认盘上仍为同终态后进行（防御闸）；
+    - 状态事务提交并确认盘上仍为同终态（防御闸）后：先释放写者守卫
+      （journal 写失败不会留下「终态任务仍持有守卫」的残留），再追加
+      task_finished 事件；
     - runtime.writer_guard.release 幂等；守卫属其它任务时 release 拒
       绝且不误删——终态事实不因此回滚。
     """
@@ -1620,15 +1750,17 @@ def _finish(repo_root, task_id, terminal_status, outcome, *,
     # 预检快速失败（结构性拒绝在锁外给出；锁内 mutate 权威复核）
     if require_idle:
         _ensure_no_in_flight(st, task_id, outcome)
+        _ensure_no_unknown_submit(st, task_id, outcome)
     _ensure_transition_allowed(st, terminal_status, outcome)
     event_from = {"value": None}
 
     def _mutate(current):
         # 锁内新鲜盘面权威判定重放：同终态 → 零变更放行（不重复改）；
-        # 否则在途闸与迁移门复核后施加终态（update_task_state 的转换
-        # 门二次把关）
+        # 否则在途闸、未知提交闸与迁移门复核后施加终态（update_task_
+        # state 的转换门二次把关）
         if require_idle:
             _ensure_no_in_flight(current, task_id, outcome)
+            _ensure_no_unknown_submit(current, task_id, outcome)
         event_from["value"] = current.get("status")
         if current.get("status") == terminal_status:
             return current
@@ -1656,12 +1788,12 @@ def _finish(repo_root, task_id, terminal_status, outcome, *,
         raise ValueError(
             messages.TASK_FINISH_POST_COMMIT_MISMATCH
             % (outcome, task_id, st.get("status"), terminal_status))
+    writer_guard.release(
+        state.resolve_repository_root(st, repo_root), task_id)
     journal.append_event(
         repo_root, task_id,
         {"event": "task_finished", "outcome": outcome,
          "from": event_from["value"]})
-    writer_guard.release(
-        state.resolve_repository_root(st, repo_root), task_id)
     return st
 
 

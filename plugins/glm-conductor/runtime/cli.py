@@ -829,11 +829,15 @@ def _cmd_start(args):
         roles, agents_dir=_plugin_agents_dir(),
         host_state_path=_agents_state_path(),
         workspace_agents_dir=_workspace_agents_dir(effective_root))
+    # 信任的锚点是权限钩子比对的工作区目录（ZCODE_PROJECT_DIR，缺失
+    # 回退 --repo 解析值）；账本的锚点是 Git 根（effective_root）——
+    # 打开的工作区不是 Git 根时两者不同，卡片按钩子口径报告信任
+    workspace = os.environ.get("ZCODE_PROJECT_DIR") or repo
     trust = {
         "mode": merged["auto_approve_workflow"],
         "source": config_result["sources"]["auto_approve_workflow"],
         "trusted": config.is_trusted(config_result["config"],
-                                     effective_root),
+                                     workspace),
     }
     card = _task_card(task_id, goal, policy, roles, nodes, wake, trust,
                       conflicts=conflicts, spec=spec_path_value,
@@ -1163,9 +1167,11 @@ def _cmd_compile(args):
             ownership.OwnershipError) as exc:
         raise ValueError(messages.CLI_COMPILE_REJECTED % exc) from exc
 
-    # 6) 全部成功才写盘：先写出脚本文件（写失败 → 退出码 1，任务零
-    #    改动），再经 task.record_batch 登记批次（第三个参数是节点而
-    #    不是 id；depends_on_batches 见第 7 步）
+    # 6) 全部成功才写盘：先拒绝复用既有脚本路径（task.assert_script_
+    #    unused——显式 --out 撞上本任务既有批次的 script 时在写盘之前
+    #    拒绝，盘上旧脚本不被覆盖），再写出脚本文件（写失败 → 退出码
+    #    1，任务零改动），再经 task.record_batch 登记批次（第三个参数
+    #    是节点而不是 id；depends_on_batches 见第 7 步）
     if flags.get("--out"):
         raw_out = flags["--out"]
     else:
@@ -1180,11 +1186,16 @@ def _cmd_compile(args):
         raw_out = str(pathlib.Path(repo) / ".glm-conductor"
                       / ("workflow-%s-%d.ts" % (task_id, batch_number)))
     out_path = pathlib.Path(os.path.abspath(raw_out)).resolve()
+    # 写盘之前先拒绝复用既有脚本路径：显式 --out 撞上本任务既有批次
+    # 的 script 时在这里拒绝，盘上旧脚本不被覆盖；record_batch 锁内
+    # 经同一助手复核（行为不变）
+    task.assert_script_unused(st, out_path.as_posix())
     out_path.write_bytes(source.encode("utf-8"))
 
     # 7) 登记批次（失败 → ValueError 退出码 2；脚本文件如实保留，不
     #    回删）；depends_on_batches 传「被剪依赖的最近成功交付批号」
-    #    的升序列表（status / handoff 的来源记录）
+    #    的升序列表（status / handoff 的来源记录）。复用脚本路径的
+    #    拒绝已在上面写盘之前发生
     pruned_list = sorted(set(pruned_batches))
     new_state = task.record_batch(
         repo, task_id, list(batch), out_path.as_posix(), kind=kind,
@@ -1220,13 +1231,14 @@ def _cmd_compile(args):
 # ============================================================
 
 def _cmd_reserve(args):
-    """reserve <task_id> --batch <k> [--release | --unknown]：批次预约
-    的三个动作——取得（无旗标）、明确未提交 / 被拒而释放（--release）、
-    提交结果未知待核实而保留（--unknown）。"""
+    """reserve <task_id> --batch <k> [--release | --unknown | --rejected]
+    ：批次预约的四个动作——取得（无旗标）；明确从未提交（--release
+    ）；宿主或用户明确拒绝、确认没有 run（--rejected）；提交结果未知
+    待核实（--unknown）。"""
     positions, flags, _multi = _parse_args(
         "reserve", args,
         value_flags=("--batch", "--repo"),
-        boolean_flags=("--release", "--unknown"),
+        boolean_flags=("--release", "--unknown", "--rejected"),
         usage=messages.CLI_USAGE_RESERVE)
     if len(positions) != 1:
         raise _UsageError(messages.CLI_USAGE_RESERVE)
@@ -1235,7 +1247,8 @@ def _cmd_reserve(args):
     repo = _resolve_repo(flags.get("--repo"))
     release = bool(flags.get("--release"))
     unknown = bool(flags.get("--unknown"))
-    if release and unknown:
+    rejected = bool(flags.get("--rejected"))
+    if release + unknown + rejected > 1:
         raise _UsageError(messages.CLI_USAGE_RESERVE)
     from runtime import task, writer_guard
     if release:
@@ -1247,6 +1260,11 @@ def _cmd_reserve(args):
         task.mark_submit(repo, task_id, batch, "unknown")
         _emit({"task_id": task_id, "batch": batch, "submit": "unknown",
                "reservation": "reserved"})
+        return 0
+    if rejected:
+        task.mark_submit(repo, task_id, batch, "rejected")
+        _emit({"task_id": task_id, "batch": batch, "submit": "rejected",
+               "reservation": "released"})
         return 0
     st = task.reserve(repo, task_id, batch)
     record = None

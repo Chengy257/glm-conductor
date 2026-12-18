@@ -8,10 +8,11 @@
         compiler 生成的 Workflow 脚本以 actor persona 形式内嵌
         （宿主 runtime 不消费插件 agent 定义，角色仿真必须
         把 persona 文本复制进脚本）；
-      - build_ask(node, task_context)：单块 ask 指令文本——objective、
-        ownership、interfaces、constraints、local_check、gate、结果契约
-        （WorkerResult 六字段）与策略 restrictions 逐节展开，随节点经
-        ask 下发；
+      - build_ask(node, task_context, max_gate_attempts=None)：单块
+        ask 指令文本——objective、ownership、interfaces、constraints、
+        local_check、gate、结果契约（WorkerResult 六字段）与策略
+        restrictions 逐节展开，随节点经 ask 下发；门小节的尝试次数
+        按上限收口（与门循环上界一致）；
       - build_retry_ask(node, task_context)：门失败重试提问的三段
         文本（prefix / separator / suffix 字符串常量），生成源把它们
         与命令输出尾部拼接后交回同一个 worker。
@@ -114,14 +115,20 @@ def _gate_command(node) -> str:
     return " ".join(str(item) for item in gate)
 
 
-def _gate_section_items(node) -> "list[str]":
-    """门小节条目：命令全文 + 允许尝试次数（未声明 → 空列表）。"""
+def _gate_section_items(node, max_gate_attempts=None) -> "list[str]":
+    """门小节条目：命令全文 + 允许尝试次数（未声明 → 空列表）。
+
+    尝试次数按块声明读取（_gate_attempts），max_gate_attempts 非
+    None 时取较小值——与编译器门循环的上界同一口径。"""
     if not isinstance(node.get("gate"), list) \
             or not node.get("gate"):
         return []
+    attempts = _gate_attempts(node)
+    if max_gate_attempts is not None:
+        attempts = min(attempts, max_gate_attempts)
     return [
         "command: %s" % _gate_command(node),
-        "allowed attempts: %d" % _gate_attempts(node),
+        "allowed attempts: %d" % attempts,
     ]
 
 
@@ -136,8 +143,12 @@ def _append_section(lines, title, items, empty_note) -> None:
     lines.append("")
 
 
-def build_ask(node, task_context) -> str:
+def build_ask(node, task_context, max_gate_attempts=None) -> str:
     """构造单块 ask 指令文本（返回多行字符串，内容确定性）。
+
+    max_gate_attempts（None 或正 int）：门小节的「allowed attempts」
+    按 min(块声明, 上限) 报告，与编译器门循环上界一致；None 时只按
+    块声明报告。build_retry_ask 不打印次数，不受它影响。
 
     逐节展开（节点可选字段缺省时给占位，不省略小节——worker 拿到的
     指令形状恒定）：
@@ -205,7 +216,7 @@ def build_ask(node, task_context) -> str:
         lines,
         "gate (deterministic verification command: the script runs it "
         "after you return; you may also run it yourself first):",
-        _gate_section_items(node),
+        _gate_section_items(node, max_gate_attempts),
         "(this node declares no gate)")
     lines.append("Task context:")
     lines.append("- task_ref: %s" % _context_value(task_context, "task_ref"))

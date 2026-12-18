@@ -135,11 +135,13 @@ CLI_SPEC_REFERENCE_MISSING = (
 
 CLI_USAGE_RESERVE = (
     "reserve requires <task_id> --batch <k>"
-    " and accepts at most one of --release and --unknown besides"
-    " --repo <path>"
+    " and accepts at most one of --release, --unknown and --rejected"
+    " besides --repo <path>"
     " (no flag: acquire the reservation; --release: the submission"
-    " is confirmed absent or was rejected; --unknown: the submission"
-    " outcome is unknown, keep the reservation).")
+    " is confirmed absent; --rejected: the host or the user"
+    " explicitly refused the submission, confirm no run exists;"
+    " --unknown: the submission outcome is unknown, keep the"
+    " reservation).")
 CLI_USAGE_LAUNCH = (
     "launch requires <task_id> <run_id> --batch <k>"
     " and accepts only --repo <path> as an optional argument"
@@ -427,6 +429,14 @@ TASK_RELEASE_PRECONDITION = (
 TASK_MARK_SUBMIT_INVALID = (
     "mark_submit: submit %r is not in the allowed values "
     "(rejected, unknown)")
+# 暂停 / 停泊（waiting_user）的任务不派发：reserve 拒绝（先经
+# wake --resume 或授权追加修复轮回到 active）
+TASK_RESERVE_WAITING_USER = (
+    "reserve refused: task %s is waiting for the user (paused or "
+    "parked) - a paused task dispatches nothing. Resume it first "
+    "(`wake %s --resume`), or record the authorized extra round "
+    "(`review %s glm-reviewer <verdict> --extra-round`), then "
+    "reserve again.")
 
 # —— run 绑定与登记（bind_run / record_result） ——
 
@@ -586,6 +596,13 @@ TASK_RECORD_REVIEW_FINDINGS_INVALID = (
 TASK_REVIEW_PENDING_FINDINGS_INVALID = (
     "record_review: a pending verdict records no findings; pass "
     "them later with the final verdict (ship / fix-first / rethink)")
+# 同一交付不得再审（规格 3.6）：已有 fix-first / rethink 裁决且交付
+# 未变时，登记其它裁决一律拒绝（同一裁决的重复登记仍幂等）
+TASK_REVIEW_SAME_DELIVERY = (
+    "review refused: task %s already has a `%s` verdict on the current "
+    "delivery; recording `%s` without new implementation would review "
+    "the same delivery twice. Implement the fix, accept again "
+    "(`validate %s passed`), then record the verdict of a new review.")
 
 # —— 状态推进（set_status；终态只能经 complete / fail / cancel） ——
 
@@ -624,6 +641,16 @@ TASK_FINISH_RUN_IN_FLIGHT = (
     "%s: task %s still has run %r in flight (batch %d, state=%r); "
     "the host workflow must be stopped and its terminal state "
     "recorded with record_result before finishing the task")
+# 未知提交按「可能正在执行」对待：finish fail|cancel 先核实（有 run
+# 就 launch 绑定并登记终态；确认没有 run 才释放预约）
+TASK_FINISH_SUBMIT_UNKNOWN = (
+    "finish %s refused: task %s has batches whose submission outcome "
+    "is unknown (batches: %s) - a workflow may still be running for "
+    "them. Verify on the host first: bind the run you find "
+    "(`launch %s <run_id> --batch <k>`) and record its terminal state "
+    "with `result`, or release the reservation only after confirming "
+    "that no run was started (`reserve %s --batch <k> --release`); "
+    "then finish again.")
 TASK_FINISH_POST_COMMIT_MISMATCH = (
     "%s: after the state transaction committed, task %s is in "
     "%r, not the target terminal state %r; refusing to "

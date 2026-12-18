@@ -144,6 +144,27 @@ class TestHandoffTask(HandoffCase):
         # 免责句仍在
         self.assertIn("does not back up any files", md)
 
+    def test_roles_effective_lines_use_session_model_text(self):
+        # Roles 小节与 Models 小节同一口径：未钉模型的角色（reviewer
+        # 缺省无 frontmatter 模型）effective 行写「继承会话模型、未
+        # 钉」；全文没有把 unknown 当模型值的行（source 行的 unknown
+        # 是来源缺失，不算；worker / scout 的生效定义已被钉）
+        self.start_task("t-roles")
+        code, p = self.run_cli("handoff", "t-roles", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        md = p["markdown"]
+        roles_section = md.split("## Roles", 1)[1].split(
+            "## Models", 1)[0]
+        self.assertIn("- effective reviewer: inherits the session model"
+                      " (not pinned)", roles_section)
+        # 已钉模型的角色 effective 行仍是模型原文（worker 缺省已钉、
+        # scout 由插件 agent frontmatter 钉住）
+        self.assertIn("- effective worker: ", roles_section)
+        self.assertIn("- effective scout: ", roles_section)
+        self.assertNotIn("- effective worker: unknown", roles_section)
+        self.assertNotIn("- effective scout: unknown", roles_section)
+        self.assertNotIn("- effective reviewer: unknown", md)
+
     def test_spec_and_commits_rendered(self):
         self.start_task("t-2", extra=(
             "--spec", self.write_text("docs/spec.md", "goal spec\n")))

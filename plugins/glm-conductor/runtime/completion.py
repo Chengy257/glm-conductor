@@ -102,7 +102,9 @@ GUARD_REASON_TEMPLATE = (
     "Wait for the holding task to wrap up (its terminal wrap-up "
     "releases the guard automatically), or have the operator "
     "verify the leftover record and release it for its holder "
-    "task, then request completion of this task again.")
+    "task, then request completion of this task again. "
+    "If the holding task has already ended, the next reserve for "
+    "this repository clears its leftover record automatically.")
 
 # 查 1 失败理由：任务仍持有活预约批次而守卫预约缺失（missing writer
 # reservation——任务仍持有预约才能完成；先核实并恢复预约）
@@ -131,14 +133,18 @@ CANCEL_IN_FLIGHT_REASON_TEMPLATE = (
     "batch is in flight, run `finish %s cancel`.")
 
 # 查 2 失败理由：取消请求已登记未确认，且有已预约未提交或提交结果未
-# 知的批次（先显式释放再收尾）
+# 知的批次（两类批次各给一句处置指引；未知提交先核实、绝不重派）
 CANCEL_PENDING_SUBMIT_REASON_TEMPLATE = (
     "Completion blocked: task %s has a pending (unconfirmed) cancel "
     "request with batches still reserved-not-submitted or with an "
     "unknown submission outcome.\n"
     "- Batches: %s\n"
-    "Release each one explicitly (`reserve %s --batch <k> "
-    "--release`), then run `finish %s cancel`.")
+    "- Reserved but never submitted: release each one explicitly "
+    "(`reserve %s --batch <k> --release`).\n"
+    "- Unknown submission outcome: verify on the host first - bind "
+    "the run you find (`launch %s <run_id> --batch <k>`), or release "
+    "only after confirming no run was started; never re-dispatch.\n"
+    "Then run `finish %s cancel`.")
 
 # 查 2 失败理由：取消请求已登记未确认且无在途 / 预约 / 未知提交批次
 # （直接给收尾指令）
@@ -367,10 +373,11 @@ def _cancel_in_flight_reason(task_id, batch_numbers, run_ids) -> str:
 
 
 def _cancel_pending_submit_reason(task_id, batch_numbers) -> str:
-    """查 2 失败理由（预约 / 未知提交分支）：给 release → finish cancel。"""
+    """查 2 失败理由（预约 / 未知提交分支）：两类批次各给一句处置指
+    引（release 先行，未知提交先核实），最后给 finish cancel。"""
     return CANCEL_PENDING_SUBMIT_REASON_TEMPLATE % (
         task_id, ", ".join(str(n) for n in batch_numbers),
-        task_id, task_id)
+        task_id, task_id, task_id)
 
 
 def _cancel_reason(task_id) -> str:

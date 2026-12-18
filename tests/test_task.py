@@ -49,8 +49,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 
-from runtime import journal, state, task, writer_guard  # noqa: E402
-from runtime.durable_io import atomic_write_json  # noqa: E402
+from runtime import completion, journal, recovery, state, task, writer_guard  # noqa: E402
+from runtime.durable_io import atomic_write_json, LockBusyError  # noqa: E402
 from runtime.work_unit import new_node  # noqa: E402
 
 VALID_MODEL = "account:team-a/GLM-5.3-Flash"
@@ -515,6 +515,24 @@ class TestRecordBatch(GitTaskCase):
         self.assertIn("already the script of batch 1", str(cm.exception))
         self.assertEqual(self.state_bytes("t-main"), before)
 
+    def test_assert_script_unused_direct(self):
+        """assert_script_unused 直接用例：既有批次 script 相同 →
+        ValueError（点名路径与既有批号）；路径不同 → 放行（无批次时
+        同样放行）。"""
+        self.start()
+        script = self.script_for("t-main", 1)
+        # 无批次 → 放行
+        task.assert_script_unused(
+            state.load_state(self.repo, "t-main"), script)
+        self.make_batch(nodes=("b1",))
+        st = state.load_state(self.repo, "t-main")
+        # 不命中：别的路径 → 放行
+        task.assert_script_unused(st, self.script_for("t-main", 2))
+        # 命中：既有批次的 script → ValueError（点名路径与批号）
+        with self.assertRaises(ValueError) as cm:
+            task.assert_script_unused(st, script)
+        self.assertIn("already the script of batch 1", str(cm.exception))
+
     def test_record_batch_missing_task_and_terminal(self):
         with self.assertRaises(ValueError):
             self.make_batch(task_id="ghost")
@@ -746,6 +764,182 @@ class TestReserve(GitTaskCase):
         self.assertEqual(st["status"], "waiting_user")
         self.assertEqual(st["batches"][1]["reservation"], "none")
         self.assertEqual(self.journal_names().count("waiting_user"), 2)
+
+
+    def test_release_reservation_resets_submit_after_unknown(self):
+        """release_reservation 清掉提交结果（新合同）：reserved →
+        mark_submit unknown → release → reservation=released 且
+        submit=not_submitted；next_action 不再是 verify_submit；完成判
+        定不再拦在「提交结果未知」。"""
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        task.mark_submit(self.repo, "t-main", 1, "unknown")
+        st = task.release_reservation(self.repo, "t-main", 1)
+        batch = st["batches"][0]
+        self.assertEqual(batch["reservation"], "released")
+        self.assertEqual(batch["submit"], "not_submitted")
+        # next_action 不再是 verify_submit（已预约未提交分叉落在
+        # await_submit 之前也无妨——断言「不是 verify_submit」即可）
+        self.assertNotEqual(
+            recovery.next_action(st), recovery.NEXT_ACTION_VERIFY_SUBMIT)
+        # 完成判定不再以「提交结果未知」拦截（落到无 run 拦截）
+        record = completion.evaluate(self.repo, "t-main")
+        self.assertEqual(record["decision"], "block")
+        self.assertEqual(record["check"], "validation")
+        self.assertEqual(record["detail"], {"no_run": True})
+
+    def test_reserve_after_rejected_resets_submit(self):
+        """mark_submit rejected（预约释放）后同一批次再次 reserve：
+        submit 重置回 not_submitted、reservation=reserved。"""
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        task.mark_submit(self.repo, "t-main", 1, "rejected")
+        st = task.reserve(self.repo, "t-main", 1)
+        batch = st["batches"][0]
+        self.assertEqual(batch["reservation"], "reserved")
+        self.assertEqual(batch["submit"], "not_submitted")
+
+    def test_reserve_idempotent_restores_missing_guard(self):
+        """幂等预约补回写者守卫：批次已 reserved 时删掉守卫记录，再
+        reserve 同一批次 → 状态不变（幂等），守卫记录回来且持有者是
+        本任务。"""
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        record_path = writer_guard.record_path(self.repo)
+        self.assertTrue(os.path.isfile(record_path))
+        os.remove(record_path)
+        self.assertIsNone(writer_guard.inspect(self.canonical()))
+        before = self.state_bytes("t-main")
+        st = task.reserve(self.repo, "t-main", 1)
+        # 状态零变更（幂等）
+        self.assertEqual(self.state_bytes("t-main"), before)
+        self.assertEqual(st["batches"][0]["reservation"], "reserved")
+        holder = writer_guard.inspect(self.canonical())
+        self.assertEqual(holder["task_id"], "t-main")
+
+    def test_reserve_idempotent_guard_conflict_unchanged(self):
+        """幂等预约遇守卫被别的任务持有 → 冲突拒绝；状态与守卫记录都
+        不变。"""
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        writer_guard.release(self.canonical(), "t-main")
+        writer_guard.acquire(self.canonical(), "t-other")
+        before = self.state_bytes("t-main")
+        guard_before = writer_guard.inspect(self.canonical())
+        with self.assertRaises(ValueError) as cm:
+            task.reserve(self.repo, "t-main", 1)
+        self.assertIn("held by task t-other", str(cm.exception))
+        self.assertEqual(self.state_bytes("t-main"), before)
+        self.assertEqual(writer_guard.inspect(self.canonical()),
+                         guard_before)
+        writer_guard.release(self.canonical(), "t-other")
+
+    def test_reserve_clears_finished_holder_guard(self):
+        """已终态持有者的守卫残留恢复规则（规格 3.7）：任务 A 已
+        failed 但守卫仍被它持有（夹具：fail 之后重建记录）→ 任务 B
+        reserve 成功，守卫持有者是 B。"""
+        self.start("t-a")
+        self.make_batch(task_id="t-a")
+        task.reserve(self.repo, "t-a", 1)
+        task.fail(self.repo, "t-a")
+        # 模拟 journal 写失败留下的残留：终态任务仍持有守卫
+        writer_guard.acquire(self.canonical(), "t-a")
+        self.assertEqual(writer_guard.inspect(self.canonical())
+                         ["task_id"], "t-a")
+        # 任务 B 正常取得预约：残留记录被自动清理
+        self.start("t-b")
+        self.make_batch(task_id="t-b")
+        st = task.reserve(self.repo, "t-b", 1)
+        self.assertEqual(st["batches"][0]["reservation"], "reserved")
+        self.assertEqual(writer_guard.inspect(self.canonical())
+                         ["task_id"], "t-b")
+
+    def test_reserve_conflict_with_unknown_submit_holder(self):
+        """持有者已终态但仍有提交结果未知的批次 → 不猜，照常冲突拒绝
+        （A 的守卫记录原样）。"""
+        self.start("t-a")
+        self.make_batch(task_id="t-a")
+        task.reserve(self.repo, "t-a", 1)
+        task.mark_submit(self.repo, "t-a", 1, "unknown")
+        task.complete(self.repo, "t-a")
+        writer_guard.acquire(self.canonical(), "t-a")
+        guard_before = writer_guard.inspect(self.canonical())
+        self.start("t-b")
+        self.make_batch(task_id="t-b")
+        with self.assertRaises(ValueError) as cm:
+            task.reserve(self.repo, "t-b", 1)
+        self.assertIn("held by task t-a", str(cm.exception))
+        self.assertEqual(writer_guard.inspect(self.canonical()),
+                         guard_before)
+
+    def test_reserve_conflict_with_missing_holder(self):
+        """持有者任务目录不存在（状态读不出）→ 不猜，照常冲突拒绝，
+        守卫记录原样。"""
+        self.start("t-b")
+        self.make_batch(task_id="t-b")
+        writer_guard.acquire(self.canonical(), "t-ghost")
+        guard_before = writer_guard.inspect(self.canonical())
+        with self.assertRaises(ValueError) as cm:
+            task.reserve(self.repo, "t-b", 1)
+        self.assertIn("held by task t-ghost", str(cm.exception))
+        self.assertEqual(writer_guard.inspect(self.canonical()),
+                         guard_before)
+
+    def test_reserve_compensation_catches_lock_busy(self):
+        """预约的补偿接住状态事务的任何异常：update_task_state 抛
+        LockBusyError（裸 Exception 子类）→ 本次新取得的守卫被释放、
+        异常上抛。"""
+        self.start()
+        self.make_batch()
+        with mock.patch.object(state, "update_task_state",
+                               side_effect=LockBusyError("busy")):
+            with self.assertRaises(LockBusyError):
+                task.reserve(self.repo, "t-main", 1)
+        self.assertIsNone(writer_guard.inspect(self.canonical()))
+        st = state.load_state(self.repo, "t-main")
+        self.assertEqual(st["batches"][0]["reservation"], "none")
+
+    def test_reserve_compensation_keeps_preexisting_guard(self):
+        """守卫本来就由本任务持有（prior == 本任务，非新取得）→ 补偿
+        不动它，守卫仍由本任务持有。"""
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        task.release_reservation(self.repo, "t-main", 1)
+        writer_guard.acquire(self.canonical(), "t-main")
+        with mock.patch.object(state, "update_task_state",
+                               side_effect=LockBusyError("busy")):
+            with self.assertRaises(LockBusyError):
+                task.reserve(self.repo, "t-main", 1)
+        self.assertEqual(writer_guard.inspect(self.canonical())
+                         ["task_id"], "t-main")
+        st = state.load_state(self.repo, "t-main")
+        self.assertEqual(st["batches"][0]["reservation"], "released")
+
+    def test_reserve_refuses_waiting_user(self):
+        """暂停 / 停泊（waiting_user）的任务不派发：reserve 拒绝（消息
+        含 waiting for the user），状态与守卫记录不变；已预约的批次也
+        不因幂等路径放行（闸在幂等路径之前）；回 active 后照常取得。"""
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        task.set_status(self.repo, "t-main", "waiting_user")
+        before = self.state_bytes("t-main")
+        guard_before = writer_guard.inspect(self.canonical())
+        with self.assertRaises(ValueError) as cm:
+            task.reserve(self.repo, "t-main", 1)
+        self.assertIn("waiting for the user", str(cm.exception))
+        self.assertEqual(self.state_bytes("t-main"), before)
+        self.assertEqual(writer_guard.inspect(self.canonical()),
+                         guard_before)
+        # 回 active 后照常取得（幂等放行）
+        task.set_status(self.repo, "t-main", "active")
+        st = task.reserve(self.repo, "t-main", 1)
+        self.assertEqual(st["batches"][0]["reservation"], "reserved")
 
 
 class TestBindRun(GitTaskCase):
@@ -1301,23 +1495,47 @@ class TestRecordReview(GitTaskCase):
         self.assertEqual(st["review"]["verdict"], "ship")
 
     def test_review_fix_first_counting_and_cap_park(self):
+        """fix-first 计数与上限停泊（含新闸：同一交付不得审两次）。
+        fix-first 之后对同一交付登记 ship / pending → 拒绝（消息含
+        same delivery），fix_rounds 不变；同一裁决重复登记仍幂等；交
+        付变化（owned 文件改动 + 重新验收）后才能登记新裁决与继续计
+        数；上限命中停泊 waiting_user。"""
         self.start()
         self.validated_task()
         s1 = task.record_review(self.repo, "t-main", "glm-reviewer",
                                 "fix-first", max_fix_rounds=2)
         self.assertEqual(s1["fix_rounds"], 1)
         self.assertEqual(s1["review"]["round"], 0)
-        # ship 不变
-        s2 = task.record_review(self.repo, "t-main", "glm-reviewer", "ship")
+        # 同一裁决重复登记：幂等返回（fix_rounds 不动、零新事件）
+        s1b = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                 "fix-first", max_fix_rounds=2)
+        self.assertEqual(s1b["review"], s1["review"])
+        self.assertEqual(self.journal_names().count("review_recorded"), 1)
+        # 同一交付登记别的裁决 → 拒绝（没有新实施不得重复审同一交付）
+        for verdict in ("ship", "pending"):
+            with self.assertRaises(ValueError) as cm:
+                task.record_review(self.repo, "t-main", "glm-reviewer",
+                                   verdict, max_fix_rounds=2)
+            self.assertIn("same delivery", str(cm.exception))
+        st = state.load_state(self.repo, "t-main")
+        self.assertEqual(st["fix_rounds"], 1)
+        # 交付变化（owned 文件改动 + 重新验收）→ ship 成功、
+        # fix_rounds 仍为 1（ship 不消耗修复轮）
+        self.write("src/b1.py", b"fixed content\n")
+        task.record_validation(self.repo, "t-main", "passed")
+        s2 = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                "ship", max_fix_rounds=2)
+        self.assertEqual(s2["review"]["verdict"], "ship")
         self.assertEqual(s2["fix_rounds"], 1)
-        # 重新验收后 fix-first 加一
+        # 重新验收后 fix-first 加一（又一次交付变化）
+        self.write("src/b1.py", b"second fix\n")
         task.record_validation(self.repo, "t-main", "passed")
         s3 = task.record_review(self.repo, "t-main", "glm-reviewer",
                                 "fix-first", max_fix_rounds=2)
         self.assertEqual(s3["fix_rounds"], 2)
-        # 交付又变（修复改了 owned 文件）、重新验收 → 上限命中：不记录
-        # 评审，任务停泊 waiting_user（交付变了才不算重复登记）
-        self.write("src/b1.py", b"fixed content\n")
+        # 交付又变、重新验收 → 上限命中：不记录评审，任务停泊
+        # waiting_user（交付变了才不算重复登记）
+        self.write("src/b1.py", b"fixed content 2\n")
         task.record_validation(self.repo, "t-main", "passed")
         with self.assertRaises(ValueError) as cm:
             task.record_review(self.repo, "t-main", "glm-reviewer",
@@ -1330,6 +1548,46 @@ class TestRecordReview(GitTaskCase):
         self.assertEqual(st["fix_rounds"], 2)
         # 停泊恰好落一次 waiting_user 事件
         self.assertEqual(self.journal_names().count("waiting_user"), 1)
+
+    def test_review_same_delivery_gate_before_cap_park(self):
+        """闸序：同一交付闸在修复轮上限预检之前——fix-first 之后交付
+        未变时，即使 cap=max_fix_rounds=0（再记 fix-first 必停泊），登
+        记别的裁决也是「同一交付」拒绝（不误停泊、不误报上限）。"""
+        self.start()
+        self.validated_task()
+        task.record_review(self.repo, "t-main", "glm-reviewer",
+                           "fix-first", max_fix_rounds=2)
+        self.assertEqual(
+            state.load_state(self.repo, "t-main")["status"], "active")
+        # max_fix_rounds=0：fix_rounds=1 时再记 fix 语义裁决必命中上
+        # 限；但 ship 与既有裁决不同且交付未变 → 同一交付闸先拒绝
+        with self.assertRaises(ValueError) as cm:
+            task.record_review(self.repo, "t-main", "glm-reviewer",
+                               "ship", max_fix_rounds=0)
+        self.assertIn("same delivery", str(cm.exception))
+        self.assertEqual(
+            state.load_state(self.repo, "t-main")["status"], "active")
+
+    def test_review_round_and_event_payload(self):
+        """rethink 与 fix-first 同样加一（重做也消耗预算）；round 取
+        裁决前 fix_rounds；事件 payload 逐字锚定。裁决之间的重新验收
+        必须伴随交付变化（改 owned 文件）——同一交付不得审两次。"""
+        self.start()
+        self.validated_task()
+        task.record_review(self.repo, "t-main", "glm-reviewer",
+                           "fix-first")
+        self.write("src/b1.py", b"fix for rethink\n")
+        task.record_validation(self.repo, "t-main", "passed")
+        s2 = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                "rethink")
+        # rethink 与 fix-first 同样加一（重做也消耗预算，不再归零）
+        self.assertEqual(s2["fix_rounds"], 2)
+        self.assertEqual(s2["review"]["round"], 1)
+        review_events = journal.tail_events(self.repo, "t-main",
+                                            event="review_recorded")
+        self.assertEqual([e["round"] for e in review_events], [0, 1])
+        self.assertEqual(review_events[0]["reviewer"], "glm-reviewer")
+        self.assertEqual(review_events[0]["verdict"], "fix-first")
 
     def test_review_pending_dispatch_and_shape(self):
         self.start()
@@ -1363,23 +1621,6 @@ class TestRecordReview(GitTaskCase):
                          st2["validation"]["delivery"])
         # 顶层 delivery 不动
         self.assertEqual(st2["delivery"], st2["validation"]["delivery"])
-
-    def test_review_round_and_event_payload(self):
-        self.start()
-        self.validated_task()
-        task.record_review(self.repo, "t-main", "glm-reviewer",
-                           "fix-first")
-        task.record_validation(self.repo, "t-main", "passed")
-        s2 = task.record_review(self.repo, "t-main", "glm-reviewer",
-                                "rethink")
-        # rethink 与 fix-first 同样加一（重做也消耗预算，不再归零）
-        self.assertEqual(s2["fix_rounds"], 2)
-        self.assertEqual(s2["review"]["round"], 1)
-        review_events = journal.tail_events(self.repo, "t-main",
-                                            event="review_recorded")
-        self.assertEqual([e["round"] for e in review_events], [0, 1])
-        self.assertEqual(review_events[0]["reviewer"], "glm-reviewer")
-        self.assertEqual(review_events[0]["verdict"], "fix-first")
 
     def test_review_repeat_same_verdict_idempotent(self):
         """重复登记幂等：同一裁决 + 中间没有新验收（交付一致）→ 直接返
@@ -1640,6 +1881,52 @@ class TestFinish(GitTaskCase):
         again = task.complete(self.repo, "t-fin-completed")
         self.assertEqual(again["resume"]["wake_state"], "none")
         self.assertEqual(self.state_bytes("t-fin-completed"), before)
+
+    def test_finish_unknown_submit_refused(self):
+        """未知提交闸（新合同）：任务持有 reserved + unknown + 无 run
+        的批次时，fail / cancel 拒绝——状态不变、守卫仍由它持有、
+        journal 没有新的 task_finished；释放预约（submit 复位）后
+        cancel 成功。"""
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        task.mark_submit(self.repo, "t-main", 1, "unknown")
+        before = self.state_bytes("t-main")
+        journal_names_before = self.journal_names()
+        for finisher, name in ((task.fail, "failed"), (task.cancel,
+                                                       "cancelled")):
+            with self.assertRaises(ValueError) as cm:
+                finisher(self.repo, "t-main")
+            message = str(cm.exception)
+            self.assertIn("finish %s refused" % name, message)
+            self.assertIn("submission outcome is unknown", message)
+            self.assertIn("launch", message)
+            self.assertIn("--release", message)
+        self.assertEqual(self.state_bytes("t-main"), before)
+        self.assertEqual(writer_guard.inspect(self.canonical())
+                         ["task_id"], "t-main")
+        self.assertEqual(self.journal_names(), journal_names_before)
+        # 释放预约（submit 复位 not_submitted）→ cancel 成功
+        task.release_reservation(self.repo, "t-main", 1)
+        st = task.cancel(self.repo, "t-main")
+        self.assertEqual(st["status"], "cancelled")
+
+    def test_finish_releases_guard_before_journal(self):
+        """收尾顺序（规格 3.7）：状态事务提交后先释放写者守卫、再追加
+        journal 事件——journal 写失败不会留下「终态任务仍持有守卫」
+        的残留。注入 journal 失败：fail 抛 OSError，但任务已是终态、
+        守卫记录已不在。"""
+        self.start()
+        self.run_batch(run_id="run-1", run_state="completed")
+        with mock.patch.object(journal, "append_event",
+                               side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                task.fail(self.repo, "t-main")
+        st = state.load_state(self.repo, "t-main")
+        self.assertEqual(st["status"], "failed")
+        self.assertIsNone(writer_guard.inspect(self.canonical()))
+        events = journal.read_events(self.repo, "t-main")
+        self.assertNotIn("task_finished", [e.get("event") for e in events])
 
 
 class TestWakeAndStatus(GitTaskCase):

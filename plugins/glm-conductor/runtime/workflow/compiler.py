@@ -586,7 +586,8 @@ def _emit_node_member(node, task_context,
     worker_ident = _ts_ident("worker", node_id)
     result_ident = _ts_ident("result", node_id)
     failed_ident = _ts_ident("failed", node_id)
-    instruction = build_ask(node, task_context)
+    instruction = build_ask(node, task_context,
+                            max_gate_attempts=max_gate_attempts)
     lines = []
     lines.append("  (async (): Promise<void> => {")
     lines.append("    try {")
