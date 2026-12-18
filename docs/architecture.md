@@ -1,32 +1,50 @@
 # Architecture
 
-GLM Conductor 3 is a ZCode plugin with three parts: a **skill and two commands** that tell the main session what to do, a **Python runtime** the main session drives through one CLI, and **three hooks** that turn two rules into deterministic checks. All state is local: files under `<repo>/.glm-conductor/`. There is no server, no daemon and no third-party dependency.
+GLM Conductor is a ZCode plugin with three parts: the **skill behind the `/glm-conductor` command** that tells the main session what to do, a **Python runtime** the main session drives through one CLI, and **three hooks** that turn two rules into deterministic checks. All state is local: files under `<repo>/.glm-conductor/`. There is no server, no daemon and no third-party dependency.
 
-## The loop
+In this document, `conductor` stands for `python3 <plugin>/runtime/cli.py`.
 
-| Step | Who | Command |
-|---|---|---|
-| 1 analyze | main session, `conductor-scout` | reads the code; the scout for wide read-only investigation |
-| 2 decide | main session | writes the block specs and the block list, `conductor start` |
-| 3 implement | Flash workflow | `conductor compile`, `CreateWorkflow(path)`, `conductor launch` |
-| 4 accept | main session | reads the diff, re-runs the verification, `conductor validate` |
-| 5 review | `glm-reviewer` | one final review, `conductor review` |
-| 6 close | Stop guard | `conductor finish`, or automatic completion |
+## The lifecycle of one delivery
 
-Conductor owns this semantic loop. ZCode owns execution: workflow runs, subagents, scheduling. Conductor never mirrors the host's execution state. In this document, `conductor` stands for `python3 <plugin>/runtime/cli.py`.
+The main session drives these steps through the CLI; each step records exactly the facts listed.
+
+| Step | Who | Command | Facts written |
+|---|---|---|---|
+| 1 start | main session, `conductor-scout` | `conductor start` | `state.json` with the frozen `policy`, `roles` and `resume` block; journal `task_started` |
+| 2 compile | main session | `conductor compile` | a batch appended to `batches` (its blocks, the script path, `compiled_at`, `kind`); journal `batch_compiled` |
+| 3 reserve | main session | `conductor reserve --batch <k>` | `reservation: "reserved"` on the batch and the repository write reservation; journal `batch_reserved` |
+| 4 submit | host | `CreateWorkflow(path=<script>)` | on a rejected or never-confirmed submission `submit: "rejected"` (reservation released) or `submit: "unknown"` (reservation kept, outcome to verify) |
+| 5 launch | main session | `conductor launch <run_id> --batch <k>` | the run bound to the batch with `submit: "accepted"` and an initial run fact (`state: "running"`, source `agent_attested`); journal `run_bound` |
+| 6 result | main session | `conductor result --state <s> --source <src>` | the run's state, `stop_reason`, evidence source and per-block `status`/`gate`; journal `run_recorded` |
+| 7 validate | main session | `conductor validate passed\|failed` | the acceptance record with the observed delivery identity, checks and evidence; journal `validation_recorded` |
+| 8 review | `glm-reviewer`, once | `conductor review <verdict>` | the review record with the delivery identity it reviewed; journal `review_recorded` |
+| 9 finish | Stop guard or main session | `conductor finish`, or automatic completion | `status: "completed"`, reservation released; journal `task_finished` |
+
+Conductor owns this semantic loop. ZCode owns execution: workflow runs, subagents, scheduling. Conductor never mirrors the host's execution state — it records what the main session observed, with an evidence level.
+
+## Evidence levels
+
+Every run fact carries `source`:
+
+- `host_observed` — the main session read the state from a host tool (`GetWorkflowRun`, `ListWorkflowRuns`, the completion notification's terminal state);
+- `workflow_reported` — the workflow returned a structured result;
+- `agent_attested` — the main session's own registration;
+- `unknown` — there is no fact at all. Nothing is presumed: a run recorded as `state: "unknown"` never passes the guard, and a `stopped` run must carry its real stop reason (`user`, `model`, `provider`, `interrupted`, `superseded`).
+
+Run states are the host's vocabulary: `running`, `completed`, `errored`, `stopped`, `unknown`. Block results have two layers: `status` (`complete`, `partial`, `blocked`, `failed`, `skipped_dependency`) and `gate` (`passed`, `failed`, `error`, `not_applicable`).
 
 ## Layout
 
 ```
 plugins/glm-conductor/
   skills/conductor/            SKILL.md, references/contracts.md, references/runbook.md
-  commands/run.md, status.md   /glm-conductor:run, /glm-conductor:status
+  commands/glm-conductor.md    /glm-conductor, the single entry
   agents/                      glm-reviewer, conductor-scout
   hooks/hooks.json             SessionStart, Stop, PermissionRequest
   hooks/stop_gate.py           completion guard
   hooks/session_start.py       resume context at session start
-  hooks/permission_request_workflow.py   confirmation-free CreateWorkflow
-  runtime/cli.py               the ten commands
+  hooks/permission_request_workflow.py   tiered approval for CreateWorkflow
+  runtime/cli.py               the thirteen verbs
   runtime/...                  the modules below
   .zcode-plugin/plugin.json
 ```
@@ -34,49 +52,66 @@ plugins/glm-conductor/
 ## Runtime modules
 
 | Module | Responsibility |
-|---|---|---|
-| `cli.py` | Ten commands: argument parsing, one JSON line, exit codes 0 / 2 / 1 |
-| `config.py` | `DEFAULTS`, the single source of defaults; merges user and project files; validation |
-| `resume.py` | Pure functions of the resume carrier: wake planning with peak-hour skipping, the wake line, the re-arm decision |
-| `state.py` | The task schema, the five states, `update_task_state`: a single-lock read-modify-write transaction |
-| `task.py` | Lifecycle operations on top of `state.py`: start, launch, validate, review, wake, finish |
+|---|---|
+| `cli.py` | Thirteen verbs: argument parsing, one JSON line, exit codes 0 / 2 / 1 |
+| `config.py` | `DEFAULTS`, the single source of defaults; merges user, project and task parameters with a sources table; `ConfigError` on any invalid file; the trust list (`trusted_workspaces`, user-level) |
+| `delivery.py` | One shared read-only Git observation: the delivery identity as Git-native facts, compared by list equality |
+| `state.py` | The task schema (fifteen keys), the five states, `update_task_state`: a single-lock read-modify-write transaction |
+| `task.py` | Lifecycle operations on top of `state.py`: start, batch compile, reserve/release/submit-marks, run binding, result facts, validate, review, wake, finish |
 | `completion.py` | The completion decision of the Stop guard, `evaluate(repo_root, task_id)`, shared with `conductor finish <task> complete` |
-| `journal.py` | Append-only `events.jsonl` with a closed vocabulary of eight events |
-| `recovery.py` | Recovery summary and `next_action` for the session-start hook |
 | `writer_guard.py` | One write reservation per repository |
-| `change_id.py` | Identity of a change: baseline revision plus the content of the relevant files |
-| `ownership.py` | Path-scope matching and compile-time stage planning |
+| `recovery.py` | The recovery summary, the eleven-value `next_action` and the session-start resume context |
+| `resume.py` | Pure functions of the resume carrier: wake planning with peak-hour skipping, the wake line with its carrier id, the re-arm decision |
+| `ownership.py` | Path-scope matching; `scope_report` sorts the observed facts into `in_scope` / `out_of_scope` / `pre_existing` |
 | `work_unit.py`, `dependency.py` | Block shape and DAG validation |
 | `durable_io.py` | Atomic writes and exclusive locks |
+| `journal.py` | Append-only `events.jsonl` with a closed vocabulary of twelve events |
 | `messages.py` | Every English message string |
-| `workflow/compiler.py` | Block list to workflow script |
+| `workflow/compiler.py` | Block list to deterministic workflow script |
 | `workflow/persona.py` | The worker persona and the ask text |
-| `workflow/adapter.py` | Run-id association documents |
 | `quota/` | Quota window observation: `{status, remaining_percent, reset_at}` |
 
 ## Task state
 
-`.glm-conductor/tasks/<task_id>/state.json` has exactly thirteen top-level keys:
+`.glm-conductor/tasks/<task_id>/state.json` has exactly fifteen top-level keys. A ledger written by 3.1 or earlier has no `schema` key: it is shown read-only as `needs_migration`, every write refuses it, and nothing is upgraded automatically.
 
 | Key | Content |
 |---|---|
+| `schema` | always `3` |
 | `task_id`, `goal` | identity |
-| `repository.root` | the repository the task writes to |
+| `repository` | `{root, branch, start_head, dirty_at_start}` — the real baseline recorded at start; `dirty_at_start` lists the changes that already existed, so the task is not blamed for them |
+| `policy` | the effective configuration and budgets frozen at start, each value with its source (`default`, `user`, `project`, `task`) |
+| `roles` | per role: requested model, effective model, and where the effective one came from |
 | `blocks` | the static block list, the same shape as the block file |
 | `status` | `active`, `waiting_user`, `completed`, `cancelled`, `failed` |
-| `assure`, `final_review` | `standard` or `strict` (`strict` requires `final_review`); whether a review is required |
 | `fix_rounds` | fix rounds consumed so far |
-| `workflow_runs[]` | `{run_id, kind, resumed_from, recorded_at}` per launch |
-| `validation` | `{status, change_id, summary, commands, recorded_at}` |
-| `review` | `{reviewer, verdict, change_id, findings, round}`; the verdict is `pending` while the reviewer runs, then `ship`, `fix-first` or `rethink` |
+| `batches[]` | one record per delivery, see below |
+| `delivery` | the latest observed delivery identity (Git fact list) or `null` |
+| `validation` | `{status, delivery, checks, evidence, batches, summary, recorded_at}` — acceptance bound to Git facts |
+| `review` | `{reviewer, verdict, delivery, findings, round, dispatch, recorded_at}` — bound the same way |
+| `cancel` | `null` or `{requested_at, confirmed_at}`: a cancellation waits for the user's confirmation |
 | `resume` | `{mode, max, count, carrier_id, wake_at, armed_at, wake_state}` |
-| `worker_model` | the model the workflow runs on |
 
-`active` and `waiting_user` lead to each other and to any terminal state; a terminal state never reopens. Every write goes through `state.update_task_state`: take the task's exclusive lock, re-read the file strictly (a corrupt or incomplete file is never used as a base), apply the change to the fresh state, validate, replace atomically. Slow observations such as git happen outside the lock. Journal events are appended after the commit, so state and journal agree in normal operation but are not atomic together.
+A batch record has `batch` (a local ordinal, monotonic, never reused), `kind` (`implement` or `fix`), `blocks`, `script` (the compiled workflow script's absolute path), `compiled_at`, `depends_on_batches` (cross-batch success dependencies), `reservation` (`none`, `reserved`, `released`), `submit` (`not_submitted`, `accepted`, `rejected`, `unknown`) and `run` — `{run_id, bound_at, state, stop_reason, source, observed_at, blocks}`. Invariants: at most one reserved batch per task; one `run_id` binds to one batch (a repeated registration is idempotent, binding it elsewhere is refused).
+
+`active` and `waiting_user` lead to each other and to any terminal state; a terminal state never reopens. Every write goes through `state.update_task_state`: take the task's exclusive lock, re-read the file strictly (a corrupt or incomplete file is never used as a base), apply the change, validate, replace atomically. Slow observations such as git happen outside the lock. Journal events are appended after the commit, so state and journal agree in normal operation but are not atomic together.
+
+## Delivery identity
+
+`delivery.observe(repo_root, base_head)` is one read-only Git observation shared by acceptance, the final review and the completion guard. It produces Git-native facts — object ids, modes, paths, status codes — never a hash over file bytes. Four layers:
+
+- `committed`: start HEAD → current HEAD;
+- `index`: HEAD → staged entries;
+- `worktree`: index → working tree;
+- `untracked`: non-ignored untracked files (worktree side only).
+
+One record per path per layer with status, `orig_path` for renames and copies, and both sides' mode and object id. The identity is `head + branch + facts`, compared by list equality: any Git-visible change — a commit, a mode flip, a rename — changes it. `git hash-object` runs without `-w`; nothing is written to the object store. Unsupported Git states (unmerged entries, unreadable submodules) raise `DeliveryError` instead of being ignored.
+
+`ownership.scope_report` sorts the observed facts into three buckets: `in_scope` (inside the blocks' ownership union), `out_of_scope` (blocks the guard), and `pre_existing` (identical to the `dirty_at_start` baseline recorded when the task started, exempt).
 
 ## Journal
 
-`events.jsonl` accepts exactly eight events: `task_started`, `workflow_started`, `validation_recorded`, `review_recorded`, `wake_armed`, `wake_resumed`, `waiting_user`, `task_finished` (with `outcome`). Anything else is rejected before any I/O.
+`events.jsonl` accepts exactly twelve events: `task_started`, `batch_compiled`, `batch_reserved`, `run_bound`, `run_recorded`, `validation_recorded`, `review_recorded`, `wake_armed`, `wake_resumed`, `waiting_user`, `cancel_requested`, `task_finished` (with `outcome`). Anything else is rejected before any I/O.
 
 ## Hooks
 
@@ -84,43 +119,56 @@ plugins/glm-conductor/
 |---|---|---|
 | `Stop` | `stop_gate.py` | Completion guard: block the turn or complete the task |
 | `SessionStart` | `session_start.py` | Injects the recovery context for unfinished tasks |
-| `PermissionRequest` (`CreateWorkflow`) | `permission_request_workflow.py` | Approves the submission according to `auto_approve_workflow` |
+| `PermissionRequest` (`CreateWorkflow`) | `permission_request_workflow.py` | Applies the `auto_approve_workflow` tier when the host raises a confirmation card |
 
 The hooks fail open: a hook that cannot evaluate passes the turn and says so on stderr (`ENFORCEMENT DEGRADED`).
 
-## Stop guard
+## Completion guard
 
 For every task with `status == "active"`, in this order; the first failure blocks the turn with one reason:
 
-1. **Write reservation.** Held by another task: block. Runs were launched but nobody holds the reservation: block.
-2. **In flight.** The last run is newer than the acceptance record: allow without completing, because the workflow is still running and the main session must be able to end its turn. Out-of-scope paths found here are only warned about.
-3. **Ownership.** Every changed path must fall inside the union of the blocks' ownership.
-4. **No run.** At least one workflow run must be recorded: a task whose implementation never went through a workflow is blocked.
-5. **Acceptance.** `validation.status == "passed"` and its `change_id` equals the one computed now.
-6. **Final review.** When `final_review` is on: `review.verdict == "ship"` with a fresh `change_id` passes; a fresh `pending` verdict is allowed through without completing the task, because the reviewer is still running.
+1. **Write reservation.** Held by another task: block. The task still holds live reserved batches but nobody holds the reservation: block.
+2. **Cancellation.** A cancellation was requested and not confirmed while batches are still out (in flight, unsubmitted, or unknown outcome): block until the user confirms.
+3. **No-state-fact runs.** A run recorded as `unknown`: block — without evidence nothing is presumed finished.
+4. **In flight: pass without completing.** A batch whose run has no terminal state yet means the workflow is still running; the turn ends and the host wakes the session with the completion notification.
+5. **Submission facts.** A reserved batch that was never submitted, or one whose `submit` is `unknown`: block — verify first, do not re-dispatch.
+6. **Ownership.** Every fact outside `pre_existing` must fall in the `in_scope` bucket; any `out_of_scope` path blocks.
+7. **No run.** No batch carries a run: block — implementation must go through a workflow.
+8. **Acceptance.** `validation.status == "passed"`, every run-carrying batch is covered by `validation.batches`, and the delivery identity observed now equals the one recorded: otherwise block (`stale`).
+9. **Final review.** When `policy.final_review` is on: a `ship` verdict over the same delivery identity passes; a fresh `pending` whose dispatch is alive passes without completing (the reviewer is still running); an interrupted `pending`, `fix-first` or `rethink` blocks.
 
 All pass: `task.complete` runs and the turn is allowed.
 
-The decision lives in `runtime.completion.evaluate(repo_root, task_id)`. `hooks/stop_gate.py` is only the process shell (budget, stdin, stderr, fail-open), and `conductor finish <task> complete` calls the same function.
+The decision lives in `runtime.completion.evaluate(repo_root, task_id)`. `hooks/stop_gate.py` is only the process shell (budget, stdin, stderr, fail-open), and `conductor finish <task> complete` calls the same function. Timestamps are used for display and diagnostics only — the decisions are derived from facts.
+
+## The next step
+
+`recovery.next_action(task_state)` derives one of exactly eleven values from the recorded facts, and `SessionStart`, `status`, `doctor` and `wake` all show it: `await_submit`, `verify_submit`, `running`, `unknown`, `await_accept`, `await_review`, `review_pending`, `review_verify`, `waiting_user`, `ready_to_finish`, `terminal`. Each value carries an actionable hint.
 
 ## Ordering rules in the task layer
 
-- `record_review` requires a validation record, and requires that no run was launched after it: the final review can only happen after all implementation.
-- `fix-first` increments `fix_rounds`; a `fix-first` past `max_fix_rounds` is rejected and the task is parked in `waiting_user` for the user. `rethink` resets the counter. `pending` records that the reviewer was dispatched: it is not a verdict, never completes the task, and lets the guard pass the turn.
+- `record_validation` observes the delivery identity at record time and covers the run-carrying batches; the final review can only be recorded after all implementation.
+- `fix-first` and `rethink` both increment `fix_rounds` — redoing the analysis is not free. Past `policy.max_fix_rounds` the verdict is recorded and the task is parked in `waiting_user`; only an explicit user authorization (`conductor review ... --extra-round`) buys one more round. `pending` records that the reviewer was dispatched: it is not a verdict, never completes the task, and lets the guard pass the turn.
 - Terminal tasks are frozen: no run, validation, review or resume is recorded on them.
 
 ## Resume carrier
 
-The host allows one automation per session for its whole lifetime, so a chain of scheduled wakes cannot work. The carrier is a background command. `conductor start` returns `{"action": "background", "delay_seconds", "wake_at", "command": "sleep N; echo '<wake line>'"}`; the main session runs the command in the background and records the background task id with `conductor wake --armed`. A quota stop ends the turn; the host-side process keeps counting; its exit wakes the session. `wake <task>` decides from the task state and the budget; `--resume` counts and returns the next command. The limit: an application restart kills the process. The session-start hook then lists the task, and the main session re-arms from the read-only decision's `rearm`. A timer that fires while the task is in `waiting_user` leads to no resume: `wake` answers `waiting_user` and the main session replies with one line. One that fires during a turn that was not interrupted is answered `resume_candidate`; the main session replies with one line because nothing was interrupted. Peak hours: by default the timer never fires from Monday to Friday, 14:00 to 18:00 (UTC+8), when the provider counts usage twice. `plan_wake` moves a wake that would land inside a peak window to the end of that window plus the grace minutes; `skip_peak_hours`, `peak_days` and `peak_windows` configure it. A task in `waiting_user` is never armed.
+The host allows one automation per session for its whole lifetime, so a chain of scheduled wakes cannot work. The carrier is a background command. `conductor start` returns `{"action": "background", "delay_seconds", "wake_at", "command": "sleep N; echo '<wake line>'"}` with a fresh `carrier_id` (32 hex characters, minted per arming); the main session runs the command in the background and records the background task id with `conductor wake --armed`. The wake line is a full command: `conductor wake <task> --resume --carrier <id> --repo <path>`. A resume is counted only when the carrier id matches the one the task armed, so a stale timer or a duplicate completion notification is not billed. `wake <task>` decides from the task state and the budget; `--resume` counts and returns the next command. The limit: an application restart kills the process. The session-start hook then lists the task, and the main session re-arms from the read-only decision's `rearm`. A timer that fires while the task is in `waiting_user` leads to no resume: `wake` answers `waiting_user` and the main session replies with one line. One that fires during a turn that was not interrupted is answered `resume_candidate`. Peak hours: by default the timer never fires from Monday to Friday, 14:00 to 18:00 (UTC+8), when the provider counts usage twice. `plan_wake` moves a wake that would land inside a peak window to the end of that window plus the grace minutes; `skip_peak_hours`, `peak_days` and `peak_windows` configure it. A task in `waiting_user` is never armed.
 
 ## Workflow script
 
-`workflow.compiler.compile_workflow(nodes, task_context)` is deterministic: the same input gives the same bytes. The script declares `NodeResult`, embeds the worker persona, and per stage emits `phase("<labels>")`, one `agent` per block and a `Promise.all` of asks whose results are stored and passed to `report(result)`. Each gated block then gets a bounded `for` loop around `world.run(cmd, args)` that hands a failed gate's output back to the same worker. The script ends with `artifact.markdown("report", ..., { primary: true })` and returns `{ nodes, gate_failures }`. A gate's command name must be a compile-time string literal in the script, so the compiler checks it: a plain executable, no shell, no shell metacharacters.
+`workflow.compiler.compile_workflow(nodes, task_context)` is deterministic: the same input gives the same bytes. The script declares `NodeResult` (`node_id`, `status`, `gate`, `gate_attempts`, `changes`, `local_checks`, `reassessment`, `gaps`), embeds the worker persona, and per stage emits `phase("<labels>")`, one `agent` per block and a `Promise.all` of asks whose results are stored and passed to `report(result)`. A downstream block runs only when all its `depends_on` upstreams finished `complete` with the gate `passed` or `not_applicable`; otherwise its own result is `skipped_dependency` (gate `not_applicable`), propagated along the transitive dependencies, while unrelated branches run normally. Each gated block gets a bounded `for` loop around `world.run(cmd, args)` that hands a failed gate's output back to the same worker, up to the block's `max_attempts` capped by `policy.max_gate_attempts`; a gate whose `world.run` throws (spawn failure, timeout) yields `gate: "error"` and a `failed` block — never a fake success. The script ends with `artifact.markdown("report", ..., { primary: true })` and returns `{ nodes, gate_failures }`. A gate's command name must be a compile-time string literal in the script, so the compiler checks it: a plain executable, no shell, no shell metacharacters.
+
+## Configuration and the permission hook
+
+Merging: `DEFAULTS` ← user file ← project file ← the task's explicit `start` parameters, with a source recorded per key. Two exceptions: `auto_approve_workflow` — the user level is the ceiling, a project file may only lower the tier on the order `off < conductor < path < all`, and an explicit user `off` always asks; `trusted_workspaces` — read from the user file only, a project file carrying it is rejected as an unknown key. A file that exists but cannot be parsed, is not an object, carries an unknown key or an invalid value raises `ConfigError`, and the permission hook abstains for the same reason.
+
+When the host raises a `CreateWorkflow` confirmation card, the `PermissionRequest` hook decides, in this order: invalid payload, event or tool → abstain; configuration via `runtime.config` (import failure → abstain with `ENFORCEMENT DEGRADED`); `mode == off` → abstain; `mode == all` → allow; `mode == path` → allow a script whose real path lies strictly inside the repository; `mode == conductor` (the default) → allow only in a workspace on the user-level trust list, only for an absolute path, and only when the script's real path equals the script of a reserved batch of the task holding this repository's reservation. Everything else abstains, and the normal confirmation card is shown. The hook only ever outputs `allow` — never `deny` — is read-only, does no git, and finishes inside the 5000 ms hook budget. It is not a sandbox and not a replacement for the card: it only shortcuts the card the host would otherwise show.
 
 ## Host surface
 
-Verified on ZCode 4.2.1: dynamic workflows (`CreateWorkflow` by `path`, `report`, `artifact`, `world.run`, and the automatic resume of a workflow after a usage cap), background commands that wake an idle session when they exit, the `Stop`, `SessionStart` and `PermissionRequest` hooks, and the agent model override in the host settings, which takes precedence over an agent's frontmatter.
+Verified on ZCode 4.2.1: dynamic workflows (`CreateWorkflow` by `path`, `report`, `artifact`, `world.run` with a literal command name, workflow states queryable and stoppable, and the automatic resume of a workflow after a usage cap), background commands that wake an idle session when they exit, the `Stop`, `SessionStart` and `PermissionRequest` hooks, "always allow in this session" silencing the hook for the rest of the session, no per-dispatch model parameter for agent dispatches (the model override in the host settings takes precedence over an agent file, then the workspace `.zcode/agents/` copy, then the frontmatter — a pinned `model` requires a reasoning level), and `max_concurrency` not being passed by default.
 
 ## Scale
 
-The runtime and hooks are about eleven thousand lines of Python. The prompt surface is one skill and its size is bounded by `tests/test_prompt_surface.py`; the agents are `glm-reviewer` and `conductor-scout`. The suite under `tests/` covers every module, the hooks as real processes, and the published files as contracts.
+The runtime and hooks are about fifteen thousand lines of Python. The prompt surface is one skill and its size is bounded by `tests/test_prompt_surface.py`; the agents are `glm-reviewer` and `conductor-scout`. The suite under `tests/` covers every module, the hooks as real processes, and the published files as contracts.

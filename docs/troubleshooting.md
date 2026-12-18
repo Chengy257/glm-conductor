@@ -4,24 +4,28 @@ Start with `conductor doctor` and `conductor status`; `conductor` stands for `py
 
 ## The turn is blocked when it ends
 
-The Stop hook blocks the turn with one reason, and the reason names the first failed check.
+The Stop hook blocks the turn with one reason, and the reason names the first failed check. The checks run in this order: reservation → cancellation → submission facts → scope → acceptance → review.
 
 | Reason | Cause | What to do |
 |---|---|---|
 | write reservation held by another task | Another task in this repository still holds the write reservation | Finish or cancel that task with `conductor finish <task> cancel`; the reservation is released with it |
-| missing writer reservation | Runs were launched without a reservation | `conductor status` shows the holder; `conductor launch` records the run and takes the reservation |
-| changed path outside the blocks | A file changed that no block owns | Move the change into a block's ownership with `conductor compile` and a revised block file, or revert it. The guard compares the whole working tree, so files you were already changing before the task started count too: commit or stash them first |
-| no workflow run recorded | The task has no implementation run | Hand the implementation to a workflow: `conductor compile`, `CreateWorkflow`, `conductor launch` |
-| validation missing or stale | No acceptance record, or an owned file changed after it | Read the diff, re-run the verification, `conductor validate <task> passed` |
-| review missing, not `ship`, or stale | `final_review` is on and there is no fresh `ship` verdict | No verdict yet: record it as `pending` with `conductor review <task> glm-reviewer pending`, dispatch `glm-reviewer` once, then record its verdict. `fix-first`: write the fix blocks, hand them to a new workflow, accept again, then dispatch a new `glm-reviewer`. `rethink`: go back to analysis and specify the work again. Stale: review again |
+| missing writer reservation | The task still has reserved batches but nobody holds the reservation | `conductor status` shows the batches; re-take it with `conductor reserve <task> --batch <k>` |
+| cancellation waiting for your confirmation | A cancellation was requested but not confirmed, and batches are still out (running, unsubmitted, or unknown outcome) | Stop the running workflow, record every run's terminal fact with `conductor result`, then `conductor finish <task> cancel` again to confirm; nothing completes while the request is unconfirmed |
+| a run has no state fact | A run was recorded as `unknown` — the submission's result never arrived | Verify with the host (`GetWorkflowRun` / `ListWorkflowRuns`), then record what you saw: `conductor result <task> --batch <k> --run <run_id> --state <s> --source host_observed` |
+| batches reserved but never submitted | A batch holds a reservation with no run | Submit the batch, or give the reservation up: `conductor reserve <task> --batch <k> --release` |
+| submission outcome unknown | A batch's `submit` is `unknown` and has not been verified | Look for the run with `ListWorkflowRuns`; bind the run you find with `conductor launch <task> <run_id> --batch <k>`, or release once you are sure none was started |
+| changed path outside the blocks | A file changed that no block owns | Move the change into a block's ownership with `conductor compile` and a revised block file, or revert it. The guard compares Git facts across the committed, index, worktree and untracked layers, so a change that was already committed counts too — and files you were already changing before the task started are exempt, because the baseline was recorded at start |
+| no workflow run recorded | The task has no implementation run | Hand the implementation to a workflow: `conductor compile`, `conductor reserve`, `CreateWorkflow`, `conductor launch` |
+| validation missing, stale, or not covering every landed batch | No acceptance record, a Git-visible change after it (a commit, a rename, a mode flip), or a batch with a run that the acceptance does not cover | Read the diff, re-run the verification, `conductor validate <task> passed` — the record binds to the delivery facts observed now and covers the batches landed so far |
+| review missing, interrupted, not `ship`, or stale | `final_review` is on and there is no fresh `ship` verdict over the current delivery | No verdict yet: `conductor review <task> glm-reviewer pending`, dispatch `glm-reviewer` once. The pending dispatch was cut: re-record with `--interrupted` and dispatch again. `fix-first`: write fix blocks, a new workflow, accept again, then a **new** `glm-reviewer`. `rethink`: back to analysis. Stale: review again |
 
-- **Stale** means an owned file changed, or a commit was made, after the record was written: the record is bound to the repository state including HEAD. Commit before `validate` or after the task is complete. Otherwise accept again, and review again when the task has a final review.
-- A task whose last run is newer than its acceptance may end the turn: the workflow is still running, and the host wakes the session with the completion notification.
+- **Stale** means the Git delivery facts changed after the record was written — the record is bound to the repository state including HEAD and branch. Commit before `validate`, or after the task is complete. Otherwise accept again, and review again when the task has a final review.
+- A block that came back `skipped_dependency` (its upstream did not finish `complete` with the gate passed) needs the upstream batch re-delivered; once it lands as a real run, the new batch must be accepted and reviewed again before the task can finish.
 - When the main session must end a turn for another reason: `conductor wake <task> --wait`, then `conductor wake <task> --resume` when the work continues.
 
 ## `ENFORCEMENT DEGRADED` on stderr
 
-The hook could not evaluate: not a git repository, a git failure, an invalid ownership pattern. It passed the turn. A degraded pass is not a completion; the task stays active. Tell the user, fix the cause, and end the turn again.
+The hook could not evaluate: not a git repository, a git failure, a configuration file that cannot be parsed, a runtime import that failed. It passed the turn. A degraded pass is not a completion; the task stays active. Tell the user, fix the cause, and end the turn again.
 
 ## A write reservation nobody holds
 
@@ -32,33 +36,49 @@ The hook could not evaluate: not a git repository, a git failure, an invalid own
 | Symptom | Meaning | Action |
 |---|---|---|
 | `errored` | The script itself failed | Edit the script file and `AmendWorkflow` with `path`; finished blocks are reused |
-| `stopped`, reason `provider` or `interrupted` | The provider or the owning process stopped it | `ResumeWorkflowRun` |
-| `stopped`, reason `user` | The user cancelled it | Resume only when the user asks |
+| `stopped`, reason `model`, `provider` or `interrupted` | The model turn, the provider or the owning process stopped it | Record the fact with `conductor result ... --state stopped --stop-reason <r>`, then `ResumeWorkflowRun` |
+| `stopped`, reason `user` | The user cancelled it | Record it the same way; resume only when the user asks |
+| `superseded` | Another run replaced this one | Record the old run as stopped with that reason; keep working with the new run |
 | paused by a usage cap | The workflow hit the 5-hour cap | Nothing to do: ZCode resumes it by itself a minute after the reset |
-| blocks came back `partial` or `blocked`, or `gate_failures` is not empty | The spec was not sufficient | Read the report card, refine the specs, submit a new workflow |
+| blocks came back `partial` or `blocked`, or `gate_failures` is not empty | The spec was not sufficient | Read the report card, refine the specs, reserve and submit a new workflow |
+| blocks came back `skipped_dependency` | Their upstream did not finish `complete` with the gate passed | Fix the upstream block first; the dependency runs again once its upstream lands properly |
 
 ## The session was cut by a quota stop
 
-- A resume timer was armed: the background command exits shortly after the reset and wakes the session with a line starting `[glm-conductor wake]`. The main session runs `conductor wake <task>`, then adds `--resume` when the action is `resume_candidate`.
+- A resume timer was armed: the background command exits shortly after the reset and wakes the session with a line starting `[glm-conductor wake]`. The line is a full command — run it verbatim; it carries `--resume` and the carrier id. A resume counts only when the carrier id matches the one the task armed, so a stale timer from a previous arming or a duplicate completion notification is not billed.
 - The timer fires later than the reset: with `skip_peak_hours` on, a wake that would fall inside a peak window (by default Monday to Friday, 14:00 to 18:00 UTC+8) waits until the window ends. `conductor doctor` says when the current time is inside one.
 - `wake.action` was `none` with `reset_too_far`: the next reset is more than six hours away, so no timer was armed. The task resumes when you come back. A peak-window skip is not a reason for `reset_too_far`: the timer is armed and sleeps until the window ends, even past six hours.
 - The budget is spent: `conductor wake <task>` answers `budget_exhausted` and the next automatic resume parks the task in `waiting_user`. Say "continue": `conductor wake <task> --resume` brings a parked task back to `active` and does not count; on an active task whose budget is spent it parks the task.
 - The wake line arrives while the task is waiting for you, or in the middle of a turn that was not interrupted: reply one line and do not run `--resume`.
 - `no_reset_at`: the quota window could not be read, so nothing was armed.
-- After an application restart the timer is gone. The first message in the new session lists unfinished tasks with their next action; the main session re-arms from `conductor wake <task>`.
+- After an application restart the timer is gone. The first message in the new session lists unfinished tasks with their next action; the main session re-arms from `conductor wake <task>` — a new carrier id is minted, so the old timer cannot bill a resume if it somehow fires.
 - Why not a scheduled automation: the host allows one automation per session for its whole lifetime, so a chain of them cannot work.
 
 ## A confirmation card still appears for the workflow
 
-`conductor config get auto_approve_workflow` shows the mode. Hooks run from the installed plugin cache, so a change takes effect in a new session after the cache is refreshed; a card in a session that predates the change is expected. Under `path` an inline script is still confirmed: submit by `path`.
+With the default `conductor` tier, a card appears the first time a repository submits a workflow, or when the script differs from the one the reserving task compiled, or in a workspace you have not confirmed. Confirming once records the repository root in your user-level `trusted_workspaces`. Check the tier with `conductor config get auto_approve_workflow`, and the trust list with `conductor config trust list`. To stop trusting a repository: `conductor config trust off`. Hooks run from the installed plugin cache, so a configuration change takes effect in a new session after the cache is refreshed; a card in a session that predates the change is expected. Under `path` an inline script is still confirmed: submit by `path`.
+
+## A task created by 3.1 or earlier shows read-only
+
+The ledger of a pre-3.2 task has no `schema` key; the plugin shows it as `needs_migration`, read-only. Nothing is upgraded automatically and every write refuses it: check the task's real state in the repository, then create a **new** task for further work and let the old record stand.
+
+## The slash menu still lists a retired agent
+
+Entries in the `/` menu that the plugin no longer ships (or a model named in the picker that the plugin does not pin) come from leftovers in **ZCode's agent settings**, not from the plugin: the host keeps overrides you set there, and they survive plugin updates. Open **Settings → Subagents** (the host's agent settings) and remove the stale entries.
+
+## The task card shows a different model than requested for `glm-reviewer` or `conductor-scout`
+
+The card shows each role's requested → effective model and its source. When the effective model differs, something overrides the plugin's agent file, in this order: a model override in ZCode's agent settings, then a same-name agent file in the repository's `.zcode/agents/` directory, then the plugin's frontmatter, then the session model. `conductor doctor` lists the overrides it can see; remove the one you do not want in the host's agent settings, or edit the `.zcode/agents/` copy.
+
+## `No reasoning level selected` when dispatching `glm-reviewer` or `conductor-scout`
+
+The agent file pins a `model` without a reasoning level. ZCode refuses to start such an agent: a pinned `model` must come with `thoughtLevel` (or a `$level` suffix in the model id). Fix the frontmatter of whichever file is in effect — the workspace's `.zcode/agents/<agent>.md` copy or the plugin's `agents/<agent>.md` — and start a new session.
 
 ## The worker model
 
 - `--models <path>` rejected the model: the id is not in the list. Check the id with `ListModels`, or pass the host's model list file.
 - The worker model must be `provider/model`, optionally `$level`. A bare alias is rejected.
-- `glm-reviewer` follows the main model. `conductor doctor` lists the overrides set in ZCode's agent settings and warns when one of them is on `glm-reviewer`; remove it in **Settings → Subagents**.
-- `conductor-scout` names `GLM-5.3-Flash` in its frontmatter; an override in ZCode's agent settings takes precedence over it.
-- To change the default for one repository: `conductor config set worker_model <id>`. For every repository: add `--user`.
+- To change the default for one repository: `conductor config set worker_model <id>`. For every repository: add `--user`. The scout and the reviewer have no per-dispatch model parameter; see the section above for how their effective model is decided.
 
 ## `python3` not found
 

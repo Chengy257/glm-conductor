@@ -2,6 +2,38 @@
 
 All notable changes to GLM Conductor are documented here. The 2.x history is preserved on the `archive/v2-docs` branch. In the entries below, `conductor` stands for the plugin's CLI, `python3 <plugin>/runtime/cli.py`.
 
+## 3.2.0 - 2026-12-18
+
+### Added
+
+- `/glm-conductor` is the single entry. Type it with a goal to start a deliverable, or with nothing to see the current task and its next step; status, pause, resume, cancel, handoff export and configuration stay plain chat in the input box.
+- Run facts instead of presumptions. `conductor result` records each run's state (`running`, `completed`, `errored`, `stopped`, `unknown`), the stop reason of a stopped run (`user`, `model`, `provider`, `interrupted`, `superseded`), where the fact came from (`host_observed`, `workflow_reported`, `agent_attested`, `unknown`) and a per-block `status` plus `gate` outcome.
+- Eleven next-step values (`await_submit`, `verify_submit`, `running`, `unknown`, `await_accept`, `await_review`, `review_pending`, `review_verify`, `waiting_user`, `ready_to_finish`, `terminal`) derived from recorded facts and shown the same way by `conductor status`, `doctor`, `wake` and the session-start summary. A task created by 3.1 or earlier is displayed read-only with a hint to migrate by hand; every write refuses it.
+- New configuration keys: `scout_model` / `reviewer_model` (`null` = follow the agent's frontmatter or the session model), `trusted_workspaces` (user-level only), `max_parallel_workers` (`null` = nothing passed to the host), `max_gate_attempts` (5), `max_workflow_runs` (`null` = unlimited), `allow_real_execution` (`true`), `allow_downloads` / `allow_hpc_submit` (`false`), `git_commit` / `git_push` / `git_merge` (`true` / `false` / `false`), `spec_required` (`false`). `conductor config trust on|off|list` manages the confirmed workspaces.
+- `conductor handoff`: a read-only export of a task so another session or machine can pick up the next step without the original chat.
+
+### Changed
+
+- The write reservation is taken before the submission, not at launch. `conductor reserve` reserves the batch; the submission then ends in exactly one recorded outcome — `accepted`, `rejected` or, when the result never arrived, `unknown` to verify before anything else; `conductor launch` only binds the run afterwards.
+- Acceptance and the final review are bound to a Git delivery identity: HEAD, branch and the committed, index, worktree and untracked layers as Git-native facts. A change that leaves the declared block scope is now caught even after it was committed, and any Git-visible change — a commit, a mode flip, a rename — stales the record.
+- The completion guard decides on facts. A run with no state fact (`unknown`) is never treated as finished; a stopped run must carry its real stop reason; an unconfirmed cancellation with batches still out is blocked. Timestamps are display and diagnostics only.
+- `rethink` counts toward the fix-round budget like `fix-first` (redoing the analysis is not free). When the cap is hit the task parks for you, and `conductor review ... --extra-round` is the explicit authorization that buys one more round.
+- The wake line carries a carrier id (`conductor wake <task> --resume --carrier <id>`): only the timer the task armed counts a resume, so a stale timer or a duplicate completion notification is not billed.
+- The default of `auto_approve_workflow` is `conductor`: an untrusted workspace sees one confirmation card for the first submission, and after you confirm, only the exact scripts the reserving task compiled are approved. A repository file can lower the tier but never raise it above what you set at user level; an explicit user-level `off` always asks.
+- Task state has exactly fifteen top-level keys; the run facts, policy, roles and frozen configuration live in `batches`, `policy` and `roles`. The workflow script reports a two-layer result per block (`status` plus `gate`) and a failed gate is retried with the same worker up to the block's `max_attempts`.
+- The plugin no longer passes a concurrency limit to the host by default (`max_parallel_workers` is `null`); set it to a number to send `max_concurrency`.
+
+### Fixed
+
+- The CI workflow is back: the unit suite and lint run on ubuntu and windows runners for every push.
+- A gate command that cannot even start (spawn failure, timeout) no longer reads as a fake success: the block is `failed` with `gate: "error"` and the run's output names the cause.
+- An invalid tier value in any configuration file is now a clear `ConfigError` naming the key and the allowed tier order, instead of an opaque failure at use time.
+
+### Removed
+
+- The two 3.1 slash commands, `run` and `status`. `/glm-conductor` is the one entry that does both.
+- The `change_id` identity and the run-association documents. Delivery identity is Git-native facts, and the run id lives on the batch that reserved it.
+
 ## 3.1.0 - 2026-12-17
 
 ### Added

@@ -5,10 +5,13 @@
 
 纯文件断言，零网络。以仓库根（tests/ 的上一级）为基准定位。
 
-覆盖（v3 P1-E 规格 §3 / §5.2）：
+覆盖（v3 P1-E 规格 §3 / §5.2；v3.2 起含版本锚与决策记录面）：
   1. 双清单一致：marketplace.json 可解析，plugins 里恰有一个
      glm-conductor，其 version 与 .zcode-plugin/plugin.json 的
-     version 相同；plugin.json 的 name 为 glm-conductor；
+     version 相同，且双清单、CHANGELOG 首标题、README 徽章四处
+     版本同为 EXPECTED_VERSION（现锚 3.2.0）；plugin.json 的
+     name 为 glm-conductor；发布面 description（市场顶层自述 +
+     marketplace 条目 + plugin.json，共三处）不含退役词汇；
   2. hooks.json 结构契约：恰三个事件（SessionStart / Stop /
      PermissionRequest）；每条 process 钩子 command=python3、脚本
      路径（${ZCODE_PLUGIN_ROOT}/hooks/ 开头）在磁盘上存在、有
@@ -28,6 +31,8 @@
   7. cli.COMMANDS 恰为按字母序排列的 13 个动词命令；对不存在命令
      调用 cli.main([...]) 退出码为 2；journal.TASK_EVENTS 恰为 v3.2
      十二事件闭词汇表。
+  8. docs/decisions/ 恰有 ADR-001 / ADR-002 / ADR-003 三个 Markdown
+     决策记录。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_contracts -v
@@ -87,6 +92,27 @@ REVIEWER_NO_MODEL = "glm-reviewer"
 # 版本号口径：X.Y.Z（CHANGELOG 标题与 README 徽章同款）
 VERSION_NUMBER_RE = re.compile(r"\d+\.\d+\.\d+")
 
+# v3.2.0 发布面版本锚：双清单、CHANGELOG 首标题、README 徽章四处同值
+EXPECTED_VERSION = "3.2.0"
+
+# 退役词汇黑名单（口径同 tests/test_prompt_surface.py 的
+# FORBIDDEN_PHRASES，另含 solo/delegate 路由词汇；发布面 description
+# 不得出现其中任何一个）
+RETIRED_VOCAB = (
+    "launch interview",
+    "workflow-model-select",
+    "worker-model-pin",
+    "conductor-runner",
+    "conductor-impl",
+    "visual-implementer",
+    "visual-reviewer",
+    "selective route",
+    "route reassessment",
+    "croncreate",
+    "delegability",
+    "solo/delegate",
+)
+
 
 def _parse_frontmatter(text):
     """读 .md 文件的 `--- ... ---` frontmatter → dict（无 frontmatter
@@ -139,6 +165,32 @@ class ManifestContractTest(unittest.TestCase):
         self.assertEqual(
             entry["version"], self._readme_version_badge(),
             "清单版本应与 README.md 第一个版本徽章 version-<X.Y.Z> 一致")
+
+    def test_version_surfaces_are_320(self):
+        """双清单、CHANGELOG 首标题、README 徽章四处版本同为 3.2.0。"""
+        self.assertEqual(self.marketplace["plugins"][0]["version"],
+                         EXPECTED_VERSION)
+        self.assertEqual(self.plugin["version"], EXPECTED_VERSION)
+        self.assertEqual(self._changelog_first_heading_version(),
+                         EXPECTED_VERSION)
+        self.assertEqual(self._readme_version_badge(), EXPECTED_VERSION)
+
+    def test_descriptions_free_of_retired_terms(self):
+        """发布面 description（市场顶层自述、marketplace 条目、
+        plugin.json）不含退役词汇。"""
+        descriptions = (
+            self.marketplace.get("description", ""),
+            self.marketplace["plugins"][0].get("description", ""),
+            self.plugin.get("description", ""),
+        )
+        for index, text in enumerate(descriptions):
+            self.assertTrue(text, "description #%d 不应为空" % index)
+            lowered = text.lower()
+            for phrase in RETIRED_VOCAB:
+                with self.subTest(description=index, phrase=phrase):
+                    self.assertNotIn(
+                        phrase, lowered,
+                        "description #%d 出现退役词汇 %r" % (index, phrase))
 
     def _changelog_first_heading_version(self):
         """CHANGELOG.md 第一个 `## ` 标题中的版本号。"""
@@ -320,6 +372,21 @@ class RuntimeCompilesContractTest(unittest.TestCase):
                 checked += 1
         self.assertGreaterEqual(checked, 20,
                                 "py 文件数异常（解析锚失效）")
+
+
+class DecisionRecordsContractTest(unittest.TestCase):
+    """docs/decisions/ 恰有 ADR-001 / ADR-002 / ADR-003 三个 Markdown
+    决策记录（v3.2 新增发布面契约）。"""
+
+    def test_exactly_three_adr_markdown_files(self):
+        decisions_dir = REPO_ROOT / "docs" / "decisions"
+        files = sorted(p.name for p in decisions_dir.glob("*.md")
+                       if p.is_file())
+        self.assertEqual(
+            files,
+            ["ADR-001-v3-scope.md",
+             "ADR-002-v3.1-roles-and-peak.md",
+             "ADR-003-v3.2-single-entry-and-trust.md"])
 
 
 class CliJournalContractTest(unittest.TestCase):

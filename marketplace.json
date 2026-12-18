@@ -1,18 +1,18 @@
 {
   "name": "glm-conductor",
-  "description": "Marketplace for the GLM Conductor plugin: bounded orchestration for coding agents on ZCode Native Workflows, where the main session analyzes, decides and accepts and a Flash workflow implements, with deterministic gates, one final review per task, a completion guard, resume across quota stops and confirmation-free workflow submission.",
+  "description": "Marketplace for the GLM Conductor plugin: one entry, /glm-conductor, for bounded orchestration on ZCode Native Workflows — the main session analyzes, decides and accepts, a compiled Flash workflow implements, and completion is decided from recorded facts, with per-repository trust after one confirmed first submission.",
   "plugins": [
     {
       "name": "glm-conductor",
-      "version": "3.1.0",
+      "version": "3.2.0",
       "source": "./plugins/glm-conductor",
-      "description": "Bounded orchestration for coding agents on ZCode Native Workflows: the main session analyzes, decides, writes block specs and accepts the result; a GLM-5.3-Flash workflow implements each batch from a compiled static block list, with deterministic gates and bounded in-worker retries, one read-only final review per task, a Stop-hook completion guard, main-session resume across quota stops, and repository-configured confirmation-free workflow submission.",
+      "description": "Bounded orchestration for coding agents on ZCode Native Workflows. One entry, /glm-conductor: the main session analyzes, decides and accepts, a compiled GLM-5.3-Flash workflow implements each batch, and completion is decided from recorded facts — the write reservation, submission evidence, the Git delivery identity, acceptance coverage and the final review. The first workflow submission in a new repository asks once; after you confirm it the repository is trusted, and only the scripts this task reserved run without asking.",
       "displayName": "GLM Conductor",
       "displayName_i18n": {
         "zh-CN": "GLM Conductor"
       },
       "description_i18n": {
-        "zh-CN": "面向 ZCode 的 GLM Conductor 编排插件：主会话分析、决策与验收，Flash 工作流实施；带确定性门、每任务一次终审、完成守卫、额度中断续跑与工作流免确认提交。"
+        "zh-CN": "面向 ZCode 的 GLM Conductor 编排插件：唯一入口 /glm-conductor，主会话分析、决策与验收，Flash 工作流分批实施；完成与否由已记账的事实判定——写预约、提交证据、Git 交付身份、验收覆盖与终审；未信任仓库的首次提交确认一次后按仓库信任。"
       },
       "category": "developer-tools"
     }
