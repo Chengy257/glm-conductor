@@ -1541,6 +1541,7 @@ class TestFinish(CliCase):
                                    "--repo", self.repo)
             self.assertEqual(code, 0, p)
             self.assertEqual(p["status"], status)
+            self.assertEqual(p["wake"], {"action": "none"})
             self.assertEqual(
                 state.load_state(self.repo, task_id)["status"], status)
 
@@ -1627,10 +1628,33 @@ class TestFinish(CliCase):
         self.assertEqual(sorted(p.keys()), ["error"])
         self.assertIn("in flight", p["error"])
 
-    def test_finish_clears_armed_wake_and_outputs_none(self):
-        # 收尾清账本里的计时状态（FX-A 第 2 项）：finish 后
-        # resume.wake_state 为 "none"，wake 指令相应为 none——计时器
-        # 已被主会话停掉，账本不再宣称 armed；carrier_id 保留作历史
+    def test_finish_armed_timer_outputs_stop_on_cancel_and_fail(self):
+        # 计时器武装着收尾（FX-D）：wake 取自收尾之前的快照——armed
+        # → stop + 载体 id（主会话据此停掉后台计时器）；账本里
+        # wake_state 随终态清成 none（FX-A 第 2 项），carrier_id 保留
+        # 作历史
+        blocks = self.owned_blocks_file()
+        for outcome in ("cancel", "fail"):
+            task_id = "t-" + outcome
+            self.run_cli("start", task_id, "goal", "--blocks", blocks,
+                         "--repo", self.repo)
+            self.run_cli("wake", task_id, "--armed", "bg-task-77",
+                         "--wake-at", EXPECTED_WAKE_AT, "--repo", self.repo)
+            code, p = self.run_cli("finish", task_id, outcome,
+                                   "--repo", self.repo)
+            self.assertEqual(code, 0, p)
+            self.assertEqual(sorted(p.keys()),
+                             ["status", "task_id", "wake"])
+            self.assertEqual(p["wake"],
+                             {"action": "stop", "carrier_id": "bg-task-77"})
+            loaded = state.load_state(self.repo, task_id)
+            self.assertEqual(loaded["resume"]["wake_state"], "none")
+            self.assertEqual(loaded["resume"]["carrier_id"], "bg-task-77")
+
+    def test_finish_complete_armed_timer_outputs_stop(self):
+        # complete 路径同样取收尾前的快照：计时器武装 + 完成判定全过 →
+        # 输出 stop + 载体 id；账本 wake_state 清成 none、carrier_id
+        # 保留（借用旧夹具：实施 + 验收 + 武装后完成收尾）
         blocks = self.owned_blocks_file()
         self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--no-review", "--repo", self.repo)
@@ -1653,7 +1677,8 @@ class TestFinish(CliCase):
                                "--repo", self.repo)
         self.assertEqual(code, 0, p)
         self.assertEqual(p["status"], "completed")
-        self.assertEqual(p["wake"], {"action": "none"})
+        self.assertEqual(p["wake"],
+                         {"action": "stop", "carrier_id": "bg-task-77"})
         loaded = state.load_state(self.repo, "t-1")
         self.assertEqual(loaded["resume"]["wake_state"], "none")
         self.assertEqual(loaded["resume"]["carrier_id"], "bg-task-77")

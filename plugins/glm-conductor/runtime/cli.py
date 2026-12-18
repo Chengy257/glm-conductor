@@ -1469,8 +1469,13 @@ def _cmd_review(args):
 
 
 def _cmd_finish(args):
-    """finish <task_id> <complete|fail|cancel>：终态收尾（任务
-    resume.wake_state == "armed" 时输出 stop 指令）。
+    """finish <task_id> <complete|fail|cancel>：终态收尾。
+
+    wake 指令取自收尾之前的状态快照：resume.wake_state == "armed" →
+    {"action": "stop", "carrier_id": <carrier_id>}（提示主会话停掉后
+    台计时器），否则 {"action": "none"}；task_id / status 照旧取收尾
+    之后的状态。快照读失败（任务缺失 → None、JSON 损坏 → ValueError）
+    不抢先抛错——继续走到任务层调用，让它照常抛那条错误。
 
     complete 经 runtime.completion.evaluate 完成判定：只在完成检查全
     部通过时成功（allow → 就地完成任务；pass / block → 退出码 2、任
@@ -1488,16 +1493,32 @@ def _cmd_finish(args):
     repo = _resolve_repo(flags.get("--repo"))
     from runtime import task
 
-    def _wake_of(st):
-        block = st.get("resume") if isinstance(st.get("resume"), dict) \
-            else {}
-        if block.get("wake_state") == "armed":
-            return {"action": "stop", "carrier_id": block.get("carrier_id")}
+    def _resume_snapshot():
+        # 收尾之前读一次 resume 快照（wake 指令的依据）：读失败（任
+        # 务缺失 → None、JSON 损坏 → ValueError）不抢先抛错——返回
+        # 空 resume 块（wake 恒 none），继续走到下面的任务层调用，
+        # 让它照常抛任务层错误
+        try:
+            pre = state.load_state(repo, task_id)
+        except ValueError:
+            pre = None
+        if not isinstance(pre, dict):
+            return {}
+        resume_block = pre.get("resume")
+        return resume_block if isinstance(resume_block, dict) else {}
+
+    def _wake_of(snapshot):
+        # armed → stop + 载体 id（主会话须先停后台计时器）；否则 none
+        if snapshot.get("wake_state") == "armed":
+            return {"action": "stop",
+                    "carrier_id": snapshot.get("carrier_id")}
         return {"action": "none"}
 
     if raw_outcome == "complete":
         # 完成判定：allow = 任务已被判定模块就地完成；pass / block →
-        # 退出码 2，任务状态不变
+        # 退出码 2，任务状态不变（快照在 evaluate 之前取，不放行时
+        # 沿用现有报错路径，不输出 wake）
+        snapshot = _resume_snapshot()
         from runtime import completion
         record = completion.evaluate(repo, task_id)
         if record.get("decision") != completion.DECISION_ALLOW:
@@ -1520,9 +1541,10 @@ def _cmd_finish(args):
             raise ValueError(messages.CLI_FINISH_NOT_READY % reason)
         st = state.load_state(repo, task_id)
         _emit({"task_id": task_id, "status": st.get("status"),
-               "wake": _wake_of(st)})
+               "wake": _wake_of(snapshot)})
         return 0
     if raw_outcome == "cancel":
+        snapshot = _resume_snapshot()
         try:
             st = task.cancel(repo, task_id)
         except ValueError as exc:
@@ -1543,12 +1565,13 @@ def _cmd_finish(args):
                 return 2
             raise
         _emit({"task_id": task_id, "status": st.get("status"),
-               "wake": _wake_of(st)})
+               "wake": _wake_of(snapshot)})
         return 0
     if raw_outcome == "fail":
+        snapshot = _resume_snapshot()
         st = task.fail(repo, task_id)
         _emit({"task_id": task_id, "status": st.get("status"),
-               "wake": _wake_of(st)})
+               "wake": _wake_of(snapshot)})
         return 0
     raise ValueError(messages.CLI_FINISH_OUTCOME_INVALID % (raw_outcome,))
 
