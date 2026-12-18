@@ -311,7 +311,7 @@ class NewKeysValidationTests(unittest.TestCase):
 
 
 class PeakKeysTests(unittest.TestCase):
-    """v3.1 q1 §1.1：自动续跑跳高峰三键的缺省值 / 校验 / 可写面。"""
+    """自动续跑跳高峰三键的缺省值 / 校验 / 可写面。"""
 
     def test_defaults_values(self):
         self.assertIs(config.DEFAULTS["skip_peak_hours"], True)

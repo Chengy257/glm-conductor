@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.quota.parser 单元测试（v2 工作块 B5.1，升级指南 §44）。
+"""runtime.quota.parser 单元测试。
 
 运行：
     python3 -m unittest tests.test_quota_parser -v
 
-全部离线：11 个 §44 fixture（tests/fixtures/quota/）逐一断言 +
+全部离线：11 个 fixture（tests/fixtures/quota/）逐一断言 +
 语义字段判窗 / 回退 / malformed / 助手函数边界用例，不发任何网络请求。
 """
 
@@ -55,7 +55,7 @@ def snapshot_common_asserts(test, snapshot, plan_generation, plan_level,
         set(snapshot.keys()),
         {"provider", "plan_generation", "plan_level", "fetched_at",
          "status", "windows"})
-    test.assertEqual(snapshot["status"], None)  # 解析层恒 None（§28 属调度器）
+    test.assertEqual(snapshot["status"], None)  # 解析层恒 None（评估属 evaluate）
     test.assertEqual(snapshot["provider"], provider)
     test.assertEqual(snapshot["fetched_at"], fetched_at)
     test.assertEqual(snapshot["plan_generation"], plan_generation)
@@ -73,7 +73,7 @@ def snapshot_common_asserts(test, snapshot, plan_generation, plan_level,
         test.assertNotIn("nextResetTime", window)
 
 
-# —— §44 fixture 逐一断言 ——
+# —— fixture 逐一断言 ——
 
 class TestParseFixtures(unittest.TestCase):
 
@@ -175,7 +175,7 @@ class TestParseFixtures(unittest.TestCase):
         self.assertEqual(snapshot["windows"], baseline["windows"])
 
 
-# —— 判窗语义（§26：语义字段，与 type / 位置无关） ——
+# —— 判窗语义（语义字段，与 type / 位置无关） ——
 
 class TestWindowSemantics(unittest.TestCase):
 

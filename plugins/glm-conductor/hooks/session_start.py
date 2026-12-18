@@ -15,7 +15,7 @@
     needs_migration / orphaned 三个发现桶。存在任何内容时把 resume
     context 文本（头部逐字 "GLM CONDUCTOR RESUME CONTEXT"）以
     additionalContext 注入新会话，使主会话无需依赖模型记忆即可续作
-    ——连续性缺口 R2 的机械修复。
+    ——连续性缺口的机械修复。
 
     无任何内容（无未完成任务、无 corrupt / needs_migration /
     orphaned）→ stdout 恒空（完全安静，零噪音）；有 → stdout 单行
@@ -23,7 +23,7 @@
     additionalContext=恢复文本；ZCode 对钩子 stdout 做 Zod 严格校验，
     只接受标准形态，绝不夹带多余顶层键）。
 
-§8.2 纯本地红线（沿袭）：
+纯本地红线：
     本钩子不调模型、不联网、不执行 implementation、不消耗 quota、
     无 git subprocess——只调 recovery.build_recovery_summary /
     render_resume_context 两个本地读取面函数（timeoutMs 5000 内完成；
@@ -77,8 +77,8 @@ DEGRADED_FAILURE_MESSAGE_TEMPLATE = (
 
 
 def repo_root():
-    """返回被检查的仓库根：优先 ZCODE_PROJECT_DIR（ZCode 钩子进程注入，
-    Phase 0 实测），缺失时回退当前工作目录。"""
+    """返回被检查的仓库根：优先 ZCODE_PROJECT_DIR（ZCode 钩子进程注入），
+    缺失时回退当前工作目录。"""
     return os.environ.get("ZCODE_PROJECT_DIR") or os.getcwd()
 
 
@@ -96,7 +96,7 @@ def read_stdin_tolerant():
 
 
 def write_session_witness(raw_session_id):
-    """argv[1] 会话见证写（v2.7.0 W1 L1；fail-open：形态不符 / 任何
+    """argv[1] 会话见证写（fail-open：形态不符 / 任何
     异常都静默跳过，绝不影响主流程恢复注入）。
 
     仅当 raw_session_id 形如 "sess_" 前缀 + 非空余量、且不含 "{"/"}"
@@ -145,7 +145,7 @@ def main():
     """
     read_stdin_tolerant()
 
-    # 会话见证写（v2.7.0 W1 L1）：argv[1] 形态合规才落盘；自吞异常，
+    # 会话见证写：argv[1] 形态合规才落盘；自吞异常，
     # 见证写失败绝不影响后续恢复注入
     raw_session_id = sys.argv[1] if len(sys.argv) > 1 else ""
     write_session_witness(raw_session_id)

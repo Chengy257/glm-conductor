@@ -1,31 +1,52 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.quota.resolver.resolve_window 单元测试（v3 P1-A）。
+"""runtime.quota.resolver.resolve_window 单元测试。
+
+被测对象是包外唯一公共入口 resolve_window(repo_root, *, now=None)：
+恒返回恰五键 {"status", "remaining_percent", "reset_at", "source",
+"family"}，绝不抛异常。全部离线（零网络）：凭证经
+resolver.resolve_credential 注入（或注入 (None, None) 模拟无凭证），
+provider 经 resolver._build_providers 注入 fake（缓存与账本一律落在
+tempdir）。
+
+覆盖：
+  - 四级层级各一条：fresh cache / provider / stale cache / UNKNOWN；
+  - 缓存绑定凭证身份：异身份（指纹不一致）缓存绝不复用（fresh 不
+    放行、stale 不回退），legacy 无指纹缓存保守等同异身份；
+  - 无凭证 → UNKNOWN 且 reset_at 为 None；
+  - 网络异常不外泄消息（只取 kind 分类，绝不透传异常文本）；
+  - 缓存损坏 JSON 视同无缓存；
+  - family：provider 层取探测名，cache 层取缓存 provider 键，无数据
+    → None；未知 provider 键 → None；
+  - now 注入贯通：reset_at 的「未来」判定随注入 now 走；
+  - 机械断言：runtime/quota 包外的生产代码对 quota 的引用只有
+    resolve_window。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_quota_window -v
-
-全部离线（零网络）：unittest.mock.patch 替换
-resolver.resolve_quota_detail 注入固定 detail dict / 异常，绝不触
-真实 provider / 缓存 / 网络。
 """
 
+import json
+import os
+import re
 import sys
+import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
-from runtime.quota import resolver
+from runtime.quota import resolver  # noqa: E402
+
+PLUGIN_ROOT = Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"
 
 NOW = datetime(2026, 9, 1, 10, 0, 0, tzinfo=timezone.utc)
-# §27 形状快照（five_hour 窗余量 50%）；reset 为注入 now 之后的真实
-# 日期（v3 P1-E 起 resolve_window 把 now 透传给
-# earliest_future_reset_at，「未来」判定随注入 now 走，不再依赖
-# 远期日期）。
-SNAPSHOT = {
-    "provider": "fake", "plan_generation": "v3", "plan_level": None,
+NOW_MS_ISO = "2026-09-01T10:00:00.000Z"
+OLD_MS_ISO = "2026-09-01T09:53:20.000Z"  # NOW - 400s（超出 300 秒新鲜期）
+
+GOOD_SNAPSHOT = {
+    "provider": "zai", "plan_generation": "v3", "plan_level": None,
     "fetched_at": "2026-09-01T09:59:59Z", "status": None,
     "windows": [{"kind": "five_hour", "used_percent": 50.0,
                  "remaining_percent": 50.0,
@@ -33,133 +54,355 @@ SNAPSHOT = {
 }
 
 
-def _detail(**overrides):
-    """构造 resolve_quota_detail 形状的固定 detail dict。"""
-    detail = {
-        "status": "AVAILABLE",
-        "source": "provider",
-        "snapshot": SNAPSHOT,
-        "fetched_at": "2026-09-01T09:59:59Z",
-    }
-    detail.update(overrides)
-    return detail
+class WindowCase(unittest.TestCase):
+    """tempdir 夹具 + 统一的凭证 / provider 注入助手。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = self._tmp.name
+
+    def write_cache(self, status, fetched_at=OLD_MS_ISO, snapshot=None,
+                    identity=None, drop_identity=False):
+        """真实缓存路径植入缓存（默认带当前身份指纹的同身份缓存）。"""
+        payload = {
+            "provider": "zai",
+            "fetched_at": fetched_at,
+            "snapshot": (GOOD_SNAPSHOT if snapshot is None else snapshot),
+            "status": status,
+        }
+        if not drop_identity:
+            payload["provider_identity_hash"] = resolver._provider_identity_hash(
+                identity if identity is not None else "test-key-value")
+        os.makedirs(os.path.dirname(resolver._cache_path(self.root)),
+                    exist_ok=True)
+        Path(resolver._cache_path(self.root)).write_bytes(
+            json.dumps(payload, ensure_ascii=False, indent=2,
+                       sort_keys=True).encode("utf-8"))
+        return payload
+
+    def read_cache(self):
+        with open(resolver._cache_path(self.root), "r",
+                  encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def patch_credential(self, key="test-key-value"):
+        """凭证解析注入：(None, None) 模拟无凭证。"""
+        if key is None:
+            return mock.patch.object(resolver, "resolve_credential",
+                                     return_value=(None, None))
+        return mock.patch.object(resolver, "resolve_credential",
+                                 return_value=("env", key))
+
+    def resolve(self, **kwargs):
+        kwargs.setdefault("now", NOW)
+        return resolver.resolve_window(self.root, **kwargs)
 
 
-class ResolveWindowTests(unittest.TestCase):
-    """resolve_window 三类注入（正常 / snapshot None / 异常）。"""
+class FakeProvider(object):
+    """fake quota provider：behavior 为 snapshot dict 或异常实例；
+    fetch 调用记入 calls（零网络 / 一轮探测断言用）。"""
 
-    def test_normal_five_hour_snapshot(self):
-        detail = _detail()
-        with mock.patch.object(resolver, "resolve_quota_detail",
-                               return_value=detail) as fake:
-            result = resolver.resolve_window("/repo", now=NOW)
-            fake.assert_called_once_with("/repo", now=NOW)
+    def __init__(self, behavior):
+        self.behavior = behavior
+        self.calls = []
+
+    def fetch(self, force=False):
+        self.calls.append(force)
+        if isinstance(self.behavior, Exception):
+            raise self.behavior
+        return dict(self.behavior)
+
+
+def fake_factory(providers):
+    """构造 _build_providers 替身：固定返回 [(name, FakeProvider)]，
+    并记录 api_key 入参（凭证透传断言用）。"""
+    recorded = []
+
+    def _factory(api_key):
+        recorded.append(api_key)
+        return list(providers)
+
+    _factory.recorded = recorded
+    return _factory
+
+
+class HierarchyTest(WindowCase):
+    """四级层级各一条（层级与 family 的输出面）。"""
+
+    def test_level1_fresh_cache_no_network(self):
+        self.write_cache("PRESSURE", fetched_at=NOW_MS_ISO)
+        factory = fake_factory([("zai", FakeProvider(GOOD_SNAPSHOT))])
+        with self.patch_credential(), \
+                mock.patch.object(resolver, "_build_providers", factory):
+            result = self.resolve()
         self.assertEqual(result, {
-            "status": "AVAILABLE",
+            "status": "PRESSURE",
+            "remaining_percent": 50.0,
+            "reset_at": "2026-09-01T15:00:00Z",
+            "source": "cache_fresh",
+            "family": "zai",
+        })
+        self.assertEqual(factory.recorded, [])  # 零网络：工厂未被调用
+
+    def test_level1_fresh_cache_unknown_provider_key_gives_family_none(self):
+        self.write_cache("PRESSURE", fetched_at=NOW_MS_ISO)
+        # 缓存 provider 键不在家族词汇内 → family=None，其余照常
+        with open(resolver._cache_path(self.root), "r",
+                  encoding="utf-8") as handle:
+            payload = json.load(handle)
+        payload["provider"] = "mystery"
+        with open(resolver._cache_path(self.root), "w",
+                  encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        with self.patch_credential():
+            result = self.resolve()
+        self.assertEqual(result["source"], "cache_fresh")
+        self.assertIsNone(result["family"])
+
+
+    def test_level2_provider_fetch_success(self):
+        self.write_cache("PRESSURE", fetched_at=OLD_MS_ISO)  # 过期缓存
+        provider = FakeProvider(GOOD_SNAPSHOT)
+        factory = fake_factory([("zai", provider)])
+        with self.patch_credential(), \
+                mock.patch.object(resolver, "_build_providers", factory):
+            result = self.resolve()
+        self.assertEqual(result, {
+            "status": "AVAILABLE",  # evaluate 的产出
             "remaining_percent": 50.0,
             "reset_at": "2026-09-01T15:00:00Z",
             "source": "provider",
+            "family": "zai",
         })
+        self.assertEqual(provider.calls, [True])  # 一轮探测
+        self.assertEqual(factory.recorded, ["test-key-value"])  # 凭证透传
+        cache = self.read_cache()
+        self.assertEqual(sorted(cache),
+                         ["fetched_at", "provider",
+                          "provider_identity_hash", "snapshot",
+                          "status"])  # 缓存形状冻结（五键）
+        self.assertEqual(cache["status"], "AVAILABLE")
+        self.assertEqual(cache["fetched_at"], NOW_MS_ISO)
+        self.assertEqual(
+            cache["provider_identity_hash"],
+            resolver._provider_identity_hash("test-key-value"))
 
-    def test_snapshot_none_degrades_two_fields(self):
-        with mock.patch.object(resolver, "resolve_quota_detail",
-                               return_value=_detail(snapshot=None,
-                                                    status="UNKNOWN",
-                                                    source="none")):
-            result = resolver.resolve_window("/repo")
+    def test_level2_probe_order_zai_then_bigmodel(self):
+        # 探测按 _PROVIDER_ORDER 装配序：第一个 provider 成功即用
+        with mock.patch.object(resolver, "resolve_credential",
+                               return_value=("env", "k1")):
+            built = resolver._build_providers("k1")
+        self.assertEqual([name for name, _cls in built],
+                         [name for name, _cls in resolver._PROVIDER_ORDER])
+        self.assertEqual([name for name, _cls in resolver._PROVIDER_ORDER],
+                         ["zai", "bigmodel"])
+
+    def test_level3_stale_cache_fallback(self):
+        self.write_cache("PRESSURE", fetched_at=OLD_MS_ISO)
+        factory = fake_factory([("zai", FakeProvider(GOOD_SNAPSHOT))])
+        with self.patch_credential(), \
+                mock.patch.object(resolver, "_build_providers", factory), \
+                mock.patch.object(
+                    resolver, "evaluate",
+                    side_effect=RuntimeError("boom")):
+            result = self.resolve()
+        self.assertEqual(result["status"], "PRESSURE")  # 缓存值
+        self.assertEqual(result["source"], "cache_stale")
+        self.assertEqual(factory.recorded, ["test-key-value"])  # 发起了抓取
+        self.assertEqual(self.read_cache()["status"], "PRESSURE")  # 缓存未覆写
+
+    def test_level4_unknown_without_cache_or_provider(self):
+        factory = fake_factory([("zai", FakeProvider(GOOD_SNAPSHOT))])
+        with self.patch_credential(key=None), \
+                mock.patch.object(resolver, "_build_providers", factory):
+            result = self.resolve()
         self.assertEqual(result, {
             "status": "UNKNOWN",
             "remaining_percent": None,
             "reset_at": None,
             "source": "none",
+            "family": None,
         })
+        self.assertEqual(factory.recorded, [])  # 无凭证不构造 provider
+        self.assertFalse(os.path.exists(resolver._cache_path(self.root)))
 
-    def test_snapshot_non_dict_degrades_two_fields(self):
-        snapshot = ["not", "a", "dict"]
-        with mock.patch.object(resolver, "resolve_quota_detail",
-                               return_value=_detail(snapshot=snapshot)):
-            result = resolver.resolve_window("/repo")
-        self.assertEqual(result, {
-            "status": "AVAILABLE",
-            "remaining_percent": None,
-            "reset_at": None,
-            "source": "provider",
-        })
 
-    def test_no_five_hour_window_gives_none_remaining(self):
+class IdentityBindingTest(WindowCase):
+    """缓存绑定凭证身份：指纹不一致（含 legacy 无指纹）绝不复用缓存。"""
+
+    def test_identity_switch_never_reuses_other_account_cache(self):
+        # A 账号抓取落缓存 → 切 B：A 的缓存既不当新鲜快照也不当 stale
+        # 回退——B 的 provider 抓取被真实发起，结果直出 provider 层
+        self.write_cache("PRESSURE", fetched_at=NOW_MS_ISO,
+                         identity="sk-acct-A")
+        factory = fake_factory([("zai", FakeProvider(GOOD_SNAPSHOT))])
+        with self.patch_credential(key="sk-acct-B"), \
+                mock.patch.object(resolver, "_build_providers", factory):
+            result = self.resolve()
+        self.assertEqual(factory.recorded, ["sk-acct-B"])  # 抓取被发起
+        self.assertEqual(result["source"], "provider")  # 非 cache_fresh
+        self.assertEqual(self.read_cache()["provider_identity_hash"],
+                         resolver._provider_identity_hash("sk-acct-B"))
+
+    def test_legacy_cache_without_hash_not_fresh_nor_stale_fallback(self):
+        # legacy 无指纹缓存保守等同异身份：fetch 被发起；失败不回退
+        # → UNKNOWN；成功则覆写为新身份的缓存
+        self.write_cache("PRESSURE", fetched_at=NOW_MS_ISO,
+                         drop_identity=True)
+        factory = fake_factory([("zai", FakeProvider(GOOD_SNAPSHOT))])
+        with self.patch_credential(key="sk-acct-A"), \
+                mock.patch.object(resolver, "_build_providers", factory):
+            result = self.resolve()
+        self.assertEqual(factory.recorded, ["sk-acct-A"])
+        self.assertEqual(result["source"], "provider")
+        self.assertEqual(self.read_cache()["provider_identity_hash"],
+                         resolver._provider_identity_hash("sk-acct-A"))
+
+    def test_same_identity_uses_fresh_cache_fast_path(self):
+        # 同身份新鲜缓存快路径：零网络（工厂零调用）+ cache_fresh
+        self.write_cache("PRESSURE", fetched_at=NOW_MS_ISO,
+                         identity="test-key-value")
+        factory = fake_factory([("zai", FakeProvider(GOOD_SNAPSHOT))])
+        with self.patch_credential(), \
+                mock.patch.object(resolver, "_build_providers", factory):
+            result = self.resolve()
+        self.assertEqual(factory.recorded, [])
+        self.assertEqual(result["source"], "cache_fresh")
+        self.assertEqual(result["status"], "PRESSURE")
+
+    def test_identity_switch_fetch_failure_never_falls_back_foreign(self):
+        # 异身份缓存绝不充当权威 stale 回退：fetch 失败直落 UNKNOWN
+        self.write_cache("PRESSURE", fetched_at=NOW_MS_ISO,
+                         identity="sk-acct-A")
+        factory = fake_factory([("zai", FakeProvider(
+            Exception("secret detail /path?q=1")))])
+        with self.patch_credential(key="sk-acct-B"), \
+                mock.patch.object(resolver, "_build_providers", factory):
+            result = self.resolve()
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertEqual(result["source"], "none")
+        self.assertIsNone(result["remaining_percent"])
+        self.assertIsNone(result["reset_at"])
+        self.assertIsNone(result["family"])
+
+
+class DegradationTest(WindowCase):
+    """降级面：无凭证 / 网络异常不外泄 / 缓存损坏 / now 注入贯通。"""
+
+    def test_no_credential_unknown_reset_at_none(self):
+        # 无凭证 → UNKNOWN 且 reset_at 为 None
+        with self.patch_credential(key=None):
+            result = self.resolve()
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertIsNone(result["reset_at"])
+        self.assertIsNone(result["family"])
+
+    def test_network_error_message_never_leaks(self):
+        # 契约外异常文本绝不外泄（resolve_window 恒不抛、不携带异常文本）
+        factory = fake_factory([("zai", FakeProvider(
+            Exception("secret detail /path?q=1")))])
+        with self.patch_credential(), \
+                mock.patch.object(resolver, "_build_providers", factory):
+            result = self.resolve()
+        blob = json.dumps(result, ensure_ascii=False)
+        self.assertNotIn("secret detail", blob)
+        self.assertNotIn("/path?q=1", blob)
+        self.assertNotIn("Exception", blob)
+        self.assertEqual(result["source"], "none")
+
+    def test_corrupt_cache_treated_as_missing(self):
+        os.makedirs(os.path.dirname(resolver._cache_path(self.root)),
+                    exist_ok=True)
+        Path(resolver._cache_path(self.root)).write_bytes(b"{broken json")
+        with self.patch_credential(key=None):
+            result = self.resolve()
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertEqual(result["source"], "none")
+
+    def test_injected_now_gates_future_reset_selection(self):
+        # now 注入贯通：reset_at 已早于注入 now → 排除出候选（None）；
+        # 未来 reset → 原样返回
         snapshot = {
-            "provider": "fake", "plan_generation": "v3",
-            "plan_level": None, "fetched_at": "2026-09-01T09:59:59Z",
-            "status": None,
-            "windows": [{"kind": "weekly", "used_percent": 10.0,
-                         "remaining_percent": 90.0,
-                         "reset_at": "2026-09-07T00:00:00Z"}],
-        }
-        with mock.patch.object(resolver, "resolve_quota_detail",
-                               return_value=_detail(snapshot=snapshot)):
-            result = resolver.resolve_window("/repo", now=NOW)
-        self.assertEqual(result["remaining_percent"], None)
-        # reset_at 仍取全部已识别窗（含 weekly）的最早未来 reset
-        self.assertEqual(result["reset_at"], "2026-09-07T00:00:00Z")
-        self.assertEqual(result["status"], "AVAILABLE")
-
-    def test_five_hour_not_first_still_selected(self):
-        # 手工构造乱序快照：five_hour 不在首位也按 kind 选中
-        snapshot = {
-            "provider": "fake", "plan_generation": "v3",
-            "plan_level": None, "fetched_at": "2026-09-01T09:59:59Z",
-            "status": None,
-            "windows": [
-                {"kind": "weekly", "used_percent": 10.0,
-                 "remaining_percent": 90.0,
-                 "reset_at": "2026-09-07T00:00:00Z"},
-                {"kind": "five_hour", "used_percent": 75.0,
-                 "remaining_percent": 25.0,
-                 "reset_at": "2026-09-01T15:00:01Z"}],
-        }
-        with mock.patch.object(resolver, "resolve_quota_detail",
-                               return_value=_detail(snapshot=snapshot)):
-            result = resolver.resolve_window("/repo", now=NOW)
-        self.assertEqual(result["remaining_percent"], 25.0)
-        # 最早未来 reset 取两窗中更早的 five_hour 的
-        self.assertEqual(result["reset_at"], "2026-09-01T15:00:01Z")
-
-    def test_reset_already_past_injected_now_gives_none(self):
-        # reset_at 已早于注入的 now → 「未来」判定排除它，reset_at 为
-        # None（观测其余字段不受影响）
-        snapshot = {
-            "provider": "fake", "plan_generation": "v3",
-            "plan_level": None, "fetched_at": "2026-09-01T09:59:59Z",
+            "provider": "zai", "fetched_at": OLD_MS_ISO,
             "status": None,
             "windows": [{"kind": "five_hour", "used_percent": 50.0,
                          "remaining_percent": 50.0,
                          "reset_at": "2026-09-01T09:00:00Z"}],
         }
-        with mock.patch.object(resolver, "resolve_quota_detail",
-                               return_value=_detail(snapshot=snapshot)):
-            result = resolver.resolve_window("/repo", now=NOW)
+        self.write_cache("AVAILABLE", fetched_at=NOW_MS_ISO,
+                         snapshot=snapshot)
+        with self.patch_credential():
+            result = self.resolve()
         self.assertEqual(result["status"], "AVAILABLE")
-        self.assertEqual(result["reset_at"], None)
+        self.assertIsNone(result["reset_at"])  # 已过期：绝不虚构
+        snapshot_future = dict(snapshot, windows=[dict(
+            snapshot["windows"][0], reset_at="2026-09-01T15:00:00Z")])
+        self.write_cache("AVAILABLE", fetched_at=NOW_MS_ISO,
+                         snapshot=snapshot_future)
+        with self.patch_credential():
+            result = self.resolve()
+        self.assertEqual(result["reset_at"], "2026-09-01T15:00:00Z")
 
-    def test_exception_degrades_without_raising(self):
-        with mock.patch.object(resolver, "resolve_quota_detail",
-                               side_effect=RuntimeError("boom")):
-            result = resolver.resolve_window("/repo", now=NOW)
-        self.assertEqual(result, {
-            "status": "UNKNOWN",
-            "remaining_percent": None,
-            "reset_at": None,
-            "source": None,
-        })
 
-    def test_returns_exactly_four_keys(self):
-        with mock.patch.object(resolver, "resolve_quota_detail",
-                               return_value=_detail()):
-            result = resolver.resolve_window("/repo")
+class FamilyAndMechanicalTest(WindowCase):
+    """family 键输出面 + 包外生产代码只经 resolve_window 引用 quota。"""
+
+    def test_result_has_exactly_five_keys(self):
+        with self.patch_credential(key=None):
+            result = self.resolve()
         self.assertEqual(sorted(result),
-                         ["remaining_percent", "reset_at", "source",
-                          "status"])
+                         ["family", "remaining_percent", "reset_at",
+                          "source", "status"])
 
+    def test_zero_secret_in_result_and_cache_file(self):
+        # 凭证安全：返回 dict 与缓存文件序列化后绝不含凭证材料
+        provider = FakeProvider(GOOD_SNAPSHOT)
+        factory = fake_factory([("zai", provider)])
+        with self.patch_credential(key="SECRET-CREDENTIAL-MATERIAL"), \
+                mock.patch.object(resolver, "_build_providers", factory):
+            result = self.resolve()
+        result_blob = json.dumps(result, ensure_ascii=False)
+        with open(resolver._cache_path(self.root), "r",
+                  encoding="utf-8") as handle:
+            cache_blob = handle.read()
+        for blob in (result_blob, cache_blob):
+            self.assertNotIn("SECRET-CREDENTIAL-MATERIAL", blob)
+            self.assertNotIn("key", blob.lower())
+            self.assertNotIn("token", blob.lower())
+        self.assertEqual(factory.recorded,
+                         ["SECRET-CREDENTIAL-MATERIAL"])  # 凭证仅透传工厂
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_production_code_outside_quota_package_only_uses_resolve_window(self):
+        # 机械断言：runtime/quota 包外的生产代码（plugins 树，含 hooks）
+        # 对 quota 的引用只有 resolver.resolve_window
+        quota_dir = PLUGIN_ROOT / "runtime" / "quota"
+        offenders = []
+        for path in sorted(PLUGIN_ROOT.rglob("*.py")):
+            if quota_dir in path.parents or "__pycache__" in path.parts:
+                continue
+            text = path.read_text(encoding="utf-8")
+            # import 级：只允许 from runtime.quota import resolver
+            for match in re.finditer(
+                    r"^\s*(?:from\s+([\w.]+)\s+import\s+([^#\n]+)"
+                    r"|import\s+([\w.]+(?:\s+as\s+\w+)?))",
+                    text, re.MULTILINE):
+                module = match.group(1) or match.group(3)
+                if not module or "quota" not in module:
+                    continue
+                if module != "runtime.quota":
+                    offenders.append("%s: import of %s" % (path, module))
+                    continue
+                names = [n.strip() for n in (match.group(2) or "").split(",")]
+                if names != ["resolver"]:
+                    offenders.append(
+                        "%s: from runtime.quota import %s" % (path, names))
+            # 使用级：quota resolver 名字的属性访问只能是 resolve_window
+            if re.search(r"^\s*from\s+runtime\.quota\s+import\s+resolver\s*$",
+                         text, re.MULTILINE):
+                for attr in re.finditer(r"\bresolver\.(\w+)\s*[(.=]",
+                                        text):
+                    if attr.group(1) != "resolve_window":
+                        offenders.append(
+                            "%s: resolver.%s" % (path, attr.group(1)))
+        self.assertEqual(offenders, [])

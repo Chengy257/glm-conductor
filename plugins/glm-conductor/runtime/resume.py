@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""glm-conductor v3.0 主会话续跑纯函数面（v3 P1-A / P1-C2）。
+"""glm-conductor 主会话续跑纯函数面。
 
 职责：
     主会话被额度耗尽暂停后的「续跑规划 / 后台睡眠唤醒命令 / 再武装
     决策」纯函数面：解析 ISO 时刻、按 reset 时刻 + 宽限分钟规划唤醒
-    （自动续跑默认跳过 provider 高峰时段，v3.1 q1 §1；六小时上限按
+    （自动续跑默认跳过 provider 高峰时段；六小时上限按
     到重置的距离判定，高峰推迟之后另设三十小时绝对上限）、生成后台
-    睡眠命令与唤醒消息、按状态与续跑档位决策。供 P1-B 状态机与 P1-C CLI
-    的 wake 链路调用。本模块是纯函数模块：不读写磁盘，不 import 运
-    行时其它模块，仅 Python 3.7 标准库（datetime / math），零 I/O。
+    睡眠命令与唤醒消息、按状态与续跑档位决策。供状态机与 CLI 的 wake 链路调用。本模块是纯函数模块：不读写磁盘，
+    不 import 运行时其它模块，仅 Python 3.7 标准库（datetime / math），零 I/O。
     唤醒载体为宿主 Bash 的后台模式（sleep N; echo '<message>'）
-    ——宿主一个会话至多允许一条定时任务链，链式再武装不可行（v3
-    P1-C2 规格裁定）。
+    ——宿主一个会话至多允许一条定时任务链，链式再武装不可行。
 """
 
 import math
@@ -76,8 +74,8 @@ def parse_iso_utc(value):
 
     接受 Z 形式 / 时区偏移 / 无时区（按 UTC 处理）三种形态；None /
     空串 / 非 str / 不可解析 → None。Python 3.7 的 fromisoformat 不
-    认 Z 后缀，先改写为 +00:00（口径对齐 runtime.quota.time_utils
-    的规范实现，本模块禁止 import 运行时模块，故就地实现）。
+    认 Z 后缀，先改写为 +00:00（口径与 runtime.quota.time_utils 一致，
+    本模块禁止 import 运行时模块，故就地实现）。
     """
     if not isinstance(value, str) or value == "":
         return None
@@ -106,7 +104,7 @@ def _is_plain_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-# —— 高峰期跳过（v3.1 q1 §1.2）——
+# —— 高峰期跳过 ——
 
 # provider 以 UTC+8 定义高峰时段（智谱官方口径：周一至周五
 # 14:00–18:00），该时区无夏令时——星期与当日时刻的判定、窗口结束
@@ -252,18 +250,18 @@ def wake_message(task_id, repo_root, cli_path, carrier_id) -> str:
 
 
 def decide(status, resume_block) -> str:
-    """主会话恢复入口的续跑动作决策（P1-B 状态机消费）。
+    """主会话恢复入口的续跑动作决策。
 
     判定顺序（首中即返）：
       1. status ∈ TERMINAL_STATUSES → ACTION_NOOP；
       2. status == "waiting_user" → ACTION_WAITING_USER（等用户期间
-         计时器到点不是续跑候选——R1 §2）；
+         计时器到点不是续跑候选）；
       3. resume_block["mode"] != "auto"（resume_block 为 None 或非
          dict 时按 mode="manual"）→ ACTION_NOOP；
       4. count（缺省 0）< max（缺省 0）→ ACTION_RESUME_CANDIDATE；
       5. 否则（auto 且预算用完的活动任务）→ ACTION_BUDGET_EXHAUSTED
          （进行中但预算用完 ≠ 已停下等用户——wake 链路据此把任务停
-         泊进 waiting_user 并给出停计时器的 stop 指令，S1 §3）。
+         泊进 waiting_user 并给出停计时器的 stop 指令）。
     """
     mode = "manual"
     count = 0
@@ -290,7 +288,7 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root,
     依次判定，命中即返回 {"action": "none", "reason": <原因>}：
       1. status ∈ TERMINAL_STATUSES → "terminal"；
       2. status == "waiting_user" → "waiting_user"（等用户期间计时
-         器到点不是续跑候选，v3.1 q1 §2——排在 manual 之前）；
+         器到点不是续跑候选——排在 manual 之前）；
       3. mode != "auto"（resume_block 为 None / 非 dict 时 mode 按
          "manual"）→ "manual"；
       4. max <= 0 → "budget_zero"；

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.quota HTTP 适配器（zai / bigmodel）单元测试（v2 工作块 B5.2）。
+"""runtime.quota HTTP 适配器（zai / bigmodel）单元测试。
 
 运行：
     python3 -m unittest tests.test_quota_adapters -v
@@ -9,9 +9,9 @@
 签名 transport(url, headers, timeout) -> (status, body)）驱动适配器，
 不发任何真实网络请求；默认 urllib 传输除纯单元断言（_NoRedirectHandler
 行为与 opener 组成）外，另以 127.0.0.1 本地回环 http.server 做端到端
-锚定（§5.2 #3：限长读取真上限 / 真实 urllib 路径的重定向禁用），仍
+锚定（限长读取真上限 / 真实 urllib 路径的重定向禁用），仍
 不触 allowlist/https 逻辑、不访问任何外网。
-覆盖：§37 八条安全条款逐条锚定 + 错误分类矩阵 + §34 缓存语义。
+覆盖：八条安全条款逐条锚定 + 错误分类矩阵 + 缓存语义。
 """
 
 import http.client
@@ -81,7 +81,7 @@ def http_error(code):
 
 def snapshot_common_asserts(test, snapshot, provider, plan_level,
                             window_kinds):
-    """成功 snapshot 共有断言：§27 顶层形状 / status 恒 None / windows。"""
+    """成功 snapshot 共有断言：顶层形状 / status 恒 None / windows。"""
     test.assertIsInstance(snapshot, dict)
     test.assertEqual(
         set(snapshot.keys()),
@@ -123,7 +123,7 @@ class TestHappyPath(unittest.TestCase):
         self.assertFalse(
             call["headers"]["Authorization"].startswith("Bearer"))
         self.assertEqual(call["headers"]["Accept"], "application/json")
-        # User-Agent：稳定版本无关标签（v2.6.0 WP-C：不随发布版本漂移）
+        # User-Agent：稳定版本无关标签（不随发布版本漂移）
         self.assertEqual(call["headers"]["User-Agent"], "glm-conductor")
         self.assertEqual(call["timeout"], 1.5)
         # snapshot：fixture five_hour_only → 单窗 lite
@@ -183,7 +183,7 @@ class TestErrorClassification(unittest.TestCase):
 
     def test_transport_exceptions_network(self):
         """URLError / socket.timeout / OSError / http.client.HTTPException
-        → network（v2.6.0 WP-C：HTTPException 家族（IncompleteRead /
+        → network（HTTPException 家族（IncompleteRead /
         BadStatusLine 等）同归 network，不裸泄漏出 fetch）。"""
         for label, exc in (
                 ("URLError", urllib.error.URLError("conn refused")),
@@ -236,7 +236,7 @@ class TestErrorClassification(unittest.TestCase):
         self.assertEqual(exc.kind, "malformed")
 
 
-# —— 安全断言组（§37 逐条锚定） ——
+# —— 安全断言组 ——
 
 class TestSecurity(unittest.TestCase):
 
@@ -260,7 +260,7 @@ class TestSecurity(unittest.TestCase):
 
     def test_no_key_leak_in_all_error_paths(self):
         """注入假 key "sk-test-SECRET"：全部错误路径 str(exc) 不含
-        SECRET（§37：错误消息模板不拼 key）。"""
+        SECRET（错误消息模板不拼 key）。"""
         for label, make in self._ERROR_SCENARIOS:
             with self.subTest(scenario=label):
                 provider = ZaiQuotaProvider(FAKE_KEY, transport=make())
@@ -272,7 +272,7 @@ class TestSecurity(unittest.TestCase):
 
     def test_host_not_in_allowlist_network_and_no_request(self):
         """host 不在 allowlist → 构造期 network 错误，且绝不发起
-        请求（§37 条款 2/5；严格精确匹配，不接受变体）。"""
+        请求（allowlist 与凭证转发纪律；严格精确匹配，不接受变体）。"""
         for host in ("evil.example.com", "api.z.ai.evil.com",
                      "API.Z.AI", "open.bigmodel.cn:8443", ""):
             transport = StubTransport()
@@ -297,7 +297,7 @@ class TestSecurity(unittest.TestCase):
 
     def test_snapshot_has_no_auth_or_raw_fields(self):
         """成功 snapshot 不含 Authorization / key / 任何原始响应字段
-        （§37 条款 7 与 §27 形状；缓存同样干净）。"""
+        （原始响应不落盘与形状纪律；缓存同样干净）。"""
         transport = StubTransport(
             status=200, body=fixture_bytes("unknown_additive_fields.json"))
         provider = BigModelQuotaProvider(FAKE_KEY, transport=transport)
@@ -313,7 +313,7 @@ class TestSecurity(unittest.TestCase):
                 self.assertNotIn("currentValue", serialized)
 
     def test_default_transport_disables_redirects(self):
-        """默认传输禁用重定向（§37 条款 6，纯单元断言，零网络）：
+        """默认传输禁用重定向（纯单元断言，零网络）：
         _NoRedirectHandler.redirect_request 恒返回 None（urllib 约定
         返回 None → 抛 HTTPError，不跟随任何 3xx），且默认 opener
         确实挂载该 handler。"""
@@ -331,7 +331,7 @@ class TestSecurity(unittest.TestCase):
                 for h in opener.handlers))
 
     def test_default_transport_reads_bounded(self):
-        """默认传输只读 max_bytes+1 字节（§37 条款 4）：构造出的
+        """默认传输只读 max_bytes+1 字节（限长读取）：构造出的
         transport 是 make_default_transport(max_bytes) 的产物。"""
         provider = ZaiQuotaProvider(FAKE_KEY)  # 未注入 → 默认传输
         self.assertEqual(provider.max_bytes, _http.DEFAULT_MAX_BYTES)
@@ -340,7 +340,7 @@ class TestSecurity(unittest.TestCase):
         self.assertNotEqual(provider._transport, small._transport)
 
 
-# —— 缓存语义（§34） ——
+# —— 缓存语义 ——
 
 class TestCacheSemantics(unittest.TestCase):
 
@@ -419,7 +419,7 @@ class TestCacheSemantics(unittest.TestCase):
         self.assertEqual(second["provider"], "zai")
 
     def test_cache_nested_mutation_isolated(self):
-        """P1-8：修改返回 snapshot 的嵌套对象（windows 等）不污染 TTL
+        """修改返回 snapshot 的嵌套对象（windows 等）不污染 TTL
         缓存——缓存命中与 force 重取两条路径都返回深拷贝。"""
         transport = StubTransport(
             status=200, body=fixture_bytes("five_hour_only.json"))
@@ -486,7 +486,7 @@ class TestConstructorValidation(unittest.TestCase):
         self.assertEqual(transport.count, 0)  # 校验路径绝不发请求
 
 
-# —— 默认传输离线端到端（§5.2 #3：本地回环 http，仅测传输闭包） ——
+# —— 默认传输离线端到端（本地回环 http，仅测传输闭包） ——
 
 class _BigBodyHandler(http.server.BaseHTTPRequestHandler):
     """恒返回 100KiB body 的回环 handler（限长读取上限锚定用）。"""
@@ -543,7 +543,7 @@ class DefaultTransportEndToEndTest(unittest.TestCase):
     本地回环 http（127.0.0.1 随机端口 + http.server + threading），
     仅测传输闭包本身（限长读取真上限 / 重定向禁用的真实 urllib 路径 /
     200 正常回读），不触 allowlist/https 逻辑——https 由 provider 构造
-    期模板保证（§37 条款 1，transport 本身不限 URL scheme）。
+    期模板保证（transport 本身不限 URL scheme）。
     服务线程以 try/finally 关闭（shutdown + server_close + join）。
     """
 

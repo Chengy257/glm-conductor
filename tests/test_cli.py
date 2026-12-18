@@ -43,6 +43,7 @@ FIXED_WINDOW = {
     "remaining_percent": 90.0,
     "reset_at": RESET_AT,
     "source": "provider",
+    "family": "zai",
 }
 # wake_at = reset + 缺省宽限 5 分钟
 EXPECTED_WAKE_AT = "2026-09-01T11:05:00.000Z"
@@ -262,6 +263,36 @@ class TestStart(CliCase):
         self.assertEqual(p["roles"]["effective"]["reviewer"], "unknown")
         self.assertEqual(p["roles"]["sources"]["reviewer"], "default")
         self.assertEqual(p["roles"]["sources"]["worker"], "task")
+
+    def test_start_workspace_agent_reviewer_source(self):
+        # 工作区级 <repo>/.zcode/agents/glm-reviewer.md 存在 → reviewer
+        # 生效按它（来源 workspace_agent），状态校验放行；任务卡
+        # reviewer 行带该模型与来源，并带「只对文件创建之后启动的会话
+        # 生效」的说明
+        blocks = self.blocks_file()
+        self.write_text(Path(".zcode") / "agents" / "glm-reviewer.md",
+                        "---\nname: glm-reviewer\ndescription: workspace"
+                        " fixture\nmodel: \"account:team-x/model-x\"\n"
+                        "thoughtLevel: max\n---\n\nbody\n")
+        code, p = self.run_cli(
+            "start", "t-wsa", "goal", "--blocks", blocks, "--no-resume",
+            "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        loaded = state.load_state(self.repo, "t-wsa")
+        self.assertEqual(loaded["roles"]["sources"]["reviewer"],
+                         "workspace_agent")
+        self.assertEqual(loaded["roles"]["effective"]["reviewer"],
+                         "account:team-x/model-x")
+        self.assertEqual(p["roles"]["sources"]["reviewer"],
+                         "workspace_agent")
+        self.assertEqual(p["roles"]["effective"]["reviewer"],
+                         "account:team-x/model-x")
+        self.assertIn(
+            "models: reviewer requested default -> effective"
+            " account:team-x/model-x (workspace_agent)", p["task_card"])
+        self.assertIn(
+            "role reviewer: the workspace-level agent file only applies"
+            " to sessions started after it was created", p["task_card"])
 
     def test_start_models_manifest_without_worker_model(self):
         blocks = self.blocks_file()
@@ -2099,7 +2130,7 @@ class TestWake(CliCase):
             state.load_state(self.repo, "t-1")["resume"]["count"], 0)
 
     def test_wake_readonly_rearm_skips_peak_window(self):
-        # 冻结时钟跳峰用例（§4 新增）：只读 wake 的再武装在默认跳峰配
+        # 冻结时钟跳峰用例：只读 wake 的再武装在默认跳峰配
         # 置下落在窗口内时推迟到窗口结束之后，并带 skipped_peak
         blocks = self.blocks_file()
         self.run_cli("start", "t-1", "goal", "--blocks", blocks,
@@ -2498,7 +2529,8 @@ class TestDoctor(CliCase):
         self.assertNotIn("peak hours", quota_check["detail"])
         self.assertEqual(
             quota_check["detail"],
-            "quota window status 'AVAILABLE' (remaining_percent 90.0)")
+            "quota window status 'AVAILABLE' (remaining_percent 90.0,"
+            " family zai)")
 
 
 class TestHandoff(CliCase):

@@ -132,8 +132,8 @@ def compile_pattern(pattern) -> "re.Pattern":
          只保证 match 语义正确，不承诺正则字符串形态。
       5. 纯字面量模式（不含 * 与 ? 的裸路径，如 "src/auth.ts" / "src/auth"）
          兼具两种语义：exact 文件匹配 + 目录前缀匹配——编译为
-         ^literal(/.*)?$，即 "src/auth" 等价 "src/auth/**"（§11 的
-         directory prefix 形式；仍按路径段边界匹配，"src/auth" 不覆盖
+         ^literal(/.*)?$，即 "src/auth" 等价 "src/auth/**"（directory
+         prefix 形式；仍按路径段边界匹配，"src/auth" 不覆盖
          "src/authentication.ts"）。含通配符的模式不享受该前缀语义。
       6. 非法模式抛 OwnershipError（消息含模式原文）：
            - 空路径段：连续 "//"、首 "/"、尾 "/"（含空串模式）；
@@ -318,7 +318,7 @@ def scope_report(facts, scopes, dirty_at_start):
     }
 
 
-# —— v2.4 编译期阶段规划（Phase 1 工作包 P1-C；本节纯追加，上方语义不动） ——
+# —— 编译期阶段规划 ——
 #
 # 背景（W0 F9）：宿主对同一文件的并发写是 silent last-writer-wins，
 # 启动前这道编译期检查是唯一冲突屏障。本节只做确定性规划：
@@ -538,7 +538,7 @@ def scopes_overlap(scope_a, scope_b) -> bool:
 
 
 def plan_stages(nodes) -> "list[list[str]]":
-    """确定性阶段规划：同阶段成员 ownership 两两不相交（P1-C）。
+    """确定性阶段规划：同阶段成员 ownership 两两不相交。
 
     算法三句：
       1. 先做静态校验（work_unit.validate_node 逐节点 +
@@ -558,8 +558,7 @@ def plan_stages(nodes) -> "list[list[str]]":
         → OwnershipConflictError（消息点名节点 id 与 scope 原文；
         预检在任何分组发生之前完成，单节点图同样拦截）。
     """
-    # 懒导入：保持本文件既有导入区与模块级依赖不动（v2.3 时代
-    # 的既定先例）
+    # 懒导入：把重依赖移进函数体，保持模块导入面轻
     from runtime import dependency, work_unit
     if not isinstance(nodes, list):
         raise ValueError(

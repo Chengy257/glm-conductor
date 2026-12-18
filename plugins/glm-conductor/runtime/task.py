@@ -1352,7 +1352,7 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
     # 修复轮上限预检（锁外快速失败）：fix-first / rethink 命中且没有
     # extra_round 授权 → 不记录本次评审——先把活动任务停泊进
     # waiting_user（一次状态事务；已是 waiting_user 不重复迁移），再
-    # 抛上限错误（R1 §8）
+    # 抛上限错误
     fix_rounds = st.get("fix_rounds")
     if isinstance(fix_rounds, bool) or not isinstance(fix_rounds, int):
         fix_rounds = 0

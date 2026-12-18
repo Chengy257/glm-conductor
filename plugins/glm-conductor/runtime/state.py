@@ -143,9 +143,10 @@ POLICY_KEYS = ("assure", "final_review", "max_fix_rounds", "max_resumes",
                "max_parallel_workers", "max_gate_attempts", "max_workflow_runs",
                "allow_real_execution", "allow_downloads", "allow_hpc_submit",
                "git_commit", "git_push", "git_merge", "spec_required")
-# roles.sources 的取值词汇（effective 观察不到时值本身为 "unknown"）
-ROLE_MODEL_SOURCES = ("default", "user", "project", "task", "frontmatter",
-                      "host", "unknown")
+# roles.sources 的取值词汇（恰七值；effective 观察不到时是值本身写
+# "unknown"，来源从不用它）
+ROLE_MODEL_SOURCES = ("task", "user", "project", "default", "host",
+                      "frontmatter", "workspace_agent")
 # policy.sources 的取值词汇（冻结策略来源三级 + 任务显式）
 _POLICY_SOURCES = ("default", "user", "project", "task")
 

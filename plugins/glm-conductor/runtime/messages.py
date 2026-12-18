@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""GLM Conductor runtime 用户可见消息常量（v2.6.1 W3a 单源集中面）。
+"""GLM Conductor runtime 用户可见消息常量。
 
 职责：
     CLI 面用户可见字符串的单一常量源：runtime/cli.py 的 USAGE 与全部
-    用户可见消息（v3 P1-C：缺命令 / 未知命令 / 用法错误 / 各命令参数
+    用户可见消息（缺命令 / 未知命令 / 用法错误 / 各命令参数
     取值拒绝），runtime/task.py 的生命周期拒绝文案、runtime/state.py
     的盘面拒绝消息、runtime/writer_guard.py
     的持有人 / 冲突结构校验消息。

@@ -16,7 +16,7 @@
         （英文，<task_id> 等占位以实际事实替换）；无任何内容时返回
         ""（钩子据此完全静默，零噪音）。
 
-§8.2 纯本地红线（沿袭）：
+纯本地红线：
     本模块不调模型、不联网、不执行 implementation、不消耗 quota、
     无 git 子进程——只用 runtime.state 的本地文件读取面
     （discover_tasks / load_state）、runtime.task 的派生助手

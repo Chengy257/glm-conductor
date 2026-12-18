@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""hooks 完整进程入口测试（终审修复块 R2 §5）。
+"""hooks 完整进程入口测试。
 
 现有钩子测试在进程内直接调用函数（test_completion_guard /
 test_auto_approve_workflow）；本文件一律以 subprocess 运行**真实的钩子

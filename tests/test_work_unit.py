@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.work_unit v3.0 新增可选块字段（label / gate / max_attempts）单元测试（P2-I）。
+"""runtime.work_unit 可选块字段（label / gate / max_attempts）单元测试。
 
 仅 Python 3 标准库（unittest），零第三方依赖、零磁盘 I/O。
 
-覆盖（P2-I §1 + 终审修复块 R2 的 id 格式规则）：
+覆盖：
     - NODE_OPTIONAL_KEYS 含三个新键；
     - new_node：给出时写入、None 时不写键、gate 复制为新 list、
       非法形状抛 TypeError / ValueError；

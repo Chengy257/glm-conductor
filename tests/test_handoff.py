@@ -3,7 +3,7 @@
 """runtime.handoff 测试：任务级 handoff 的构建与渲染（Spec / Git /
 Decisions and authorizations / Models 小节）。
 
-覆盖（规格 §8）：
+覆盖：
   - Markdown 含全部小节（含四个新小节）；
   - --out / 默认 / --json 三种输出形态一致（同一 data，信息相同）；
   - 放进用户目录的假凭证内容绝不出现在任何形态的输出里；

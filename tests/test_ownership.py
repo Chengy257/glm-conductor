@@ -166,7 +166,7 @@ class TestMatchPath(unittest.TestCase):
 
     def test_bare_path_is_exact_and_dir_prefix_form(self):
         # 裸路径（不含 glob）= exact file + directory prefix 双语义：
-        # "src/auth" 等价 "src/auth/**"（§11 directory prefix 形式），
+        # "src/auth" 等价 "src/auth/**"（directory prefix 形式），
         # 仍按路径段边界匹配——不命中同前缀字符串开头的兄弟文件
         self.assertTrue(ownership.match_path("src/auth", ["src/auth"]))
         self.assertTrue(ownership.match_path("src/auth/x.ts", ["src/auth"]))

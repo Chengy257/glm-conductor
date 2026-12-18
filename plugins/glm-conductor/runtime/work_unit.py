@@ -1,29 +1,28 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""GLM Conductor v2.4 静态节点数据层（Phase 1 工作包 P1-B）。
+"""GLM Conductor 静态节点数据层。
 
 职责：
-    Work Unit 在 v2.4 里退化为「静态节点」：只声明编译期事实
-    （目标、依赖、所有权、接口面），不再携带任何运行时状态。
-    状态 / 转换表 / 重试记账 / 结果历史 / 验证生命周期等运行时
-    语义全部移除（v2.4 Phase 2 起执行面退役，节点在编译期
-    被规划进 Workflow 拓扑，不存在运行中改状态的通道）。本模块
+    Work Unit 只声明编译期事实（目标、依赖、所有权、接口面），
+    不携带任何运行时状态：状态 / 转换表 / 重试记账 / 结果历史 /
+    验证生命周期等运行时语义一概不存在——节点在编译期被规划进
+    Workflow 拓扑，不存在运行中改状态的通道。本模块
     是纯数据层（零 I/O、零网络、零第三方依赖）：
       - 构造：new_node() 构造静态节点 dict（可选字段缺省空列表）；
       - 校验：validate_node() 返回英文错误列表（空列表 = 合法），
         错误路径前缀形如 node.<字段名>，聚合全部错误不短路。
 
-静态节点形状（v2.4 Phase 1 语义核心规格 §3 + v3.0 P2-I 新增块字段）：
+静态节点形状：
       - 必填：id / objective / depends_on / ownership；
       - 可选数组：interfaces / constraints / local_check（字符串数组，
         缺省空列表，local_check 允许为空——静态声明无「必填非空」
         语义，是否执行归编译后的 Workflow 侧）；
-      - 可选块字段（P2-I）：label（非空字符串，阶段名用用户的语言）、
+      - 可选块字段：label（非空字符串，阶段名用用户的语言）、
         gate（命令数组，长度 ≥ 1，每项非空字符串；gate[0] 是命令名，
         其余是参数）、max_attempts（整数（bool 不算），1 ≤ 值 ≤ 5）。
         三者缺省不写入键（返回 dict 只含给出的键）。
 
-不提供（v2.3 遗留面，随 v2.3 执行面一并退役，W6 已删除）：
+不提供（运行时状态通道）：
     status / WU_TRANSITIONS / transition / attempt / record_attempt /
     result / verification 及任何改写这些字段的兼容 setter——本模块
     的 dict 里根本没有这些键，也不接受向其回填。
@@ -35,13 +34,9 @@
     面在此处统一把关。
 
 依赖：
-    仅标准库 re（节点 id 格式校验）；与 v2.3 遗留实现（已随执行面
-    删除）无任何导入关系；Phase 1 新代码（U4 workflow 编译器等）
-    禁止导入任何执行面模块。
+    仅标准库 re（节点 id 格式校验），零 I/O、零网络；本模块不导入
+    任何运行时执行面模块。
 
-来源：
-    docs/roadmap/V2_4_PHASE_1_NATIVE_SEMANTIC_CORE_SPEC.md §3
-    + docs/roadmap/V2_4_PHASE_1_WORKFLOW_EXECUTION_PLAN.md U2。
 """
 
 import re
@@ -50,7 +45,7 @@ import re
 
 # 必填键（静态节点声明的事实四元组）
 NODE_REQUIRED_KEYS = ("id", "objective", "depends_on", "ownership")
-# 可选键（字符串数组，缺省空列表 + v3.0 P2-I 块字段）
+# 可选键（字符串数组缺省空列表；label / gate / max_attempts 为可选块字段）
 NODE_OPTIONAL_KEYS = ("interfaces", "constraints", "local_check",
                       "label", "gate", "max_attempts")
 # 可选字符串数组键（NODE_OPTIONAL_KEYS 的数组子集，validate_node
@@ -68,7 +63,7 @@ NODE_ID_FORMAT_MESSAGE_TEMPLATE = (
     "alphanumerics and hyphens)")
 
 
-# —— 内部消息助手（沿用 v2.3 遗留实现的错误消息风格） ——
+# —— 内部消息助手 ——
 
 def _str_list_errors(path, value):
     """校验「字符串数组」：值必须是 list 且每项为非空 str。"""
@@ -155,11 +150,11 @@ def new_node(node_id, objective, *, depends_on=(), ownership=(),
       - depends_on / ownership / interfaces / constraints / local_check：
         必须是 list 或 tuple（否则 TypeError），各项必须是非空 str
         （否则 ValueError）；入参一律复制为新的 list；
-      - label（P2-I）：给出时必须是非空 str（非 str → TypeError，
+      - label：给出时必须是非空 str（非 str → TypeError，
         空串 → ValueError）；
-      - gate（P2-I）：给出时必须是 list 或 tuple 且各项非空 str
+      - gate：给出时必须是 list 或 tuple 且各项非空 str
         （复用 _copy_str_list），复制为新的 list；
-      - max_attempts（P2-I）：给出时必须是 int 且 bool 不算
+      - max_attempts：给出时必须是 int 且 bool 不算
         （bool → TypeError），1 ≤ 值 ≤ 5（越界 → ValueError）。
 
     缺省值：

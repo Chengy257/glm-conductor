@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.dependency（v2.4 纯 DAG 语义）单元测试（Phase 1 工作包 P1-B）。
+"""runtime.dependency（纯 DAG 语义）单元测试。
 
 仅 Python 3 标准库（unittest），零第三方依赖、零磁盘 I/O。
 
@@ -98,7 +98,7 @@ class GraphErrorsTest(unittest.TestCase):
         errors = dependency.graph_errors(graph)
         self.assertIn("nodes[0] must be a JSON object", errors)
         # id 非法的节点只报 id：节点无法定位，其 depends_on 不再展开
-        # （沿用 v2.3 遗留实现同语义）
+
         self.assertIn("nodes[1].id must be a non-empty string", errors)
         self.assertNotIn("nodes[1].depends_on[0] must be a non-empty string",
                          errors)

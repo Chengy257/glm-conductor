@@ -75,11 +75,8 @@ v3.2 编排约束：
 依赖：
     仅 Python 3 标准库（json）+ runtime.work_unit /
     runtime.dependency / runtime.ownership / runtime.workflow.persona
-    （均无 v2.3 执行面遗留）。
+    （全部为编译期纯函数设施）。
 
-来源：
-    docs/roadmap/V2_4_PHASE_1_NATIVE_SEMANTIC_CORE_SPEC.md §5（前身）
-    + docs 分支规格 v3.2（依赖成功门与两层结果契约）。
 """
 
 import json

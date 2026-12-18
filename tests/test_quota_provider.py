@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.quota.provider 单元测试（v2 工作块 B5.1）。
+"""runtime.quota.provider 单元测试。
 
 运行：
     python3 -m unittest tests.test_quota_provider -v
@@ -25,7 +25,7 @@ from runtime.quota.provider import (
 class TestAllowedHosts(unittest.TestCase):
 
     def test_allowed_hosts_exact_content(self):
-        """§37 初始 allowlist：恰好两个 host，顺序稳定。"""
+        """初始 allowlist：恰好两个 host，顺序稳定。"""
         self.assertEqual(ALLOWED_HOSTS, ("api.z.ai", "open.bigmodel.cn"))
         self.assertEqual(len(ALLOWED_HOSTS), 2)
 
@@ -36,7 +36,7 @@ class TestAllowedHosts(unittest.TestCase):
 class TestErrorKinds(unittest.TestCase):
 
     def test_error_kinds_vocabulary(self):
-        """kind 词汇表：五类，供上层 fail-open 决策（§28）。"""
+        """kind 词汇表：五类，供上层 fail-open 决策。"""
         self.assertEqual(
             ERROR_KINDS,
             ("auth", "unavailable", "malformed", "network", "unknown"))
@@ -69,11 +69,11 @@ class TestQuotaProviderError(unittest.TestCase):
         text = str(exc)
         self.assertIn("quota 查询失败", text)
         self.assertIn("auth", text)
-        # v2.6.1 W5b：__str__ 包装随 QuotaProviderError 英文化改为半角括号
+        # __str__ 包装为半角括号
         self.assertEqual(text, "quota 查询失败 (kind=auth)")
 
     def test_str_never_contains_credentials(self):
-        """§37 代码级锚点：str 只含 message+kind，绝不含凭证。
+        """代码级锚点：str 只含 message+kind，绝不含凭证。
 
         假想凭证从未进入 message——断言异常文本不会自行携带任何
         凭证形态的内容（凭证零落盘纪律：本类自身不附加、调用方
@@ -92,7 +92,7 @@ class TestQuotaProviderError(unittest.TestCase):
         for kind in ERROR_KINDS:
             with self.subTest(kind=kind):
                 exc = QuotaProviderError("端点不可用", kind)
-                # v2.6.1 W5b：__str__ 包装随 QuotaProviderError 英文化改为半角括号
+                # __str__ 包装为半角括号
                 self.assertEqual(str(exc), "端点不可用 (kind=%s)" % kind)
 
 
@@ -115,7 +115,7 @@ class TestQuotaProviderBase(unittest.TestCase):
                     QuotaProvider("zai", bad_host)
 
     def test_fetch_not_implemented(self):
-        """基类 fetch 是抽象契约：适配器（B5.2）必须实现。"""
+        """基类 fetch 是抽象契约：适配器必须实现。"""
         provider = QuotaProvider("zai", "api.z.ai")
         with self.assertRaises(NotImplementedError):
             provider.fetch()

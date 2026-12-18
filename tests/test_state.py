@@ -226,8 +226,8 @@ class TestVocabularyConstants(unittest.TestCase):
             "git_commit", "git_push", "git_merge", "spec_required"))
         self.assertEqual(len(state.POLICY_KEYS), 14)
         self.assertEqual(state.ROLE_MODEL_SOURCES,
-                         ("default", "user", "project", "task",
-                          "frontmatter", "host", "unknown"))
+                         ("task", "user", "project", "default",
+                          "host", "frontmatter", "workspace_agent"))
 
     def test_kept_vocabulary_constants(self):
         self.assertEqual(state.TASK_STATUSES,
@@ -529,7 +529,8 @@ class TestRepositoryPolicyRoles(TempRepoTest):
             errors,
             [messages.STATE_ROLES_SOURCES_VALUE_INVALID
              % ("reviewer", "galaxy",
-                "default, user, project, task, frontmatter, host, unknown")])
+                "task, user, project, default, host, frontmatter,"
+                " workspace_agent")])
 
 
 # —— 4. blocks ——

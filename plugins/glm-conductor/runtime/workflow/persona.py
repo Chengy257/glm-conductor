@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""GLM Conductor v3.0 原生 Workflow 文本工人 persona（编译器 2.0，P2-I）。
+"""GLM Conductor 原生 Workflow 文本工人 persona。
 
 职责：
     普通文本实施通道的唯一权威 persona / ask 文本来源：
       - TEXT_WORKER_PERSONA：文本工人的系统级人设与执行纪律，供
         compiler 生成的 Workflow 脚本以 actor persona 形式内嵌
-        （W0 事实：宿主 runtime 不消费插件 agent 定义，角色仿真必须
-        把 persona 文本复制进脚本——docs/reviews/
-        ZCODE_3_14_NATIVE_WORKFLOW_RESULTS.md W0/WF-02）；
+        （宿主 runtime 不消费插件 agent 定义，角色仿真必须
+        把 persona 文本复制进脚本）；
       - build_ask(node, task_context)：单块 ask 指令文本——objective、
         ownership、interfaces、constraints、local_check、gate、结果契约
         （WorkerResult 六字段）与策略 restrictions 逐节展开，随节点经
@@ -17,24 +16,19 @@
         文本（prefix / separator / suffix 字符串常量），生成源把它们
         与命令输出尾部拼接后交回同一个 worker。
 
-语义来源：
-    自 v2.3 实施者代理定义迁移语义：只执行所给有界 objective；尊重
+语义纪律：
+    只执行所给有界 objective；尊重
     ownership / interfaces / constraints；不重新设计架构；模糊处返回
     reassessment 重估请求而非自行决策；诚实运行可选 local_check；
     门失败时只修输出指出的问题；返回结构化实施结果。本模块文本与
-    compiler 生成源零 permit / lease / receipt 词汇（U4 禁词扫描锚定）。
+    compiler 生成源零 permit / lease / receipt 词汇。
 
 依赖：
     零导入（纯字符串构造），与 runtime 其他模块无导入关系。
-
-来源：
-    docs/roadmap/V2_4_PHASE_1_NATIVE_SEMANTIC_CORE_SPEC.md §5（persona.py）
-    + .local-dev/v3/p2-i.md §2（v3.0 编译器 2.0）。
 """
 
-# 文本工人 persona（唯一权威来源；compiler 原样内嵌进生成脚本）。
-# v3 口径：编译期计划替代主会话路由（v2 的 "routing decisions" 词汇
-# 已去除），执行纪律全保留，新增门重试纪律一条。
+# 文本工人 persona（唯一权威来源；compiler 原样内嵌进生成脚本），
+# 编译期计划替代主会话路由，执行纪律全保留，含门重试纪律一条。
 TEXT_WORKER_PERSONA = """\
 You are the text implementation worker (text worker) inside a GLM Conductor native Workflow. The compile-time plan has already fixed the block order, ownership boundaries, and interfaces; the script hands you one bounded objective;\
  your job is to execute that objective precisely, not to redesign the architecture.

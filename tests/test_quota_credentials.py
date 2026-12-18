@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.quota.credentials 单元测试（v2 工作块 B5.4，§36 凭证解析）。
+"""runtime.quota.credentials 单元测试（凭证解析）。
 
 覆盖：
   - env 优先：GLM_CONDUCTOR_QUOTA_API_KEY 非空 str 命中 → ("env", 值)；
@@ -13,7 +13,7 @@
   - 优先级：env 与 config 同时可用 → env 胜；
   - 缺省 config_path：expanduser(~/.zcode/v2/config.json)（HOME/
     USERPROFILE 注入 tempdir 验证，不触真实用户目录）；
-  - 凭证纪律锚定（§37）：全程零 print（monkeypatch builtins.print
+  - 凭证纪律锚定：全程零 print（monkeypatch builtins.print
     断言未调用）、配置文件字节不变、目录无新增文件。
 
 【零网络 / 零真实凭证纪律】本文件全部测试只读写 tempdir，不发任何
@@ -34,7 +34,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 
 from runtime.quota.credentials import (CREDENTIAL_SOURCES, DEFAULT_CONFIG_PATH,
-                                       ENV_VAR, PROVIDER_KEY, describe_modes,
+                                       ENV_VAR, PROVIDER_KEY,
                                        resolve_credential)
 
 # 假 key（含 SECRET 标记：纪律断言复用同一标记）
@@ -42,7 +42,7 @@ FAKE_KEY = "sk-test-SECRET"
 
 
 def standard_payload(key=FAKE_KEY):
-    """§36 实测的 ZCode provider 配置标准结构。"""
+    """实测的 ZCode provider 配置标准结构。"""
     return {"provider": {PROVIDER_KEY: {"options": {"apiKey": key}}}}
 
 
@@ -79,14 +79,6 @@ class ConstantsTest(unittest.TestCase):
         self.assertEqual(PROVIDER_KEY, "builtin:bigmodel-coding-plan")
         self.assertEqual(CREDENTIAL_SOURCES, ("env", "zcode-provider"))
         self.assertIsNone(DEFAULT_CONFIG_PATH)
-
-    def test_describe_modes_vocabulary(self):
-        modes = describe_modes()
-        self.assertTrue(set(modes) >= {"native", "provider-api",
-                                       "unavailable"})
-        for text in modes.values():
-            self.assertIsInstance(text, str)
-            self.assertNotEqual(text, "")
 
 
 class EnvPriorityTest(TempDirFixture):
@@ -233,7 +225,7 @@ class DefaultPathTest(TempDirFixture):
 
 
 class DisciplineTest(TempDirFixture):
-    """凭证纪律锚定（§37）：零 print、配置文件字节不变、零新增文件。"""
+    """凭证纪律锚定：零 print、配置文件字节不变、零新增文件。"""
 
     def _patch_home_safely(self):
         patcher = unittest.mock.patch.dict(

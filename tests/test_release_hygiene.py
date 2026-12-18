@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""发布面卫生定向测试（v3 P1-E 改写：退役机制删除后的引用完整性）。
+"""发布面卫生定向测试（退役机制删除后的引用完整性）。
 
 覆盖下列卫生项的静态 / 完整性面（行为面归各域测试文件）：
-  1. v3 P1-E §1 删除的退役机制文件引用完整性（carrier /
+  1. 已删除的退役机制文件引用完整性（carrier /
      workflow.submission / quota.report / runtime.commands 空包）：
      - 模块文件已删、import 级不可达（ModuleNotFoundError）；
      - 生产源零 import 残留（grep 级：import / from-import 两形态；
@@ -13,8 +13,7 @@
        import——不在契约内）；
      - runtime 包全部子模块可独立 import（删除未留下悬空引用）。
   2. hooks.json 自述版本无关：description 不再携带本插件版本号
-     （「GLM Conductor hooks」，非历史形态「GLM Conductor v2.4
-     hooks」——自述随发布版本漂移会让每次发版产生无意义 diff），
+     （「GLM Conductor hooks」——自述随发布版本漂移会让每次发版产生无意义 diff），
      且 SessionStart + Stop + PermissionRequest 结构 / matcher /
      脚本指向 / 超时预算完好（版本无关不等于结构松绑）。
   3. quota/_http.py 异常分类源面：传输层 catch 元组含
@@ -62,9 +61,8 @@ def production_sources():
 
 # —— ① 退役机制删除后的引用完整性 ——
 
-# v3 P1-E §1 删除的运行时模块（包相对名 + 脚本侧退役文件名）；v3.2
-# 起再补入 change_id（交付身份改走 Git 事实清单）与 workflow/adapter
-# （宿主适配层退役）
+# 已删除的退役运行时模块（包相对名 + 脚本侧退役文件名；含
+# change_id 与 workflow/adapter 宿主适配层）
 RETIRED_RUNTIME_MODULES = (
     "runtime.carrier",
     "runtime.workflow.submission",
@@ -80,7 +78,7 @@ RETIRED_MODULE_NAMES = ("carrier", "submission", "report",
 
 
 class RetiredModulesReferenceIntegrityTest(unittest.TestCase):
-    """v3 P1-E §1 删除的退役机制（wake-carrier OS 载体 /
+    """已退役机制（wake-carrier OS 载体 /
     workflow 提交模型选型 / quota 只读诊断 / runtime.commands 空包 /
     两个退役脚本）删除后：零文件、零可达、零 import 残留、包完整性
     不破。"""
@@ -148,8 +146,7 @@ class RetiredModulesReferenceIntegrityTest(unittest.TestCase):
 # —— ⑤ hooks.json 版本无关 ——
 
 class HooksJsonVersionAgnosticTest(unittest.TestCase):
-    """hooks.json description 去自版本表述（「GLM Conductor v2.4
-    hooks」→「GLM Conductor hooks」），且钩子结构 / 脚本指向完好。"""
+    """hooks.json description 为版本无关自述（「GLM Conductor hooks」形态），且钩子结构 / 脚本指向完好。"""
 
     @classmethod
     def setUpClass(cls):
@@ -162,10 +159,8 @@ class HooksJsonVersionAgnosticTest(unittest.TestCase):
         self.assertTrue(description.startswith("GLM Conductor hooks"),
                         "description 应回到版本无关自述：%r"
                         % description[:60])
-        # 自述头部不得钉本插件版本（历史形态 "GLM Conductor v2.4 hooks"
-        # 会让每次发版都产生 description diff）；description 后段曾有的
-        # 历史退役注（v2.3 enforcement hooks retired）已在 v2.6.1 B4
-        # 配置清理中随英文重写移除，头部前缀检查保持不变
+        # 自述头部不得钉本插件版本（会让每次发版都产生 description
+        # diff）；头部前缀检查保持不变
         self.assertNotRegex(description, r"^GLM Conductor v[\d.]+")
 
     def test_hook_event_surface_intact(self):
@@ -188,8 +183,8 @@ class HooksJsonVersionAgnosticTest(unittest.TestCase):
                     self.assertEqual(hook["type"], "process")
                     self.assertEqual(hook["command"], "python3")
                     self.assertLessEqual(int(hook["timeoutMs"]), 5000)
-                    # args[0] 恒为脚本路径；SessionStart 自 v2.7.0 W1
-                    # 起可携带 ${CLAUDE_SESSION_ID} 会话见证模板参（恰 2）
+                    # args[0] 恒为脚本路径；SessionStart 可携带
+                    # ${CLAUDE_SESSION_ID} 会话见证模板参（恰 2）
                     if event == "SessionStart":
                         self.assertEqual(
                             hook["args"],

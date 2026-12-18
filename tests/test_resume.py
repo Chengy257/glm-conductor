@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.resume 单元测试（v3 P1-A / P1-C2）。
+"""runtime.resume 单元测试。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_resume -v
@@ -283,7 +283,7 @@ class PlanWakePeakTests(unittest.TestCase):
 
 
 class DecideTests(unittest.TestCase):
-    """decide 五条分支（含 resume_block 为 None；R1 §2 waiting_user）。"""
+    """decide 五条分支（含 resume_block 为 None；waiting_user）。"""
 
     def test_terminal_status_gives_noop(self):
         for status in ("completed", "cancelled", "failed"):
@@ -292,7 +292,7 @@ class DecideTests(unittest.TestCase):
                 ACTION_NOOP)
 
     def test_waiting_user_is_not_a_resume_candidate(self):
-        # R1 §2：waiting_user 不是续跑候选——即使 auto 且预算有剩，
+        # waiting_user 不是续跑候选——即使 auto 且预算有剩，
         # 等用户期间计时器到点也不得判成 resume_candidate
         self.assertEqual(
             decide("waiting_user", {"mode": "auto", "count": 0, "max": 3}),
@@ -312,7 +312,7 @@ class DecideTests(unittest.TestCase):
             ACTION_RESUME_CANDIDATE)
 
     def test_auto_budget_exhausted_gives_budget_exhausted(self):
-        # S1 §3：active 的 auto 任务预算用完 ≠ 已停下等用户——
+        # active 的 auto 任务预算用完 ≠ 已停下等用户——
         # budget_exhausted（wake --resume 据此停泊进 waiting_user）
         self.assertEqual(
             decide("running", {"mode": "auto", "count": 3, "max": 3}),
@@ -349,7 +349,7 @@ class ArmInstructionTests(unittest.TestCase):
         self.assertEqual(result, {"action": "none", "reason": "terminal"})
 
     def test_waiting_user(self):
-        # v3.1 q1 §2：waiting_user 任务不给计时器
+        # waiting_user 任务不给计时器
         result = arm_instruction(**_arm({"status": "waiting_user"}))
         self.assertEqual(result,
                          {"action": "none", "reason": "waiting_user"})

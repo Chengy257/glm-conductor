@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.work_unit（v2.4 静态节点）单元测试（Phase 1 工作包 P1-B）。
+"""runtime.work_unit（静态节点）单元测试。
 
 仅 Python 3 标准库（unittest），零第三方依赖、零磁盘 I/O。
 
@@ -207,7 +207,7 @@ class ValidNodeAndSurface(unittest.TestCase):
             self.assertNotIn(banned, node)
 
     def test_no_legacy_runtime_api(self):
-        """模块不提供 v2.3 遗留运行时 API（静态节点无状态通道）。"""
+        """模块不提供运行时状态通道 API（静态节点无状态通道）。"""
         for banned in ("new_work_unit", "validate_work_unit",
                        "transition_work_unit", "record_attempt",
                        "WORK_UNIT_STATUSES", "WU_TRANSITIONS"):

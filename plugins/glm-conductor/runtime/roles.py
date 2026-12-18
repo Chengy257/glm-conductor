@@ -27,7 +27,9 @@
     不做回退、不修改宿主全局设置。
 
 依赖：
-    仅 Python 3 标准库（json / os / pathlib）+ runtime.messages；
+    仅 Python 3 标准库（json / os / pathlib）+ runtime.messages
+    + runtime.state（roles.sources 取值词汇表的唯一出处是
+    runtime.state.ROLE_MODEL_SOURCES，本模块不再自带字面量）；
     3.7 兼容语法，零第三方依赖。
 """
 
@@ -35,7 +37,7 @@ import json
 import os
 import pathlib
 
-from runtime import messages
+from runtime import messages, state
 
 # —— 角色槽与 agent 名的固定映射（插件 agents/ 目录的文件名） ——
 
@@ -44,11 +46,11 @@ ROLE_SLOTS = ("worker", "scout", "reviewer")
 # scout / reviewer 派发用的 agent 名（裸名；技能里派发的就是裸名）。
 ROLE_AGENTS = {"scout": "conductor-scout", "reviewer": "glm-reviewer"}
 
-# roles.sources 的取值词汇（合同 2.1；恰七值）。注意：本词汇表不含
-# "unknown"——effective 观察不到时是值本身写 "unknown"，来源仍有下表
-# 之一（最常见为 "default"）。
-ROLE_SOURCE_VALUES = ("task", "user", "project", "default", "host",
-                      "frontmatter", "workspace_agent")
+# roles.sources 的取值词汇（合同 2.1；恰七值）：唯一出处是
+# runtime.state.ROLE_MODEL_SOURCES，本名字保留给现有调用方。注意：
+# 词汇表不含 "unknown"——effective 观察不到时是值本身写 "unknown"，
+# 来源仍有下表之一（最常见为 "default"）。
+ROLE_SOURCE_VALUES = state.ROLE_MODEL_SOURCES
 
 # 宿主 agent 状态文件：路径可用环境变量覆盖，缺省 ~/.zcode/v2/agents-state.json
 HOST_STATE_ENV = "ZCODE_AGENTS_STATE"

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.ownership 编译期阶段规划单元测试（v2.4 Phase 1 工作包 P1-C）。
+"""runtime.ownership 编译期阶段规划单元测试。
 
 运行：
     cd <repo_root> && python3 -m unittest tests.test_ownership_stages -v

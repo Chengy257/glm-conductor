@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """runtime.roles 测试：requested vs effective 的角色观察与冲突说明。
 
-覆盖（规格 §8）：
+覆盖：
   - 四种来源：宿主覆盖 / 工作区级 agent 文件 / 插件 frontmatter /
     都没有；
   - 工作区级文件有 model、没有 model 两种；与宿主覆盖同时存在 →
@@ -31,7 +31,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]
                        / "plugins" / "glm-conductor"))
-from runtime import roles  # noqa: E402
+from runtime import roles, state  # noqa: E402
 
 # 夹具模型 id（假账户段，绝不指向真实账户）
 FLASH = "account:team-a/GLM-5.3-Flash"
@@ -105,6 +105,11 @@ class RolesCase(unittest.TestCase):
 
 
 class TestResolveRoles(RolesCase):
+
+    def test_role_source_values_is_state_vocabulary_same_object(self):
+        # 词汇表唯一出处是 runtime.state.ROLE_MODEL_SOURCES：同对象
+        # 断言防止两处字面量再漂移
+        self.assertIs(roles.ROLE_SOURCE_VALUES, state.ROLE_MODEL_SOURCES)
 
     def test_shape_exactly_five_keys_and_vocabularies(self):
         block = self.resolve()

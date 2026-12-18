@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""发布面契约测试（v3 P1-E：取代已删除的 scripts/validate_plugin.py
+"""发布面契约测试（取代已删除的 scripts/validate_plugin.py
 静态校验——发布面静态一致性由单元测试锁定）。
 
 纯文件断言，零网络。以仓库根（tests/ 的上一级）为基准定位。
 
-覆盖（v3 P1-E 规格 §3 / §5.2；v3.2 起含版本锚与决策记录面）：
+覆盖（含版本锚与决策记录面）：
   1. 双清单一致：marketplace.json 可解析，plugins 里恰有一个
      glm-conductor，其 version 与 .zcode-plugin/plugin.json 的
      version 相同，且双清单、CHANGELOG 首标题、README 徽章四处
@@ -26,7 +26,7 @@
   5. skills/ 与 agents/ 全部文本中，每处非斜杠形态的
      glm-conductor:<name> 引用都能找到 agents/<name>.md（斜杠形态
      /glm-conductor:<name> 是 slash 命令引用，指向 commands/<name>
-     .md——v2.7.0 W6 以来即排除，v3 起 quota 命令已并入 doctor）；
+     .md——agents/ 目录排除，quota 命令已并入 doctor）；
   6. runtime/ 与 hooks/ 下每个 .py 都能 py_compile 通过；
   7. cli.COMMANDS 恰为按字母序排列的 13 个动词命令；对不存在命令
      调用 cli.main([...]) 退出码为 2；journal.TASK_EVENTS 恰为 v3.2
@@ -51,7 +51,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 PLUGIN_ROOT = REPO_ROOT / "plugins" / "glm-conductor"
 
 # cli 契约：插件根与 runtime 目录都接入 sys.path 后 import cli
-# （v3 P1-E 规格 §3 逐字口径；cli.py 自己还会引导插件根——双保险）
+# （cli.py 自己还会引导插件根——双保险）
 for _path in (str(PLUGIN_ROOT), str(PLUGIN_ROOT / "runtime")):
     if _path not in sys.path:
         sys.path.insert(0, _path)
@@ -82,11 +82,11 @@ EXPECTED_TASK_EVENTS = (
 )
 
 # 非 agent 引用排除：`/glm-conductor:<name>` 是 slash 命令引用，指向
-# commands/<name>.md 而非 agents/<name>.md（v2.7.0 W6 以来即排除；
-# v3 P2 起 commands/ 落有 run/status 等命令文件，斜杠引用合法存在）
+# commands/<name>.md 而非 agents/<name>.md（agents/ 目录排除；
+# commands/ 落有 run/status 等命令文件，斜杠引用合法存在）
 AGENT_REF_RE = re.compile(r"(?<!/)glm-conductor:([A-Za-z0-9_][A-Za-z0-9_-]*)")
 
-# glm-reviewer 不得含 model 键（跟随会话模型——v3 P1-E §5.2）
+# glm-reviewer 不得含 model 键（跟随会话模型）
 REVIEWER_NO_MODEL = "glm-reviewer"
 
 # 版本号口径：X.Y.Z（CHANGELOG 标题与 README 徽章同款）
@@ -264,7 +264,7 @@ class HooksJsonContractTest(unittest.TestCase):
 
 class AgentFrontmatterContractTest(unittest.TestCase):
     """agents/ frontmatter：name 与文件名一致 + description 在场；
-    侦察员的只读工具面与 Flash 模型、glm-reviewer 的不绑定面（v3 P1-E §5.2）。"""
+    侦察员的只读工具面与 Flash 模型、glm-reviewer 的不绑定面。"""
 
     @classmethod
     def setUpClass(cls):
@@ -340,7 +340,7 @@ class AgentReferenceContractTest(unittest.TestCase):
     """skills/ 与 agents/ 全部文本：凡出现的非斜杠形态 glm-conductor:<name>
     引用都能找到 agents/<name>.md。
 
-    v3 P2 重写提示面后这类引用可能合法地缺席——新文本以斜杠形态
+    提示面重写后这类引用可能合法地缺席——新文本以斜杠形态
     /glm-conductor:<name> 指向 commands/ 下的命令、以裸名指向 agent
     ——因此不再要求至少一条，只校验“存在者必可解析”。"""
 

@@ -221,8 +221,8 @@ def _load_block_nodes(path, graph_check=True):
     {"task_context": {...}, "nodes": [...]} 或直接的 node 数组；节点
     形状（work_unit.validate_node）恒校验，整图（dependency.
     graph_errors）校验仅当 graph_check=True 时做——start 的块文件必须
-    自包含（文件级整图校验保持不变），而 compile 的增量合并按
-    v3 P1-C2 §7.1 不做文件级缺失引用检查（整图校验归合并后任务的
+    自包含（文件级整图校验保持不变），而 compile 的增量合并不做
+    文件级缺失引用检查（整图校验归合并后任务的
     state.validate_state）。返回节点列表。
 
     文件不可读 / JSON 损坏 / 既非对象又非数组 / nodes 非数组 / 节点
@@ -2196,20 +2196,25 @@ def _cmd_doctor(args):
         _check("writer_guard", "ok",
                "held by task %s" % holder.get("task_id"))
 
-    # quota：resolve_window 结果原样放入顶层 "quota"（信息性检查）；
-    # skip_peak_hours 为真且当前时刻落在高峰窗口内时，detail 末尾追
-    # 加高峰提示（结束时刻按 UTC+8 显示）
+    # quota：resolve_window 结果原样放入顶层 "quota"（信息性检查），
+    # detail 带上家族说明该窗口属于哪个账户家族；UNKNOWN 时写明无凭证
+    # 或 provider 不可达、自动续跑不会武装；skip_peak_hours 为真且当
+    # 前时刻落在高峰窗口内时，detail 末尾追加高峰提示（结束时刻按
+    # UTC+8 显示）
     from runtime.quota import resolver
     window = resolver.resolve_window(repo)
     if window.get("status") in (None, "UNKNOWN"):
         quota_status = "warn"
-        quota_detail = ("quota window status %r (source %r)"
-                        % (window.get("status"), window.get("source")))
+        quota_detail = ("no GLM account credential found or the provider"
+                        " could not be reached; automatic resumes will not"
+                        " be armed")
     else:
         quota_status = "ok"
-        quota_detail = ("quota window status %r (remaining_percent %r)"
+        quota_detail = ("quota window status %r (remaining_percent %r,"
+                        " family %s)"
                         % (window.get("status"),
-                           window.get("remaining_percent")))
+                           window.get("remaining_percent"),
+                           window.get("family")))
     if cfg is not None and cfg.get("skip_peak_hours"):
         peak_end = resume.peak_end(
             _utc_now(), cfg.get("peak_days"), cfg.get("peak_windows"))
@@ -2218,11 +2223,23 @@ def _cmd_doctor(args):
                              " resumes wait" % peak_end.strftime("%H:%M"))
     _check("quota", quota_status, quota_detail)
 
-    # agent_overrides + 条件性 reviewer_override warn
+    # agent_overrides：宿主状态文件里已退役 agent（agents/ 目录下无同
+    # 名 .md，stale=true）的模型覆盖条目 → warn 并给出处理办法；另对
+    # glm-reviewer 覆盖保留条件性 reviewer_override warn
     overrides = _collect_agent_overrides()
-    _check("agent_overrides", "ok",
-           "%d override(s) read from the host agents state file"
-           % len(overrides))
+    stale_agents = sorted({entry.get("agent") for entry in overrides
+                           if entry.get("stale")})
+    if stale_agents:
+        _check("agent_overrides", "warn",
+               "%d override(s) read from the host agents state file;"
+               " stale overrides for %s (these agents no longer exist in"
+               " the plugin; remove their model overrides in ZCode's agent"
+               " settings)"
+               % (len(overrides), ", ".join(stale_agents)))
+    else:
+        _check("agent_overrides", "ok",
+               "%d override(s) read from the host agents state file"
+               % len(overrides))
     if any(entry.get("agent") == "glm-reviewer" for entry in overrides):
         _check("reviewer_override", "warn",
                "glm-reviewer has a host model override; it should"

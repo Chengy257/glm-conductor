@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""GLM Conductor v2.2.1 共享 JSON 状态 durable I/O 原语层（v2.2.1 WU-221-A1）。
+"""GLM Conductor 共享 JSON 状态 durable I/O 原语层。
 
-职责（v2.2 根因：前台主会话 + 常驻 quota watcher 等多个合法进程写共享
-JSON 状态，既有写方各自使用固定 <path>.tmp 临时名——两个写方会在同一
-临时路径相撞）：为下一工作单元（v221-a2 写方迁移）提供 stdlib-only 共
-享原语。本单元零接线：无任何既有模块 import 本模块。冻结公共 API：
+职责（根因：前台主会话 + 后台观测等多个合法进程写共享
+JSON 状态，写方各自使用固定 <path>.tmp 临时名——两个写方会在同一
+临时路径相撞）：提供 stdlib-only 共享原语。冻结公共 API：
 
     atomic_write_json(path, payload)      每次调用唯一临时名 + os.replace 原子写
     atomic_read_json(path, default=None)  容错读（缺失 / 损坏 → default，绝不抛）
@@ -43,10 +42,9 @@ JSON 状态，既有写方各自使用固定 <path>.tmp 临时名——两个写
 timeout_seconds=10.0、写重试 5 次 × 0.1 秒、读重读 3 次、废弃临时/孤儿
 认领龄期闸 60 秒。
 
-依赖：仅 Python 3 标准库，Py3.8 兼容语法；不 import runtime 包内任何模
-块（独立原语层——避免 v221-a2 接线后 state → durable_io → state 循环）。
+依赖：仅 Python 3 标准库；不 import runtime 包内任何模块
+（独立原语层——避免 state → durable_io → state 循环）。
 
-来源：v2.2.1 hardening 工作单元 WU-221-A1；既有写方迁移归 v221-a2。
 """
 
 import contextlib
