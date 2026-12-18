@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""提示面契约测试(v3 P2-J):三技能+四直派角色+四问访谈 → 一个技能、
-两个参考文件、三个命令、两个角色(glm-reviewer、conductor-scout)。
+"""提示面契约测试(v3.2 B12a):一个技能、两个参考文件、一个命令
+(glm-conductor.md)、两个角色(glm-reviewer、conductor-scout)。
 
 纯文件断言,零网络。以仓库根(tests/ 的上一级)为基准定位;
 `import cli` 引导与 tests/test_contracts.py 同款。逐字一致性由主会话
@@ -34,32 +34,35 @@ SKILL_DIR = PLUGIN_ROOT / "skills" / "conductor"
 COMMANDS_DIR = PLUGIN_ROOT / "commands"
 AGENTS_DIR = PLUGIN_ROOT / "agents"
 
-# 行数上限(规格 §8 第 1 条)
+# 行数上限(v3.2 B12a:技能 200、两个参考文件各 150、两个角色各 80)
 LINE_LIMITS = (
-    ("skills/conductor/SKILL.md", 120),
-    ("skills/conductor/references/contracts.md", 120),
-    ("skills/conductor/references/runbook.md", 100),
+    ("skills/conductor/SKILL.md", 200),
+    ("skills/conductor/references/contracts.md", 150),
+    ("skills/conductor/references/runbook.md", 150),
     ("agents/glm-reviewer.md", 80),
     ("agents/conductor-scout.md", 80),
 )
 
-# CLI 调用写法扫描面:三个技能文件 + commands/run.md + commands/glm-conductor.md
-# (v3.2 的入口;run.md / status.md 待 B12 删除)
+# CLI 调用写法扫描面:技能、两个参考文件 + commands/glm-conductor.md
+# (v3.2 的唯一入口;run.md / status.md 已在 B12a 删除)
 CLI_SCAN_FILES = (
     "skills/conductor/SKILL.md",
     "skills/conductor/references/contracts.md",
     "skills/conductor/references/runbook.md",
-    "commands/run.md",
     "commands/glm-conductor.md",
 )
 
 # 3.1.0 旧词汇黑名单(统一小写后做子串匹配):启动访谈与路由体系的
 # 词汇、已退役且未恢复的 conductor-runner / conductor-impl、已退役的
-# 视觉角色。
+# 视觉角色,以及 v3.2 退役的命名空间入口与已并入批次的账本/导出名。
 FORBIDDEN_PHRASES = (
     "launch interview",
     "workflow-model-select",
     "worker-model-pin",
+    "/glm-conductor:run",
+    "/glm-conductor:status",
+    "workflow_runs",
+    "record_launch",
     "conductor-runner",
     "conductor-impl",
     "visual-implementer",
@@ -138,8 +141,7 @@ class PromptSurfaceLayoutTest(unittest.TestCase):
 
     def test_commands_exact_set(self):
         entries = sorted(p.name for p in COMMANDS_DIR.iterdir())
-        self.assertEqual(entries,
-                         ["glm-conductor.md", "run.md", "status.md"])
+        self.assertEqual(entries, ["glm-conductor.md"])
 
 
 class PromptSurfaceCliCallTest(unittest.TestCase):
@@ -155,7 +157,7 @@ class PromptSurfaceCliCallTest(unittest.TestCase):
                         name, cli.COMMANDS,
                         "%s 里 <%s> 不是 cli.COMMANDS 中的命令" % (rel, name))
 
-    def test_skill_md_covers_all_ten_commands(self):
+    def test_skill_md_covers_all_thirteen_commands(self):
         text = _read("skills/conductor/SKILL.md")
         names = set(CLI_CALL_RE.findall(text))
         self.assertEqual(names, set(cli.COMMANDS))
@@ -200,22 +202,49 @@ class PromptSurfaceForbiddenVocabTest(unittest.TestCase):
                         "%s 出现旧词汇 %r" % (path, phrase))
 
 
+class IntentRoutingSurfaceTest(unittest.TestCase):
+    """SKILL.md 含意图路由十一个语义的英文行(关键字锚定);
+    入口命令文件正文含空输入的固定锚句。"""
+
+    INTENT_ANCHORS = (
+        # (语义, SKILL.md 里必须出现的关键字锚)
+        ("empty input", "Never turn an earlier chat message into a task"),
+        ("natural-language goal", "Enter [1] directly"),
+        ("spec path", "--spec <path>"),
+        ("progress question", "never start, resume, stop or finish"),
+        ("continue", "never re-create the task"),
+        ("pause", "--wait"),
+        ("cancel real stop", "TaskStop"),
+        ("interrupted review", "--interrupted"),
+        ("extra round", "--extra-round"),
+        ("trust after first card", "config trust on"),
+        ("handoff", "handoff"),
+        ("carrier wake", "--carrier"),
+        ("unknown submission", "--unknown"),
+        ("read-only question", "No write task, no workflow"),
+        ("config change", "config get|set"),
+        ("help", "List the real usage"),
+    )
+
+    ENTRY_EMPTY_ANCHOR = "Do not turn an earlier chat message into a task on your own"
+
+    def test_skill_md_has_intent_routing_lines(self):
+        text = _read("skills/conductor/SKILL.md")
+        for semantic, anchor in self.INTENT_ANCHORS:
+            with self.subTest(semantic=semantic):
+                self.assertIn(
+                    anchor, text,
+                    "SKILL.md 缺意图路由锚 %r(语义 %s)" % (anchor, semantic))
+
+    def test_entry_body_empty_input_anchor(self):
+        body = _read("commands/glm-conductor.md").split("---", 2)[2]
+        self.assertIn(
+            self.ENTRY_EMPTY_ANCHOR, body,
+            "入口命令正文缺空输入锚句")
+
+
 class PromptSurfaceFrontmatterTest(unittest.TestCase):
-    """命令与角色文件的 frontmatter / 正文锚。"""
-
-    def test_run_md_frontmatter_and_arguments(self):
-        text = _read("commands/run.md")
-        meta = _parse_frontmatter(text)
-        self.assertIsNotNone(meta)
-        self.assertTrue(meta.get("description"))
-        self.assertTrue(meta.get("argument-hint"))
-        body = text.split("---", 2)[2]
-        self.assertIn("$ARGUMENTS", body)
-
-    def test_status_md_has_description(self):
-        meta = _parse_frontmatter(_read("commands/status.md"))
-        self.assertIsNotNone(meta)
-        self.assertTrue(meta.get("description"))
+    """角色文件的 frontmatter / 正文锚。"""
 
     def test_glm_reviewer_no_model_key_and_verdict_line(self):
         text = _read("agents/glm-reviewer.md")

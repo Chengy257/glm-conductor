@@ -13,7 +13,7 @@
 | `local_check` | no | Commands the worker runs and reports honestly |
 | `label` | no | Stage name in the user's language (default: the first 40 characters of the objective) |
 | `gate` | no | One deterministic command `[cmd, ...args]` the script runs after the block; a non-zero exit hands the output back to the same worker |
-| `max_attempts` | no | Gate attempts per block, 1 to 5 (default 2) |
+| `max_attempts` | no | Gate attempts per block, 1 to 5 (default 2), never above the project policy cap `max_gate_attempts` |
 
 A gate command name is a plain executable: no shell interpreter (also not with an `.exe` suffix), no shell metacharacters. Arguments are passed as an array and never through a shell. The task card and every `compile` output list the gate commands before the workflow starts, because confirmation-free submission has no approval card to show them.
 
@@ -22,7 +22,7 @@ A gate command name is a plain executable: no shell interpreter (also not with a
 - One block, one complete deliverable. An objective that can only be described as a sequence of steps belongs to a bigger block.
 - Split only when the objective names several independent deliverables, ownership crosses subsystem boundaries with no shared interface, or verification needs unrelated toolchains.
 - Blocks map to deliverables, never to review stages. Do not split a deliverable to get a review between its parts.
-- A `standard` task may arrive in batches; each batch is merged into the same task with `<cli> compile`, which compiles only the blocks in the file it is given. A later batch may `depends_on` blocks already in the task; those dependencies count as satisfied. A `strict` task specifies every block up front and runs one workflow.
+- A `standard` task may arrive in batches; each batch is merged into the task with `<cli> compile`, which compiles only the blocks in the file it is given. Only a block whose last delivery in this task ended `complete` with its gate passed may serve as an out-of-batch dependency; otherwise put it in this batch too. When a block is revised, every downstream block that depends on it must be delivered again - `compile` lists them in `stale_downstream`. A `strict` task specifies every block up front and runs one workflow.
 - Give a block a `gate` whenever a command can decide its result (the test module, the lint, the build). Keep `local_check` for checks whose output a person must read.
 
 ## Spec file template
@@ -52,16 +52,17 @@ Tell the worker what to do when the spec conflicts with the code: describe the c
 
 ## Final review protocol (`glm-reviewer`)
 
-Dispatch it once per task, after the last block landed and acceptance passed. Record the verdict as `pending` before you dispatch (it lets the turn end while the review runs) and record the real verdict when it is back. Hand over:
+Dispatch it once per task, after the last block landed and acceptance passed. Record the verdict as `pending` with `--dispatch <agent id>` before you dispatch (once recorded, the guard lets the turn end while the review runs) and record the real verdict when it is back. Hand over:
 
 - the user's goal;
 - the blocks with their ownership, and the base revision to diff against;
 - the interfaces and constraints that must hold;
 - the verification commands and their actual output;
+- the validation evidence the main session recorded (the commands and exit codes in the acceptance record);
 - for visual work, the screenshots.
 
-Verdicts: `ship`, the deliverable stands. `fix-first`, a short list of must-fix items: fix with a new workflow, accept again, then dispatch a **new** reviewer. `rethink`, the approach is wrong: go back to analysis. At most `max_fix_rounds` fix rounds (default 2); past the cap the CLI rejects the review record and parks the task in `waiting_user` for the user.
+Verdicts: `ship`, the deliverable stands. `fix-first`, a short list of must-fix items: fix with a new workflow, accept again, then dispatch a **new** reviewer. `rethink`, the approach is wrong: go back to analysis. Both verdicts consume a fix round (cap `max_fix_rounds`); past the cap the CLI rejects the record and parks the task in `waiting_user` - get explicit consent and register the round with `--extra-round`. A `pending` record that was interrupted is re-recorded as `pending --interrupted`, then you continue the reviewer (`SendMessage`) or read its transcript; re-dispatch only after confirming no verdict exists.
 
 ## What a workflow returns
 
-The run returns `{nodes: [NodeResult, ...], gate_failures: [...]}` and publishes a report card. A `NodeResult` has `node_id`, `status` (`complete`, `partial` or `blocked`), `changes`, `local_checks`, `reassessment` and `gaps`. Worker reports are claims: acceptance is yours.
+The run returns `{nodes: [NodeResult, ...], gate_failures: [...]}` and publishes a report card. A `NodeResult` carries eight fields: `node_id`, `status` (`complete`, `partial`, `blocked`, `failed`, `skipped_dependency`), `gate` (`passed`, `failed`, `error`, `not_applicable`), `gate_attempts`, `changes`, `local_checks`, `reassessment` and `gaps`. The `gate` and `gate_attempts` are judged by the script; the worker self-reports only the other six fields. `skipped_dependency` means the block did not run because an upstream dependency did not end `complete` with a passed gate; it propagates to transitive dependents, while unrelated branches run as usual. Worker reports are claims: acceptance is yours.

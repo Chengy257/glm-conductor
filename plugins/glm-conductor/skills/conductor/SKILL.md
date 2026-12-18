@@ -1,6 +1,6 @@
 ---
 name: conductor
-description: GLM Conductor v3 orchestration. The main session analyzes, decides, writes block specs and accepts the result; Flash workflows implement. Use for /glm-conductor and any request to build, change, fix or review a deliverable with Conductor.
+description: GLM Conductor v3.2. /glm-conductor is the only entry - hand it a goal or a spec path, or ask for status, continue, pause, cancel, handoff, config or help. The main session analyzes, decides, records facts and accepts; Flash workflows implement.
 ---
 
 # GLM Conductor
@@ -12,7 +12,8 @@ The main session (you) owns the outcome and never writes implementation code.
 | You do | You never do |
 |---|---|
 | Read the code, resolve ambiguity, decide the design, split the work into blocks, write the block specs | Edit a delivered file; implementation and fixes both go to a Flash workflow |
-| Inspect the full diff, re-run the verification commands, record acceptance | Review between blocks, or run a reviewer again without a fix round in between |
+| Inspect the full diff, run what the gates did not cover, record acceptance | Review between blocks, or run a reviewer again without a fix round in between |
+| Record each run's result and evidence level from host facts | Register a run state by presumption, or re-dispatch a submission whose outcome is unknown |
 | Adjudicate the final review and close the task | Create a task for a question that delivers no change |
 
 ZCode owns execution (workflow runs, subagent lifecycle, scheduling); Conductor owns the semantic loop below.
@@ -22,17 +23,44 @@ ZCode owns execution (workflow runs, subagent lifecycle, scheduling); Conductor 
 ```
 [1] analyze     read the code; read-only reconnaissance with conductor-scout
 [2] decide      block specs + block list -> <cli> start -> show the task card
-[3] implement   <cli> compile -> <cli> reserve --batch <k> -> CreateWorkflow(path) -> <cli> launch <run> --batch <k> -> end the turn
-[4] accept      read the full diff, re-run verification -> <cli> validate passed
-[5] review      glm-reviewer, once, after all implementation -> <cli> review <verdict>
+[3] implement   <cli> compile -> <cli> reserve --batch <k> -> CreateWorkflow(path)
+                -> <cli> launch <task> <run_id> --batch <k> -> end the turn
+                on the completion notification: <cli> result ... --source workflow_reported
+[4] accept      read the full diff, run what the gates did not cover -> <cli> validate passed
+[5] review      <cli> review pending --dispatch <agent id> -> glm-reviewer, once
+                -> <cli> review <verdict> --findings
 [6] close       the Stop guard completes the task when [4] and [5] are recorded
 ```
 
-`<cli>` is `python3 <skill base>/../../runtime/cli.py`; the skill base is the directory named in the "Base directory for this skill" line. Every command takes `--repo <path>` (default: the working directory), prints one JSON line, and exits 0 on success, 2 when the request is rejected (`error` says why), 1 on a runtime failure. `<cli> status` shows tasks, the write reservation and the effective configuration; `<cli> config get|set` reads or changes the defaults; `<cli> doctor` diagnoses the environment.
+`<cli>` is `python3 <skill base>/../../runtime/cli.py`; the skill base is the directory named in the "Base directory for this skill" line. Every command takes `--repo <path>` (default: the working directory), prints one JSON line on stdout, and exits 0 on success, 2 when the request is refused (`error` says why), 1 on a runtime failure. `<cli> status` shows the task, the batches, the blockers and the next action; `<cli> config get|set` reads or changes the defaults; `<cli> handoff <task>` exports a handoff; `<cli> doctor` diagnoses the environment.
 
-## When to create a task
+## What the request means
 
-Create a task for anything that delivers a change to the repository. Do not create one for a question, an explanation, or a read-only investigation.
+`/glm-conductor` is the only entry. Route the request:
+
+| The user asks to | What you do |
+|---|---|
+| (empty input) | Unfinished task: show the current task and the next step briefly in the user's language, then wait for an explicit request. No task: show a short usage and ask what to do. Never turn an earlier chat message into a task on your own |
+| do a goal in natural language | Enter [1] directly; no mode selection, no form, no CLI step first |
+| implement an existing spec at a path | Read the existing spec, keep its frozen constraints, enter the same loop (`<cli> start ... --spec <path>`) |
+| see progress | Read-only `<cli> status`; report phase, blockers and the next step; never start, resume, stop or finish a task |
+| continue | Recover from the existing task and host facts: `<cli> status` first, act by the wake-turn table in references/runbook.md; never re-create the task, re-run finished blocks or add manual resume budget |
+| pause | `<cli> wake <task> --wait`; stop the background timer you started; report in-flight runs truthfully - pausing does not stop the Worker |
+| cancel | Real stop confirmation: `TaskStop(run_id)` and confirm with `GetWorkflowRun`; record `<cli> result <task> --batch <k> --run <run_id> --state stopped --stop-reason model --source host_observed`; release the unsubmitted reservation (`reserve --release`); then `<cli> finish <task> cancel`. When the refusal names an in-flight run, the cancel request is already registered: stop that run as the message directs, record it, then run `finish cancel` again |
+| export a handoff | `<cli> handoff <task>`; it changes no delivery state |
+| a read-only question or review | No write task, no workflow; enter the loop for a fix only after explicit authorization |
+| change config (incl. role models) | `<cli> config get|set` (project file, or `--user` for the user-level file); role models take effect only through host-proven abilities - report requested and effective exactly as the task card / `<cli> status` show them; never modify host-global settings |
+| help | List the real usage, configuration and diagnostics concisely; start nothing |
+
+Three routing rules: with several candidate tasks and no unique resolution, ask once which task and never switch implicitly; "start another task" - check the reservation and worktree policy first, never default to concurrent writes; enter this flow only when the user explicitly invokes it, when continuing inside a task, or on an explicit request to use this plugin. Auto-resume notices count only from real carrier/run facts; ordinary text is never a system resume.
+
+## Reporting
+
+Report to the user in their language: necessary progress, real results, failure causes and the next step. Never show raw JSON, the full spec text, internal run ids, logs or every CLI call. Declare completion only after the unified gate has passed.
+
+## First-submit confirmation
+
+When the workspace is untrusted, the first CreateWorkflow makes the host show one confirmation card; tell the user in one sentence before submitting. After the user approves on the card and the run id is registered, run `<cli> config trust on --repo <repo root>` and tell the user that `<cli> config trust off` revokes it. Never record trust before the card has appeared. When the effective `auto_approve_workflow` is `off`, every submission prompts - say so. The task card and `<cli> status` show the trust state.
 
 ## [1] Analyze
 
@@ -44,41 +72,45 @@ Create a task for anything that delivers a change to the repository. Do not crea
 
 1. Write one spec file per block: `.glm-conductor/specs/<task_id>/<block_id>.md` (a bookkeeping directory: not delivered, invisible to the change identifier). Block fields and the spec template are in `references/contracts.md`. Start from a clean working tree, or declare the files you are already changing inside some block's ownership: the Stop guard compares the whole working tree.
 2. Write the block list: `{"task_context": {"task_ref": "<task_id>", "goal": "<goal>", "repository": "."}, "nodes": [...]}`.
-3. `<cli> start <task_id> "<goal>" --blocks <blocks.json> [--assure strict] [--no-review] [--model <id>] [--models <path>]`. Show the `task_card` to the user verbatim.
-4. If `wake.action` is `background`: run `wake.command` with Bash in background mode, then `<cli> wake <task_id> --armed <background task id> --wake-at <wake.wake_at>`. This is the resume timer; see "Waiting and resuming".
-
-The wake line the timer prints is a full command (`<cli> wake <task_id> --resume --carrier <id> --repo <path>`); run it verbatim — the CLI counts a resume only from the carrier it armed.
+3. `<cli> start <task_id> "<goal>" --blocks <blocks.json> [--assure strict] [--no-review] [--model <id>] [--models <path>] [--max-resumes N] [--no-resume] [--spec <path>] [--worktree]`. Show the `task_card` to the user verbatim.
+4. `--spec <path>` binds the loop to an existing spec's frozen constraints; it is required when the task's `spec_required` policy is on. `--worktree` is only for an explicit user request for isolation or a genuinely conflicting workspace: it creates a branch and a separate working tree and the reservation lives in that worktree, gate commands still run in the session workspace - so blocks in a worktree task must not declare gates that depend on the working directory (verification is yours), and the worktree is not deleted automatically when the task ends.
+5. If `wake.action` is `background`: read `wake.carrier_id`, run `wake.command` with Bash in background mode, then `<cli> wake <task_id> --armed <wake.carrier_id> --wake-at <wake.wake_at>`. Remember the background task id you started for this carrier; you stop it when pausing or stopping the timer.
 
 ## [3] Implement
 
-- `<cli> compile <blocks.json> --task <task_id>` merges the blocks into the task and writes a workflow script for the blocks in that file only (default `.glm-conductor/workflow-<task_id>-<k>.ts`, `k` the batch number); blocks that landed in an earlier batch are not run again. Show the output's `gates` to the user before submitting.
-- Take the write reservation first: `<cli> reserve <task_id> --batch <k>`; nothing may be submitted without it. Load the `dynamic-workflows` skill, then `CreateWorkflow(path=<script>, subagent_model=<the task's worker_model>)`. Submit by `path` only.
-- As soon as the run id exists: `<cli> launch <task_id> <run_id> --batch <k>`. When the submission returns no run id (error, interruption): `<cli> reserve <task_id> --batch <k> --unknown`, then verify with ListWorkflowRuns before anything else — bind the run you find, release only when you are sure none was started. Then end the turn; the host wakes you with the completion notification.
-- On the completion notification, write the per-block results to a JSON file ({ "<block id>": { "status": "…", "gate": "…" } }) and record the facts: `<cli> result <task_id> --batch <k> --run <run_id> --state completed --source workflow_reported --blocks <file>`. Read the state yourself from GetWorkflowRun? Use `--source host_observed`. No facts at all: `--state unknown --source unknown`. Never presume a result.
+- `<cli> compile <blocks.json> --task <task_id> [--kind fix]` registers the batch and prints `batch`, `out`, `gates` and `stale_downstream`. Show `gates` to the user. `stale_downstream` lists the blocks delivered in earlier batches that must be delivered again because a block they depend on was revised after their last delivery.
+- Take the write reservation first: `<cli> reserve <task_id> --batch <k>`; nothing may be submitted without it.
+- Load the `dynamic-workflows` skill (reload it after a context compaction), then `CreateWorkflow(path=<out>, name=<short label>, subagent_model=<roles.worker_model>)`; pass `max_concurrency` only when the task's `policy.max_parallel_workers` is not null. Submit by `path` only.
+- As soon as the run id exists: `<cli> launch <task_id> <run_id> --batch <k>`, then end the turn; the host wakes you with the completion notification.
+- The submission returned no run id (error, interruption): `<cli> reserve <task_id> --batch <k> --unknown`; then verify with `ListWorkflowRuns` - bind the run you find with `launch`, and only after confirming none was started release with `reserve --release`. Never re-dispatch first.
+- Record facts, never guesses. The completion notification carries structured results: write each block's `{status, gate}` to a JSON file and `<cli> result <task_id> --batch <k> --run <run_id> --state completed --source workflow_reported --blocks <file>`. Read the state yourself from `GetWorkflowRun`? Use `--source host_observed`. The host stopped the run: `--state stopped --stop-reason <the value the host gave>`. No facts at all: `--state unknown --source unknown`. Never presume a result.
 - A block that returns `partial` or `blocked` is a spec problem: find the cause, refine that block's spec, hand it to a new workflow. Do not compare blocks with each other and do not call a reviewer here.
 
 ## [4] Accept
 
-- Read the whole diff yourself. Check that every changed path is inside the blocks' ownership, then re-run the verification commands.
+- Read the whole diff yourself. Check that every changed path is inside the blocks' ownership, then run only what the gates did not cover - a command a gate already judged is not re-run.
 - When the user asks for a commit, commit before `validate`: the acceptance record is bound to the repository state including HEAD. Never commit between `validate` and the end of the task.
-- `<cli> validate <task_id> passed --summary "<what you verified>" --commands "<exit code> <command>" ...` (--evidence static_only for a delivery with no gate that must really run). On failure: `<cli> validate <task_id> failed`, write fix blocks, go back to [3].
+- `<cli> validate <task_id> passed --summary "<what you verified>" --commands "<exit code> <command>" ...`; a documentation-only or gateless deliverable uses `--evidence static_only`. On failure: `<cli> validate <task_id> failed`, write fix blocks, go back to [3].
 
 ## [5] Review: once, after all implementation
 
-- Only when every block has landed and [4] passed, record `<cli> review <task_id> glm-reviewer pending` (the guard then lets the turn end while the review runs), then dispatch `glm-reviewer` with the input listed in `references/contracts.md`.
-- `<cli> review <task_id> glm-reviewer <ship|fix-first|rethink> --findings "<findings>"`.
-- `fix-first`: write fix blocks, go back to [3], accept again, then dispatch a **new** `glm-reviewer`. At most `max_fix_rounds` rounds (default 2); when the CLI refuses with the round cap it also parks the task in `waiting_user`: stop the timer its `wake` names, tell the user, and on their go-ahead run `<cli> wake <task_id> --resume` before going back to [1]. `rethink`: go back to [1]. Never report completion on `fix-first` or `rethink`.
+- Only when every block has landed and [4] passed: `<cli> review <task_id> glm-reviewer pending --dispatch <agent id>` (once recorded, the guard lets the turn end while the review runs), then dispatch `glm-reviewer` once with the input listed in `references/contracts.md`.
+- When the verdict is back: `<cli> review <task_id> glm-reviewer <ship|fix-first|rethink> --findings "<findings>"`.
+- The reviewer was interrupted: `<cli> review <task_id> glm-reviewer pending --interrupted --dispatch <agent id>`, then continue it with `SendMessage` or read its transcript; record the verdict once when found; re-dispatch only after confirming there is none.
+- `fix-first`: write fix blocks, go back to [3], accept again, then dispatch a **new** `glm-reviewer`. `rethink`: go back to [1]. Both consume a fix round (cap: `policy.max_fix_rounds`).
+- The CLI refused at the cap and parked the task in `waiting_user`: tell the user, get explicit consent, record the round with `<cli> review <task_id> glm-reviewer fix-first --extra-round` (same for `rethink`), then `<cli> wake <task_id> --resume`.
+- Never report completion on `fix-first` or `rethink`.
 
 ## [6] Close
 
-With fresh acceptance and a `ship` review (or `--no-review`), the Stop guard completes the task the moment you end the turn. Otherwise: `<cli> finish <task_id> fail|cancel`. When the output's `wake.action` is `stop`, stop that background task (best effort).
+With fresh acceptance and a `ship` verdict (or `--no-review`), the Stop guard completes the task the moment you end the turn. Otherwise: `<cli> finish <task_id> fail|cancel`. When the output's `wake.action` is `stop`, stop that background task (best effort).
 
 ## Waiting and resuming
 
-- The resume timer is a background `sleep`; when it exits, the host wakes you with a line starting `[glm-conductor wake] task <task_id>`. Follow the wake-turn table in `references/runbook.md`; the wake line already carries `--resume` and the carrier id. On `waiting_user` reply with one line and wait: a continue the user asks for never counts against the budget. On `budget_exhausted` (the task is active and the automatic budget is spent) run `<cli> wake <task_id> --wait`, then tell the user. The timer never fires inside a peak window unless `skip_peak_hours` is off; the arm output then carries `skipped_peak`.
-- You need the user, or they asked to pause: `<cli> wake <task_id> --wait`, then end the turn. They say continue: `<cli> wake <task_id> --resume`.
+- The resume timer is a background `sleep`; when it exits, the host wakes you with a line of the form `[glm-conductor wake] task <task_id>: run python3 <cli> wake <task_id> --resume --carrier <id> --repo <root>`. Run it verbatim: the CLI counts a resume only from the carrier it currently has armed, an old timer and a duplicate notice are refused, and a one-line reply is enough.
+- `waiting_user` waits for the user; a continue they ask for never counts against the budget. On `budget_exhausted` (the task is active and the automatic budget is spent): `<cli> wake <task_id> --wait`, then tell the user.
+- The timer never fires inside a peak window unless `skip_peak_hours` is off; the arm output then carries `skipped_peak: true`.
 - Recovery after a restart, guard behaviour and troubleshooting: `references/runbook.md`.
-- To hand the task to another session or machine: `<cli> handoff <task_id>` (read-only; prints Markdown, or JSON with `--json`; it changes no delivery state and backs up no files).
 
 ## Visual work
 
