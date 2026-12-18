@@ -416,7 +416,9 @@ class TestGuardTurnSpawnOnce(GuardBudgetCase):
         support.reserve(self.repo, self.tid, number)
         support.bind(self.repo, self.tid, number, "run-share-1")
         support.report(self.repo, self.tid, number, "run-share-1",
-                       "completed")
+                       "completed",
+                       blocks={"build": {"status": "complete",
+                                         "gate": "passed"}})
         self.write("src/build.py", b"owned content\n")
         support.validate(self.repo, self.tid, "passed")
 
