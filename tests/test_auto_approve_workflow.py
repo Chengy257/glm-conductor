@@ -7,10 +7,17 @@ v3.2 合同（判定链十步，顺序固定；任一不过即弃权 = stdout �
 off < conductor < path < all，项目文件只能下调、最高到缺省 conductor）；
 conductor 档（缺省档）要求仓库根 ∈ trusted_workspaces（仅用户级清单）
 且提交路径是绝对路径、且 realpath 归一后等于「账本里一条活预约批次登记
-的脚本」——账本在会话工作区 .glm-conductor/tasks/ 下，terminal /
-needs_migration / orphaned 桶不参与匹配；命中即确凿证据放行（即使别的
-任务文件损坏），无命中且 corrupt 非空或读取异常 → ledger_unreadable（不
-猜）；任何分支都不输出拒绝决策、退出码恒 0。
+的脚本」——活预约 = reservation == "reserved"、批次 run 不在途（没有
+run 或 run.state 已终结——在途批次的脚本再放行会并发出两份 Worker）且
+所属任务 status 是 active（waiting_user 的暂停 / 停泊任务整个跳过）；
+账本在会话工作区 .glm-conductor/tasks/ 下，terminal / needs_migration /
+orphaned 桶不参与匹配；命中即确凿证据放行（即使别的任务文件损坏），无
+命中且 corrupt 非空或读取异常 → ledger_unreadable（不猜）；path 档在
+Windows Python 3.7 上对经过 reparse point（junction / 目录符号链接，
+realpath 不解析）的路径弃权 path_unresolved_link；stdin 按 UTF-8 字节
+读入再解码、stderr 观测行经 sys.stderr.buffer 写 UTF-8（Windows 区域
+编码文本流会解坏非 ASCII 路径，修复轮 1 口径）；任何分支都不输出拒绝
+决策、退出码恒 0。
 
 harness：子进程直调 permission_request_workflow.py + tempfile 仓库 +
 tempfile home，经 ZCODE_PROJECT_DIR 与 GLM_CONDUCTOR_HOME 注入隔离，绝不
@@ -106,8 +113,9 @@ class HookCase(unittest.TestCase):
     # —— 任务账本 fixture（自备最小装置：手写 state.json，零 git 依赖） ——
 
     @staticmethod
-    def reserved_batch(script, batch=1, reservation="reserved"):
-        """构造一条批次记录（恰九键，形状与 v3.2 合同一致）。"""
+    def reserved_batch(script, batch=1, reservation="reserved", run=None):
+        """构造一条批次记录（恰九键，形状与 v3.2 合同一致）；run 可选附
+        run 事实 dict（在途批次口径用例），缺省 None，已有用例不受影响。"""
         return {
             "batch": batch,
             "kind": "implement",
@@ -117,7 +125,7 @@ class HookCase(unittest.TestCase):
             "depends_on_batches": [],
             "reservation": reservation,
             "submit": "not_submitted",
-            "run": None,
+            "run": run,
         }
 
     def write_ledger_task(self, task_id, batches, status="active"):
@@ -173,18 +181,49 @@ class HookCase(unittest.TestCase):
             input=stdin_text, text=True, capture_output=True,
             encoding="utf-8", errors="replace", env=env, cwd=cwd)
 
+    def run_hook_bytes(self, payload_bytes, extra_env=None):
+        """按字节喂 stdin 载荷（宿主写 UTF-8 的真实形态）：input 传
+        bytes，env 里剔除 PYTHONUTF8 / PYTHONIOENCODING（测试进程自己的
+        环境可能带着 PYTHONUTF8=1，不能继承——子进程回落区域编码，本机
+        即 cp936，正是修复轮 1 要修的解码口径），其余与 run_hook 相同；
+        stdout / stderr 按 UTF-8 replace 解码后返回。"""
+        env = {key: value for key, value in os.environ.items()
+               if key not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+        env["GLM_CONDUCTOR_HOME"] = self.home
+        env["ZCODE_PROJECT_DIR"] = str(self.repo)
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.run(
+            [sys.executable, str(HOOK_PATH)],
+            input=payload_bytes, capture_output=True, env=env)
+        # 解码后把 \r\n 归一回 \n：子进程 stdout 是 Windows 文本模式管道，
+        # write("\n") 落盘成 \r\n——与 run_hook 的 text=True 读取侧
+        # universal-newlines 行为对齐（决策契约是「恰一行 JSON」，\r 是
+        # 管道伪影，不是契约字节）
+        return subprocess.CompletedProcess(
+            proc.args, proc.returncode,
+            stdout=proc.stdout.decode("utf-8", "replace").replace(
+                "\r\n", "\n"),
+            stderr=proc.stderr.decode("utf-8", "replace").replace(
+                "\r\n", "\n"))
+
     # —— 事件构造 ——
 
     def event(self, tool_input, event_name="PermissionRequest",
-              tool_name="CreateWorkflow"):
-        """构造 PermissionRequest 事件 payload（toolInput 原样注入）。"""
+              tool_name="CreateWorkflow", ensure_ascii=True):
+        """构造 PermissionRequest 事件 payload 字符串（toolInput 原样
+        注入；ensure_ascii=False 时非 ASCII 字符原样保留，供 bytes 装置
+        喂原始 UTF-8 字节——转义成 \\uXXXX 的纯 ASCII 载荷喂不出区域编
+        码解坏的问题）。"""
         return json.dumps({"hookEventName": event_name,
                            "toolName": tool_name,
-                           "toolInput": tool_input})
+                           "toolInput": tool_input},
+                          ensure_ascii=ensure_ascii)
 
-    def event_path(self, path):
-        """path 型提交：toolInput.path 非空 str。"""
-        return self.event({"path": path})
+    def event_path(self, path, ensure_ascii=True):
+        """path 型提交：toolInput.path 非空 str（ensure_ascii=False 时
+        非 ASCII 路径原样保留）。"""
+        return self.event({"path": path}, ensure_ascii=ensure_ascii)
 
     def event_inline(self, script='print("hi")'):
         """内联型提交：toolInput.script，无 path / saved。"""
@@ -214,10 +253,11 @@ class HookCase(unittest.TestCase):
             resolved = os.path.normcase(resolved)
         return resolved
 
-    def make_symlink(self, target, link):
-        """建符号链接（Windows 无特权环境 os.symlink 可能失败 → skipTest）。"""
+    def make_symlink(self, target, link, target_is_directory=False):
+        """建符号链接（Windows 无特权环境 os.symlink 可能失败 → skipTest）；
+        target_is_directory 原样传给 os.symlink（POSIX 上忽略）。"""
         try:
-            os.symlink(target, link)
+            os.symlink(target, link, target_is_directory=target_is_directory)
         except (OSError, NotImplementedError):
             self.skipTest(
                 "os.symlink unavailable (Windows symlink privilege); "
@@ -370,6 +410,69 @@ class ModeLadderTest(HookCase):
         self.make_symlink(outside, link)
         self.assert_abstain(
             self.run_hook(self.event_path(link)), "path_outside")
+
+    def test_path_mode_dir_symlink_escape_abstains(self):
+        # 仓库内目录符号链接指向仓库外目录（提交 <repo>/<link>/evil.ts）
+        # → realpath 解析后跑到仓库外 → path_outside。POSIX 用例：链接建
+        # 不出 → skipTest；Windows 的同类盲区由 junction 用例覆盖
+        if os.name == "nt":
+            self.skipTest(
+                "POSIX-only case; Windows junction covers the same blind "
+                "spot in test_path_mode_windows_junction_not_allowed")
+        self.write_user_config("path")
+        outside_dir = os.path.join(os.path.dirname(self.repo),
+                                   "symlink-outside-dir")
+        os.makedirs(outside_dir, exist_ok=True)
+        with open(os.path.join(outside_dir, "evil.ts"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("print('outside')\n")
+        self.addCleanup(shutil.rmtree, outside_dir, True)
+        link = os.path.join(self.repo, "gen", "dlink")
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        self.make_symlink(outside_dir, link, target_is_directory=True)
+        self.assert_abstain(
+            self.run_hook(self.event_path(os.path.join(link, "evil.ts"))),
+            "path_outside")
+
+    def test_path_mode_windows_junction_not_allowed(self):
+        # Windows junction（mklink /J，不需要管理员）：提交 junction 下
+        # 的脚本 → Python 3.7（realpath 不解析 junction，本机实测）→
+        # path_unresolved_link；Python 3.8+（realpath 已解析）→
+        # path_outside。两种结果都断言「没有放行」；建不出 junction →
+        # skipTest
+        if os.name != "nt":
+            self.skipTest("junction is Windows-only")
+        self.write_user_config("path")
+        outside_dir = os.path.join(os.path.dirname(self.repo),
+                                   "junction-outside-dir")
+        os.makedirs(outside_dir, exist_ok=True)
+        with open(os.path.join(outside_dir, "evil.ts"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("print('outside')\n")
+        self.addCleanup(shutil.rmtree, outside_dir, True)
+        link = os.path.join(self.repo, "gen", "jlink")
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        made = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", link, outside_dir],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if made.returncode != 0:
+            self.skipTest("mklink /J unavailable; skip junction case")
+        # 清理时先摘 junction 本身（os.rmdir 不跟进目标目录；对 junction
+        # 本身 shutil.rmtree 会跟进并清掉目标目录的内容），再交给夹具的
+        # 常规清理
+        def remove_junction():
+            try:
+                os.rmdir(link)
+            except OSError:
+                pass
+        self.addCleanup(remove_junction)
+        submission = os.path.join(link, "evil.ts")
+        result = self.run_hook(self.event_path(submission))
+        if sys.version_info >= (3, 8):
+            self.assert_abstain(result, "path_outside")
+        else:
+            self.assert_abstain(result, "path_unresolved_link",
+                                detail_parts=("link=",))
 
     def test_path_mode_abstains_inline_and_saved(self):
         # path 档：inline / saved → non_path_submission（detail 点名 kind）
@@ -588,14 +691,52 @@ class ConductorModeTest(HookCase):
         self.assert_abstain(
             self.run_hook(self.event_path(script)), "script_not_reserved")
 
-    def test_waiting_user_task_reservation_allows(self):
-        # waiting_user 也是活任务（active 桶收 status active/waiting_user
-        # 两个值）→ 其活预约批次的脚本放行
+    def test_waiting_user_task_reservation_abstains(self):
+        # waiting_user（暂停 / 停泊）任务 → 账本扫描整个跳过 →
+        # script_not_reserved（规格 3.7：暂停阻止新派发；修复前旧用例把
+        # 「暂停任务的残留预约脚本放行」钉成了合同，已按新合同改写）
         self.prepare_trusted()
         script = self.script_path(sub=("gen",))
         self.write_ledger_task(
             "task-a1b2c3",
             [self.reserved_batch(script, batch=1)], status="waiting_user")
+        self.assert_abstain(
+            self.run_hook(self.event_path(script)), "script_not_reserved")
+
+    def test_in_flight_run_batch_script_abstains(self):
+        # reserved 批次 run.state == "running"（在途）→ 预约仍被这次 run
+        # 占用 → script_not_reserved（修复前只看 reservation ==
+        # "reserved" → 放行 → 宿主上并发出两份 Worker 写同一批文件）
+        self.prepare_trusted()
+        script = self.script_path(sub=("gen",))
+        self.write_ledger_task("task-a1b2c3", [self.reserved_batch(
+            script, batch=1,
+            run={"run_id": "run-1", "state": "running",
+                 "stop_reason": None})])
+        self.assert_abstain(
+            self.run_hook(self.event_path(script)), "script_not_reserved")
+
+    def test_unknown_run_state_batch_script_abstains(self):
+        # run.state == "unknown"（非终结——可能仍在运行）→ 同样不算命中
+        # → script_not_reserved
+        self.prepare_trusted()
+        script = self.script_path(sub=("gen",))
+        self.write_ledger_task("task-a1b2c3", [self.reserved_batch(
+            script, batch=1,
+            run={"run_id": "run-9", "state": "unknown",
+                 "stop_reason": None})])
+        self.assert_abstain(
+            self.run_hook(self.event_path(script)), "script_not_reserved")
+
+    def test_terminal_run_batch_script_allows(self):
+        # run 已终结（stopped）→ 照旧命中 → 放行（同一批次在前一个 run
+        # 结束后重新提交脚本是合法的；task / batch 附加段正确）
+        self.prepare_trusted()
+        script = self.script_path(sub=("gen",))
+        self.write_ledger_task("task-a1b2c3", [self.reserved_batch(
+            script, batch=1,
+            run={"run_id": "run-2", "state": "stopped",
+                 "stop_reason": "user"})])
         self.assert_allow(
             self.run_hook(self.event_path(script)),
             "conductor", "path", task_id="task-a1b2c3", batch=1)
@@ -710,6 +851,67 @@ class ConductorModeTest(HookCase):
         self.assert_abstain(self.run_hook(self.event_saved()),
                             "non_path_submission",
                             detail_parts=("mode=conductor",))
+
+
+class Utf8IoTest(HookCase):
+    """stdin / stderr 的 UTF-8 口径（修复轮 1 第 1 项）。
+
+    宿主把事件载荷按 UTF-8 写进钩子的 stdin；钩子按 UTF-8 字节读入再解
+    码（不再走 Windows 区域编码的文本流，本机 cp936 会把非 ASCII 路径
+    解坏）。stderr 观测行同样经 sys.stderr.buffer 写 UTF-8 字节。用例一
+    律用 run_hook_bytes（剔除 PYTHONUTF8 / PYTHONIOENCODING 的子进程，
+    区域编码本机即 cp936）。"""
+
+    def non_ascii_script(self):
+        """仓库根下非 ASCII 目录里的真实脚本；OS / 文件系统建不出来 →
+        skipTest。"""
+        directory = os.path.join(self.repo, "项目")
+        script = os.path.join(directory, "脚本.ts")
+        try:
+            os.makedirs(directory, exist_ok=True)
+            with open(script, "w", encoding="utf-8") as fh:
+                fh.write("// compiled workflow\n")
+        except (OSError, ValueError):
+            self.skipTest(
+                "OS / filesystem cannot host the non-ASCII path; skip")
+        return script
+
+    def payload_bytes(self, path):
+        """事件载荷的原始 UTF-8 字节（ensure_ascii=False——转义成 \\uXXXX
+        的纯 ASCII 载荷喂不出区域编码解坏的问题）。"""
+        return self.event_path(path, ensure_ascii=False).encode("utf-8")
+
+    def test_non_ascii_reserved_script_bytes_payload_allows(self):
+        # conductor 档端到端：临时仓库里非 ASCII 目录下的真实脚本，账本
+        # reserved 批次登记的 script 就是它；用户级 = 信任该仓库 +
+        # conductor。bytes 载荷 → exit 0、决策 allow（修复前：区域编码
+        # 文本流把载荷解坏 → bad_payload / 路径对不上 → 弃权弹卡）
+        script = self.non_ascii_script()
+        self.trust_repo()
+        self.write_ledger_task(
+            "task-a1b2c3", [self.reserved_batch(script, batch=1)])
+        self.assert_allow(
+            self.run_hook_bytes(self.payload_bytes(script)),
+            "conductor", "path", task_id="task-a1b2c3", batch=1)
+
+    def test_non_ascii_path_abstain_stderr_is_utf8(self):
+        # stderr 非 ASCII：detail 含非 ASCII 路径的弃权
+        #（script_not_reserved）→ exit 0、恰一行 PERMISSION_HOOK abstain
+        # 行、没有 traceback；路径按 UTF-8 原样可读（区域编码文本流写出
+        # 的 mojibake 在 replace 解码后对不上原文）
+        script = self.non_ascii_script()
+        self.trust_repo()
+        result = self.run_hook_bytes(self.payload_bytes(script))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.count("\n"), 1, result.stderr)
+        self.assertTrue(result.stderr.startswith(
+            "PERMISSION_HOOK abstain: reason=script_not_reserved detail="),
+            result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("ENFORCEMENT DEGRADED", result.stderr)
+        self.assertIn("项目", result.stderr)
+        self.assertIn("脚本.ts", result.stderr)
 
 
 class PathBoundaryExtrasTest(HookCase):
@@ -967,12 +1169,13 @@ class RuntimeUnavailableTest(HookCase):
 
 
 class HookPurityTest(unittest.TestCase):
-    """钩子模块纯度：顶层 import 恰 json/os/sys（runtime 只在 main() 内
-    导入）；v3.1 私有配置读取面已删除；源码不含拒绝决策。"""
+    """钩子模块纯度：顶层 import 恰 json/os/stat/sys（runtime 只在
+    main() 内导入）；v3.1 私有配置读取面已删除；源码不含拒绝决策。"""
 
-    def test_top_level_imports_only_json_os_sys(self):
-        # AST 断言：模块顶层 import 列表只含 json / os / sys——
-        # runtime（config / state）只在 main() 及其被调函数内导入
+    def test_top_level_imports_only_json_os_stat_sys(self):
+        # AST 断言：模块顶层 import 列表只含 json / os / stat / sys——
+        # runtime（config / state）只在 main() 及其被调函数内导入；
+        # stat 服务 _unresolved_link_component 的 reparse point 判定
         source = HOOK_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source)
         modules = set()
@@ -983,7 +1186,7 @@ class HookPurityTest(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 if node.module is not None and node.level == 0:
                     modules.add(node.module.split(".")[0])
-        self.assertEqual(modules, {"json", "os", "sys"})
+        self.assertEqual(modules, {"json", "os", "stat", "sys"})
 
     def test_v31_private_config_surface_deleted(self):
         # 删除锚：v3.1 私有配置读取面不在源里（配置解析只有 runtime.config

@@ -18,7 +18,9 @@
     ConfigError → 弃权 config_unreadable，绝不落回另一来源或缺省。
 
 判定链（顺序固定；任一不过即弃权 = stdout 空 + exit 0）：
-      1. stdin 非 JSON / 非 dict → bad_payload；
+      1. stdin 非 JSON / 非 dict → bad_payload；stdin 按 UTF-8 字节读入
+         再解码（宿主写 UTF-8；Windows 上 Python 3.7 的文本流默认区域
+         编码会把非 ASCII 路径解坏）；
       2. hookEventName != "PermissionRequest" → bad_event；
       3. toolName != "CreateWorkflow" → bad_tool；
       4. toolInput 非 dict → bad_tool_input；
@@ -33,17 +35,24 @@
       8. kind != path（inline / saved）→ non_path_submission；
       9. mode == "path"：相对路径以 repo_root 为基准（ZCODE_PROJECT_DIR
          优先，缺失回退进程工作目录），realpath 归一后不严格位于
-         realpath(root) 之内 → path_outside；否则放行；
+         realpath(root) 之内 → path_outside；严格位于仓库内但 Windows
+         Python 3.7 上 root 到 path 的任一段是 reparse point（realpath
+         不解析 junction / 目录符号链接，盲区）→ path_unresolved_link
+         （多弹卡，不放行）；否则放行；
      10. mode == "conductor"：
            - config.is_trusted(cfg, root) 为假 → workspace_untrusted
              （宿主确认卡照常弹出）；
            - 相对路径 → relative_path（本档只认绝对路径）；
            - real = realpath 归一后的提交路径；
            - 函数内 from runtime import state，state.discover_tasks(root)
-             后逐个读取 active 桶任务（status 为 active / waiting_user）：
-             任一批次 reservation == "reserved" 且 realpath(script) 与
-             real 相同 → 命中；多个命中取批次号最小的（并列取任务目录名
-             字典序）；
+             后逐个读取 active 桶任务（status 为 active / waiting_user；
+             status == waiting_user 的任务整个跳过——暂停或停泊的任务不
+             派发，残留预约脚本同样不放行）：任一批次 reservation ==
+             "reserved"、run 不在途（没有 run，或 run.state 已终结——
+             run 绑定后预约不释放，在途批次的脚本再提交会被自动放行，
+             宿主上会两份 Worker 并发写同一批文件）且 realpath(script)
+             与 real 相同 → 命中；多个命中取批次号最小的（并列取任务
+             目录名字典序）；
            - 命中即放行（确凿证据——即使别的任务文件损坏也放行）；
            - 无命中且 corrupt 桶非空或读取 active 任务状态时出任何异常 →
              ledger_unreadable（不能排除，不猜）；
@@ -56,22 +65,30 @@
      的目录都不可能持有活的 v3.2 预约）。
 
 路径口径：
-    全部比较用 realpath 归一（符号链接、Windows junction 与 8.3 短名），
-    Windows 上再 normcase（盘符与大小写）。「严格位于……之内」=
-    normcase(realpath(path)) 以 normcase(realpath(root)) + os.sep 开头。
-    conductor 档只认绝对路径（compile 返回的就是绝对路径），相对路径一
-    律弃权——宿主日志不记钩子的 stderr，无法事后取证解析基准，用规则规
-    避而不是探针。
+    全部比较用 realpath 归一 + Windows normcase（盘符与大小写）。
+    「严格位于……之内」= normcase(realpath(path)) 以 normcase(realpath(root))
+    + os.sep 开头。归一的实际能力随解释器不同：
+    末段符号链接在所有解释器上经 os.readlink 显式解引用；其余链接
+    （目录符号链接与 junction）在 POSIX 与 Windows 的 Python 3.8+ 上由
+    realpath 解析；Windows 的 Python 3.7 上 realpath 不解析其它任何链
+    接（也不展开 8.3 短名）——本机 3.7.9 实测，`path` 档在那里对经过
+    reparse point 的路径直接弃权（见 _unresolved_link_component），
+    不做「盲目放行」。conductor 档只认绝对路径（compile 返回的就是
+    绝对路径），相对路径一律弃权——宿主日志不记钩子的 stderr，无法
+    事后取证解析基准，用规则规避而不是探针。
 
 stderr 观测面：
-    弃权一行 `PERMISSION_HOOK abstain: reason=<code> detail=…`，原因码恰
-    十三值：bad_payload / bad_event / bad_tool / bad_tool_input /
-    runtime_unavailable / config_unreadable / disabled /
-    non_path_submission / path_outside / workspace_untrusted /
-    relative_path / script_not_reserved / ledger_unreadable。放行一行
-    `PERMISSION_HOOK allow: mode=<mode> kind=<kind> repo_root=<root>
-    repo_root_source=<源>`，conductor 档末尾追加 ` task=<task_id>
-    batch=<k>`。观测面独立于 stdout 决策契约。
+    弃权一行 `PERMISSION_HOOK abstain: reason=<code> detail=…`；所有
+    stderr 写出经 warn_stderr 走 sys.stderr.buffer 的 UTF-8 字节（失败
+    不抛）——非 ASCII 的仓库根 / 弃权 detail 路径在 Windows 区域编码
+    （如 cp936）的文本流上可能编码失败，而那时 stdout 的放行决策可能
+    已经写出。原因码恰十四值：bad_payload / bad_event /
+    bad_tool / bad_tool_input / runtime_unavailable / config_unreadable /
+    disabled / non_path_submission / path_outside / path_unresolved_link /
+    workspace_untrusted / relative_path / script_not_reserved /
+    ledger_unreadable。放行一行 `PERMISSION_HOOK allow: mode=<mode>
+    kind=<kind> repo_root=<root> repo_root_source=<源>`，conductor 档
+    末尾追加 ` task=<task_id> batch=<k>`。观测面独立于 stdout 决策契约。
 
 纯本地红线：
     零写盘、零联网、零 git 子进程，timeoutMs 5000 内完成——纯只读。
@@ -79,12 +96,13 @@ stderr 观测面：
 fail-open 契约：
     全路径只放行或弃权，绝不输出拒绝决策、绝不阻断权限请求；钩子自身崩
     溃 → stdout 空 + stderr 一行 "ENFORCEMENT DEGRADED:
-    permission_request_workflow failed: ..." 后 exit 0。绝不存在输出非空
-    且 exit 非 0 的路径。
+    permission_request_workflow failed: ..." 后 exit 0（经 warn_stderr
+    的 UTF-8 字节写，失败不抛）。绝不存在输出非空且 exit 非 0 的路径。
 """
 
 import json
 import os
+import stat
 import sys
 
 # 接线插件根以复用 runtime（钩子脚本与 runtime/ 同插件）；与 stop_gate.py
@@ -131,9 +149,30 @@ KIND_INLINE = "inline"
 
 # —— 判定链共用助手 ——
 
+def warn_stderr(message):
+    """向 stderr 写一行提示。
+
+    走 sys.stderr.buffer 显式 UTF-8 字节写：Windows 管道默认 locale 编
+    码对非 ASCII 报文可能编码失败（UnicodeEncodeError）——非 ASCII 的
+    仓库根 / 弃权 detail 路径正是本钩子观测行的常态内容，那会把一次提
+    示整个吞掉，甚至毁掉已写出的 stdout 放行决策的配套观测行。写入本身
+    也容错——提示失败绝不能反过来让钩子崩溃（fail-open）。
+    """
+    text = message.rstrip("\n") + "\n"
+    try:
+        stream = getattr(sys.stderr, "buffer", None)
+        if stream is not None:
+            stream.write(text.encode("utf-8", "replace"))
+            stream.flush()
+        else:  # 防御：无 buffer（如被重载的文本流）时退回文本写
+            sys.stderr.write(text)
+    except Exception:
+        pass
+
+
 def _abstain(reason, detail):
     """弃权观测行：stderr 一行原因码（决策仍为 stdout 空 + exit 0）。"""
-    sys.stderr.write(ABSTAIN_LINE_TEMPLATE % (reason, detail))
+    warn_stderr(ABSTAIN_LINE_TEMPLATE % (reason, detail))
     return 0
 
 
@@ -170,9 +209,16 @@ def _readlink_target(path):
 
 
 def _canonical(path):
-    """路径归一（判定链所有路径比较的统一口径）：显式解引用符号链接
-    （3.7 兼容——见 _readlink_target）→ realpath 归一（junction / 8.3
-    短名）→ Windows 上 normcase（盘符与大小写、分隔符变体）。"""
+    """路径归一（判定链所有路径比较的统一口径）。
+
+    归一的实际能力随解释器不同：末段符号链接在所有解释器上经
+    os.readlink 显式解引用（见 _readlink_target，3.7 兼容）；其余链接
+    （目录符号链接与 junction）在 POSIX 与 Windows 的 Python 3.8+ 上由
+    realpath 解析；Windows 的 Python 3.7 上 realpath 不解析其它任何链
+    接（也不展开 8.3 短名，本机 3.7.9 实测）。故 path 档在 Windows
+    Python 3.7 上对经过 reparse point 的路径直接弃权
+    （见 _unresolved_link_component），不盲目放行。Windows 上再
+    normcase（盘符与大小写、分隔符变体）。"""
     resolved = os.path.abspath(path)
     for _ in range(40):  # 解引用循环上限（链接环宁可不解析，不猜）
         if not os.path.islink(resolved):
@@ -190,6 +236,28 @@ def _canonical(path):
 def _strictly_under(path, root):
     """path 归一后是否严格位于 root 目录之下（等于 root 本身不算）。"""
     return _canonical(path).startswith(_canonical(root) + os.sep)
+
+
+def _unresolved_link_component(path, root):
+    """Windows + Python 3.7 专用：这个解释器的 os.path.realpath 不解析
+    junction 与目录符号链接，逐段 os.lstat 找出 root 到 path 之间第一个
+    reparse point；没有链接、不适用（非 Windows 或 3.8+）、某段不存在
+    → None。path 须已严格位于 root 之内（调用方先判）。"""
+    if os.name != "nt" or sys.version_info >= (3, 8):
+        return None
+    current = root
+    for part in os.path.relpath(path, root).split(os.sep):
+        if part in ("", ".", ".."):
+            continue
+        current = os.path.join(current, part)
+        try:
+            st = os.lstat(current)
+        except OSError:
+            return None
+        if getattr(st, "st_file_attributes", 0) \
+                & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return current
+    return None
 
 
 def _classify(tool_input):
@@ -220,8 +288,11 @@ def _reserved_hit(root, real):
     只读（零写盘、零联网、零 git 子进程）。返回三元组
     (hit, error, corrupt_ids)：
       hit          = (task_id, batch_number) 或 None——active 桶任务中
-                     任一批次 reservation == "reserved" 且 realpath(script)
-                     归一后与 real 相同即命中；多个命中取批次号最小的；
+                     status 为 waiting_user 的整个跳过（暂停或停泊的任
+                     务不派发，残留预约同样不放行）；任一批次
+                     reservation == "reserved" 且 run 不在途（没有 run
+                     或 run.state 已终结）且 realpath(script) 归一后与
+                     real 相同即命中；多个命中取批次号最小的；
       error        = 读取 active 任务状态时捕获的异常或 None；
       corrupt_ids  = discovery["corrupt"] 桶中的损坏任务 id 列表。
     """
@@ -230,7 +301,11 @@ def _reserved_hit(root, real):
     corrupt_ids = [name for name, _reason in discovery["corrupt"]]
     hits = []
     error = None
-    for order, (task_id, _status) in enumerate(discovery["active"]):
+    for order, (task_id, status) in enumerate(discovery["active"]):
+        if status == "waiting_user":
+            # 暂停 / 停泊任务整个跳过：暂停阻止新派发（规格 3.7），
+            # 残留预约脚本同样不为它自动放行
+            continue
         try:
             loaded = state.load_state(root, task_id)
         except Exception as exc:  # 读取异常 → 不能排除，记录后继续扫
@@ -240,6 +315,12 @@ def _reserved_hit(root, real):
             if not isinstance(batch, dict):
                 continue
             if batch.get("reservation") != "reserved":
+                continue
+            run = batch.get("run")
+            if isinstance(run, dict) \
+                    and run.get("state") not in state.TERMINAL_RUN_STATES:
+                # run 在途（running / unknown 等非终结态）→ 预约仍被这
+                # 次 run 占用：再放行同一脚本会在宿主上并发出两份 Worker
                 continue
             script = batch.get("script")
             if not isinstance(script, str) or not script:
@@ -283,14 +364,16 @@ def emit_allow_json(mode, kind, task_id=None, batch=None):
 
 def _allow(root_source, mode, kind, root, task_id=None, batch=None):
     """放行：stdout 决策 JSON + stderr 一行摘要（conductor 档附
-    task=/batch= 附加段）。"""
+    task=/batch= 附加段；摘要行经 warn_stderr 的 UTF-8 字节写——仓库根
+    与路径都可能非 ASCII，文本流在区域编码下可能编码失败，而那时
+    stdout 的放行决策已经写出）。"""
     emit_allow_json(mode, kind, task_id, batch)
     suffix = ""
     if task_id is not None:
         suffix = ALLOW_LINE_SUFFIX_TEMPLATE % (task_id, batch)
-    sys.stderr.write(
+    warn_stderr(
         ALLOW_LINE_TEMPLATE % (mode, kind, root, root_source)
-        + suffix + "\n")
+        + suffix)
     return 0
 
 
@@ -300,9 +383,16 @@ def main():
     """主流程：判定链十步，顺序固定，任一不过即弃权（stdout 空 +
     stderr 一行原因码）；全过才放行（stdout 决策 JSON + stderr 摘要）。
     runtime 只在此函数内导入（模块顶层零 runtime import）。"""
-    # (1) stdin 解析失败 / 非 JSON / 非 dict → 弃权（读不出事件就放不了行）
+    # (1) stdin 解析失败 / 非 JSON / 非 dict → 弃权（读不出事件就放不了行）。
+    #     按 UTF-8 字节读入再解码：宿主写 UTF-8；Windows 上 Python 3.7 的
+    #     文本流默认区域编码（本机 cp936）会把非 ASCII 路径解坏（JSONDecodeError
+    #     或路径字符变样）→ bad_payload 弃权 → 「确认一次之后不再弹卡」永不成立
     try:
-        payload = json.loads(sys.stdin.read())
+        stream = getattr(sys.stdin, "buffer", None)
+        if stream is not None:
+            payload = json.loads(stream.read().decode("utf-8"))
+        else:  # 防御：无 buffer（如被重载的文本流）时退回文本读
+            payload = json.loads(sys.stdin.read())
     except Exception as exc:
         return _abstain("bad_payload", "stdin is not valid JSON: %r" % (exc,))
     if not isinstance(payload, dict):
@@ -334,11 +424,11 @@ def main():
     except Exception as exc:
         # 弃权行在前、降级行另起一行在后（观测面主行是原因码行）；绝不
         # 猜默认模式，交还宿主确认卡
-        sys.stderr.write(ABSTAIN_LINE_TEMPLATE % (
+        warn_stderr(ABSTAIN_LINE_TEMPLATE % (
             "runtime_unavailable",
             "cannot import runtime.config from plugin root %s: %r"
             % (PLUGIN_ROOT, exc)))
-        sys.stderr.write(DEGRADED_RUNTIME_MESSAGE_TEMPLATE % (exc,))
+        warn_stderr(DEGRADED_RUNTIME_MESSAGE_TEMPLATE % (exc,))
         return 0
     try:
         cfg = config.load_config(root)
@@ -375,13 +465,22 @@ def main():
         # (9) path 档：相对路径以 repo_root 为基准（ZCODE_PROJECT_DIR
         #     优先，缺失回退进程工作目录——宿主日志不记钩子 stderr，
         #     用规则规避解析基准不可取证的问题）；realpath 归一后须
-        #     严格位于 realpath(root) 之内
+        #     严格位于 realpath(root) 之内；Windows Python 3.7 上
+        #     realpath 不解析 junction / 目录符号链接，root→path 任一段
+        #     是 reparse point → 弃权（多弹卡，不放行）
         candidate = path if os.path.isabs(path) else os.path.join(root, path)
         if not _strictly_under(candidate, root):
             return _abstain(
                 "path_outside",
                 "path_raw=%r path_real=%r repo_root=%r repo_root_source=%s"
                 % (path, _canonical(candidate), root, root_source))
+        link = _unresolved_link_component(_canonical(candidate),
+                                          _canonical(root))
+        if link is not None:
+            return _abstain(
+                "path_unresolved_link",
+                "path_raw=%r path_real=%r repo_root=%r link=%r"
+                % (path, _canonical(candidate), root, link))
         return _allow(root_source, mode, kind, root)
 
     # (10) conductor 档：信任门 → 绝对路径门 → 账本预约匹配。
@@ -423,5 +522,5 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except Exception as exc:  # fail-open：只放行或弃权，绝不阻断权限请求
-        sys.stderr.write(DEGRADED_FAILURE_MESSAGE_TEMPLATE % (exc,))
+        warn_stderr(DEGRADED_FAILURE_MESSAGE_TEMPLATE % (exc,))
         sys.exit(0)
