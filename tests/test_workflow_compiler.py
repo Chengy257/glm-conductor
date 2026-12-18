@@ -154,8 +154,8 @@ class CompileDeterminismTest(unittest.TestCase):
 # —— compiler：阶段标签 ——
 
 class CompileStageLabelTest(unittest.TestCase):
-    """阶段名用用户的语言：显式 label、objective 前 40 字缺省、
-    " / " 连接、同名阶段 " (n)" 后缀。"""
+    """阶段名用用户的语言：显式 label、objective 折叠空白后前 40 字
+    缺省（截在词中间时退到词边界）、" / " 连接、同名阶段 " (n)" 后缀。"""
 
     def test_phase_name_explicit_label(self):
         source = compile_sample()
@@ -163,21 +163,92 @@ class CompileStageLabelTest(unittest.TestCase):
         self.assertIn('phase("补齐认证模块的回归测试")', source)
 
     def test_phase_name_default_objective_fold_40(self):
-        # impl-docs 无 label：缺省标签 = objective 折叠空白后前 40 字符，
+        # impl-docs 无 label：缺省标签 = objective 折叠空白后的缺省截取，
         # 作为阶段 1 的第二个标签出现在 " / " 连接里
         source = compile_sample()
         self.assertIn('Auth core / 补齐认证模块的用法文档")', source)
 
     def test_default_label_folds_whitespace_then_truncates_40(self):
         # 折叠先于截断：objective 含换行 / 制表 / 多空白 → 单空格折叠后
-        # 取前 40 字符
+        # 截前 40 字符；第 40 个字符是空白 → 去尾空白收尾
         node = work_unit.new_node(
             "impl-fold", "a  b\n\tc   d  e f g h i j k l m n o p q r s t "
             "u v w x y z",
             ownership=("src/fold/**",))
         source = compiler.compile_workflow([node], TASK_CONTEXT)
-        self.assertIn('phase("a b c d e f g h i j k l m n o p q r s t ")',
+        self.assertIn('phase("a b c d e f g h i j k l m n o p q r s t")',
                       source)
+
+    def test_default_label_word_boundary_no_trailing_space(self):
+        # 真实宿主实况例：截点落在 "its " 的空格上 → 标签去尾空白收尾，
+        # 词不被截断（与 _block_label 直调结果一致）
+        node = work_unit.new_node(
+            "impl-shout", "Deliver shout(name) in greet.py and its "
+            "unittest in test_greet.py",
+            ownership=("src/shout/**",))
+        self.assertEqual(
+            compiler._block_label(node),
+            "Deliver shout(name) in greet.py and its")
+        source = compiler.compile_workflow([node], TASK_CONTEXT)
+        self.assertIn('phase("Deliver shout(name) in greet.py and its")',
+                      source)
+
+    def test_default_label_short_objective_returned_as_is(self):
+        # objective 折叠后不超过 40 个字符（含恰好 40）→ 原样返回
+        for objective in ("short task", "x" * 40):
+            node = work_unit.new_node("impl-short", objective,
+                                      ownership=("src/short/**",))
+            self.assertEqual(compiler._block_label(node), objective)
+            source = compiler.compile_workflow([node], TASK_CONTEXT)
+            self.assertIn('phase("%s")' % objective, source)
+
+    def test_default_label_cut_exactly_at_word_boundary(self):
+        # 第 41 个字符是空白：截点恰在词边界 → 前 40 个字符（去尾空白
+        # 后不变）
+        objective = "make " + "x" * 35 + " tail words here"
+        node = work_unit.new_node("impl-cut", objective,
+                                  ownership=("src/cut/**",))
+        self.assertEqual(compiler._block_label(node), "make " + "x" * 35)
+        source = compiler.compile_workflow([node], TASK_CONTEXT)
+        self.assertIn('phase("make ' + "x" * 35 + '")', source)
+
+    def test_default_label_mid_word_cut_backs_to_word_boundary(self):
+        # 第 40 与第 41 个字符都不是空白：截在词中间 → 退到这 40 字符里
+        # 最后一个空白之前
+        objective = "alpha " + "b" * 38 + " tail words here"
+        node = work_unit.new_node("impl-mid", objective,
+                                  ownership=("src/mid/**",))
+        self.assertEqual(compiler._block_label(node), "alpha")
+        source = compiler.compile_workflow([node], TASK_CONTEXT)
+        self.assertIn('phase("alpha")', source)
+
+    def test_default_label_first_word_over_40_hard_cut(self):
+        # 第一个词本身超过 40 个字符 → 硬截前 40 个字符，不加省略号
+        node = work_unit.new_node("impl-long", "x" * 50,
+                                  ownership=("src/long/**",))
+        self.assertEqual(compiler._block_label(node), "x" * 40)
+        source = compiler.compile_workflow([node], TASK_CONTEXT)
+        self.assertIn('phase("' + "x" * 40 + '")', source)
+
+    def test_explicit_label_not_subject_to_default_truncation(self):
+        # 显式 label 不受缺省 40 字规则影响：超过 40 也原样使用
+        label = "Custom stage label far beyond the forty character cap"
+        node = work_unit.new_node("impl-named", "目标",
+                                  ownership=("src/named/**",), label=label)
+        self.assertEqual(compiler._block_label(node), label)
+        source = compiler.compile_workflow([node], TASK_CONTEXT)
+        self.assertIn('phase("%s")' % label, source)
+
+    def test_default_label_double_compile_byte_identical(self):
+        # 同一输入编译两次：产物逐字节相同（确定性红线）
+        node = work_unit.new_node(
+            "impl-shout", "Deliver shout(name) in greet.py and its "
+            "unittest in test_greet.py",
+            ownership=("src/shout/**",))
+        first = compiler.compile_workflow([node], TASK_CONTEXT)
+        second = compiler.compile_workflow([node], TASK_CONTEXT)
+        self.assertEqual(first, second)
+        self.assertEqual(first.encode("utf-8"), second.encode("utf-8"))
 
     def test_phase_name_dedup_suffix(self):
         # 同名阶段：依赖链两个同 label 节点 → 两阶段同名，第二个追加 " (2)"

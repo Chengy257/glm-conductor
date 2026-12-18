@@ -10,8 +10,9 @@
     话的事）。
 
 v3.2 编排约束：
-    1. 阶段名用用户的语言：块的 label（缺省取 objective 折叠空白后
-       前 40 字符）；阶段 phase 名 = 该阶段全部块标签按块 id 升序用
+    1. 阶段名用用户的语言：块的 label（缺省取 objective 折叠空白后的
+       前 40 个字符，落在词中间时退到词边界）；阶段 phase 名 = 该阶段
+       全部块标签按块 id 升序用
        " / " 连接；两个阶段的 phase 名相同时，从第二个起依次追加
        " (2)"、" (3)"（宿主把同名 phase 视为同一个节点）；
     2. 每块的结果一落袋即 report(result)——工作流中途失败时已完成
@@ -336,12 +337,32 @@ def _gate_command_errors(node) -> "list[str]":
 # —— 标签 / 阶段名 ——
 
 def _block_label(node) -> str:
-    """单块的标签（用户的语言）：有 label 用 label；否则取 objective
-    折叠空白后的前 40 个字符。"""
+    """单块的标签（用户的语言）：有 label 用 label（原样，不受缺省
+    规则影响）；否则取 objective 折叠空白后的文本——长度不超过 40
+    原样返回；超过 40 截前 40 个字符，截点落在词中间（第 40 与第 41
+    个字符都不是空白）时退到这 40 个字符里最后一个空白之前并去除首
+    尾空白，退到空（第一个词本身超过 40 个字符）则硬截前 40 个字符，
+    不加省略号；第 40 或第 41 个字符是空白时同样去除首尾空白收尾。
+    同样的输入永远得到同样的产物（编译逐字节可复现）。"""
     label = node.get("label")
     if isinstance(label, str) and label:
         return label
-    return _comment_text(node.get("objective", ""))[:40]
+    folded = _comment_text(node.get("objective", ""))
+    if len(folded) <= 40:
+        return folded
+    head = folded[:40]
+    if not head[-1].isspace() and not folded[40].isspace():
+        # 截在词中间：退到这 40 个字符里最后一个空白之前（折叠后空白
+        # 只可能是单个空格）；退到空 → 第一个词本身超过 40 个字符，
+        # 硬截前 40 个字符，不加省略号
+        space = head.rfind(" ")
+        cut = head[:space] if space >= 0 else ""
+        cut = cut.strip()
+        if not cut:
+            return head
+        return cut
+    # 第 40 或第 41 个字符是空白：截点不在词中间，去除首尾空白收尾
+    return head.strip()
 
 
 def _stage_phase_names(stages, by_id) -> "list[str]":
