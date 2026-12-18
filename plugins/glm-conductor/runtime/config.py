@@ -18,10 +18,11 @@
        <repo_root>/.glm-conductor/config.json。
 
 语义要点：
-    - auto_approve_workflow 取值序 off < conductor < path < all；用户
-      级是上限，项目级只能下调（有效值 = 两层在 AUTO_APPROVE_MODES
-      中的较小者），用户级显式 off 时项目级无论写什么都是 off（永远
-      弹确认卡）。
+    - auto_approve_workflow 取值序 off < conductor < path < all；上限
+      = 用户级显式值，用户级未设置时就是缺省值 conductor：项目文件
+      只能下调、最高到缺省，不能把权限提到缺省之上（仓库要用
+      path / all，用户必须在自己的配置里显式写出更高的值）；用户级
+      显式 off 时项目级无论写什么都是 off（永远弹确认卡）。
     - trusted_workspaces 只认用户级文件；项目级文件出现该键 →
       ConfigError。
     - canonical_workspace / is_trusted 为权限钩子与 config trust 共用
@@ -355,10 +356,12 @@ def load_config_with_sources(repo_root, *, environ=None) -> dict:
     DEFAULTS 的键集合：
 
     - 普通键：DEFAULTS ← 用户配置 ← 项目配置，来源取最后写入的那层；
-    - auto_approve_workflow：用户级是上限，有效值 = 用户层与项目层
-      在 AUTO_APPROVE_MODES 中的较小者（某层未设置就跳过该层，两层
-      都没设置即缺省 conductor）；来源：项目层把它压得比用户层低 →
-      "project"，否则取用户层 → "user"，两层都没设置 → "default"；
+    - auto_approve_workflow：上限 = 用户级显式值，用户级未设置时就是
+      缺省 conductor。项目级设置了 → 有效值 = 项目级与上限在
+      AUTO_APPROVE_MODES 中的较小者；项目级未设置 → 有效值 = 上限
+      （两层都没设置即缺省 conductor）。来源：项目级把有效值压得低
+      于上限 → "project"；否则用户级有显式值 → "user"；都没有 →
+      "default"；
     - trusted_workspaces 只认用户级文件；项目级文件出现 USER_ONLY_KEYS
       中的键 → ConfigError（消息点名路径与键）。
 
@@ -400,22 +403,29 @@ def load_config_with_sources(repo_root, *, environ=None) -> dict:
                 continue
             merged[key] = value
             sources[key] = source
-    # auto_approve_workflow：用户级是上限（项目级只能下调）
+    # auto_approve_workflow：上限 = 用户级显式值，用户级未设置时就是
+    # 缺省值 conductor —— 项目文件只能下调、最高到缺省，不能把权限
+    # 提到缺省之上（要用 path / all，用户必须显式写出更高的值）。
     user_mode = user_data.get("auto_approve_workflow") if user_data else None
     project_mode = (project_data.get("auto_approve_workflow")
                     if project_data else None)
+    ceiling = (user_mode if user_mode is not None
+               else DEFAULTS["auto_approve_workflow"])
     if user_mode is not None or project_mode is not None:
-        candidates = [mode for mode in (user_mode, project_mode)
-                      if mode is not None]
-        effective = min(candidates, key=AUTO_APPROVE_MODES.index)
+        if project_mode is not None:
+            effective = min(ceiling, project_mode,
+                            key=AUTO_APPROVE_MODES.index)
+        else:
+            effective = ceiling
         merged["auto_approve_workflow"] = effective
         if project_mode is not None and (
-                user_mode is None
-                or (AUTO_APPROVE_MODES.index(project_mode)
-                    < AUTO_APPROVE_MODES.index(user_mode))):
+                AUTO_APPROVE_MODES.index(project_mode)
+                < AUTO_APPROVE_MODES.index(ceiling)):
             sources["auto_approve_workflow"] = "project"
-        else:
+        elif user_mode is not None:
             sources["auto_approve_workflow"] = "user"
+        else:
+            sources["auto_approve_workflow"] = "default"
 
     problems = validate_config(merged)
     if problems:

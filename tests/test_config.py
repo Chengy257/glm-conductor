@@ -485,8 +485,9 @@ class MergeSourceTests(unittest.TestCase):
             self.assertEqual(loaded["sources"]["auto_approve_workflow"],
                              "user")
 
-    def test_auto_approve_project_only(self):
-        # 用户未设置 + 项目 path → path / project
+    def test_auto_approve_project_only_capped_at_default(self):
+        # 用户未设置 + 项目 path → conductor / default（上限就是缺省，
+        # 项目文件不能把权限提到缺省之上）
         with tempfile.TemporaryDirectory() as home, \
                 tempfile.TemporaryDirectory() as repo:
             _write_json(Path(repo) / ".glm-conductor" / "config.json",
@@ -494,9 +495,9 @@ class MergeSourceTests(unittest.TestCase):
             loaded = config.load_config_with_sources(
                 repo, environ={"GLM_CONDUCTOR_HOME": home})
             self.assertEqual(loaded["config"]["auto_approve_workflow"],
-                             "path")
+                             "conductor")
             self.assertEqual(loaded["sources"]["auto_approve_workflow"],
-                             "project")
+                             "default")
 
     def test_auto_approve_user_only(self):
         # 用户 path + 项目缺文件 → path / user
@@ -534,6 +535,61 @@ class MergeSourceTests(unittest.TestCase):
                 repo, environ={"GLM_CONDUCTOR_HOME": home})
             self.assertEqual(loaded["config"]["auto_approve_workflow"],
                              "off")
+            self.assertEqual(loaded["sources"]["auto_approve_workflow"],
+                             "user")
+
+    # —— auto_approve_workflow 九行合并表（B6b：用户级未设置时上限 =
+    # 缺省 conductor；项目文件最高只能到 conductor，只能下调） ——
+    AUTO_APPROVE_TABLE = [
+        # (用户级, 项目级, 有效值, 来源)
+        (None, "all", "conductor", "default"),
+        (None, "path", "conductor", "default"),
+        (None, "off", "off", "project"),
+        (None, None, "conductor", "default"),
+        ("all", None, "all", "user"),
+        ("all", "all", "all", "user"),
+        ("path", "all", "path", "user"),
+        ("off", "all", "off", "user"),
+        ("all", "off", "off", "project"),
+    ]
+
+    def test_auto_approve_ceiling_nine_row_table(self):
+        # 规格九行表逐行核对：用户级未设置时上限 = 缺省 conductor
+        for index, (user_mode, project_mode,
+                    effective, source) in enumerate(self.AUTO_APPROVE_TABLE):
+            with self.subTest(row=index, user=user_mode,
+                              project=project_mode):
+                with tempfile.TemporaryDirectory() as home, \
+                        tempfile.TemporaryDirectory() as repo:
+                    if user_mode is not None:
+                        _write_json(Path(home) / "config.json",
+                                    {"auto_approve_workflow": user_mode})
+                    if project_mode is not None:
+                        _write_json(
+                            Path(repo) / ".glm-conductor" / "config.json",
+                            {"auto_approve_workflow": project_mode})
+                    loaded = config.load_config_with_sources(
+                        repo, environ={"GLM_CONDUCTOR_HOME": home})
+                    self.assertEqual(
+                        loaded["config"]["auto_approve_workflow"],
+                        effective)
+                    self.assertEqual(
+                        loaded["sources"]["auto_approve_workflow"],
+                        source)
+
+    def test_auto_approve_user_conductor_is_explicit_ceiling(self):
+        # 用户显式 conductor + 项目 all → conductor / user（显式上限
+        # 生效，但项目级不再压到缺省之下，来源记用户层）
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(home) / "config.json",
+                        {"auto_approve_workflow": "conductor"})
+            _write_json(Path(repo) / ".glm-conductor" / "config.json",
+                        {"auto_approve_workflow": "all"})
+            loaded = config.load_config_with_sources(
+                repo, environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertEqual(loaded["config"]["auto_approve_workflow"],
+                             "conductor")
             self.assertEqual(loaded["sources"]["auto_approve_workflow"],
                              "user")
 
