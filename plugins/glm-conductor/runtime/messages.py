@@ -22,15 +22,15 @@
 # ============================================================
 
 # USAGE 帮助块（v3.2：13 个动词命令的调用形态；未知命令 / 无参数时
-# 打到 stderr，stdout 恒为单行 JSON 错误对象。--spec / --worktree /
-# config trust 的语义归规格驱动、Git 交付与配置块，落地前按未知旗标
-# 拒绝，故不在本帮助块出现）
+# 打到 stderr，stdout 恒为单行 JSON 错误对象。--spec / --worktree 已
+# 随规格驱动与可选 worktree 落地，config trust 语义归配置块）
 CLI_USAGE = (
     "Usage: python3 plugins/glm-conductor/runtime/cli.py "
     "<command> [args] [--repo <path>]\n"
     "  start <task_id> <goal> --blocks <blocks.json>"
     " [--assure standard|strict] [--no-review] [--model <id>]"
     " [--models <path>] [--max-resumes N] [--no-resume]"
+    " [--spec <path>] [--worktree]"
     " [--repo <path>]\n"
     "  compile <blocks.json> --task <task_id> [--out <path>]"
     " [--kind implement|fix] [--repo <path>]\n"
@@ -68,7 +68,8 @@ CLI_USAGE_START = (
     "start requires <task_id> <goal> --blocks <blocks.json>"
     " and accepts only --assure <standard|strict>, --no-review,"
     " --model <id>, --models <path>, --max-resumes <N>,"
-    " --no-resume, and --repo <path> as optional arguments"
+    " --no-resume, --spec <path>, --worktree, and"
+    " --repo <path> as optional arguments"
     " (each flag at most once).")
 CLI_USAGE_START_BLOCKS_REQUIRED = "start: --blocks <blocks.json> is required."
 CLI_USAGE_START_BLOCKS_EMPTY = (
@@ -89,6 +90,22 @@ CLI_START_WORKER_MODEL_NOT_IN_MANIFEST = (
     "start: the configured worker model %r is not in the model"
     " manifest (base id %r is not among the selectable base ids:"
     " %s); pick one of the listed ids with --model")
+
+# —— start 的 --spec（规格驱动）与 --worktree（可选独立工作区）——
+
+CLI_START_SPEC_UNREADABLE = "start: cannot read the spec file %r: %s"
+CLI_START_SPEC_REQUIRED = (
+    "start: the task's frozen policy requires a spec"
+    " (spec_required is true); retry with --spec <path>")
+CLI_START_SPEC_BLOB_FAILED = (
+    "start: git hash-object failed for the spec file %r (repo=%s);"
+    " stderr: %s")
+CLI_START_WORKTREE_LEAK = (
+    "start: task creation failed after the worktree was created;"
+    " the worktree remains on disk: %s (branch %s) — inspect it with"
+    " `git worktree list` in the main checkout and clean it up"
+    " manually if the task will not use it (this command never"
+    " removes worktrees); underlying error: %s")
 
 CLI_USAGE_COMPILE = (
     "compile requires <blocks.json> --task <task_id>"
@@ -262,6 +279,38 @@ CLI_CONFIG_USER_ONLY_KEY = (
 CLI_UNEXPECTED_ERROR = "%s: %s"
 
 # ============================================================
+# —— runtime/roles.py：角色冲突与观察说明（输出字符串，非错误）——
+# ============================================================
+
+# 请求与生效不一致（比较 provider/model 基础 id 后仍不同）
+ROLE_MISMATCH_CONFLICT = (
+    "role %s: requested model %s but the effective model is %s"
+    " (source %s); the dispatch uses the effective definition, so"
+    " the project-level override is not what actually applies")
+# 请求了模型但生效无法观察（effective == "unknown"）
+ROLE_UNOBSERVABLE_NOTE = (
+    "role %s: requested model %s cannot be observed (effective is"
+    " unknown, source %s); the agent follows the session model"
+    " until a definition pins one")
+# 生效定义钉了模型却没有理由档（宿主实测：派发直接失败）
+ROLE_NO_REASONING_LEVEL_NOTE = (
+    "role %s: the effective definition pins model %s without a"
+    " reasoning level; the host refuses to dispatch such an agent"
+    " (\"No reasoning level selected\") — add thoughtLevel to the"
+    " agent file, a $<level> suffix to the model id, or"
+    " options.reasoningLevel to the host override")
+# 工作区级文件与宿主覆盖并存（优先级未证实）
+ROLE_WORKSPACE_HOST_OVERLAP_NOTE = (
+    "role %s: both the host override and the workspace-level agent"
+    " file define this agent; the effective model shown follows the"
+    " workspace file and the priority between them is unproven")
+# 工作区级文件只对它创建之后启动的会话生效（运行中会话沿用旧定义）
+ROLE_WORKSPACE_SESSION_NOTE = (
+    "role %s: the workspace-level agent file only applies to"
+    " sessions started after it was created; running sessions keep"
+    " the previous definition until restarted")
+
+# ============================================================
 # —— runtime/task.py：生命周期拒绝与决策 reason ——
 # ============================================================
 
@@ -298,6 +347,20 @@ TASK_START_OPTIONS_FIELD_TYPE = (
     "start_task: options.%s must be a dict, got %s")
 TASK_START_OPTIONS_RESUME_TYPE = (
     "start_task: options.resume must be a dict or None, got %s")
+
+# —— v3.2 启动的 worktree 与规格（start_task 的新增关键字参数）——
+
+TASK_START_WORKTREE_INVALID = (
+    "start_task: worktree must be None or a dict with exactly the"
+    " keys (path, branch), got %s")
+TASK_START_WORKTREE_PATH_INVALID = (
+    "start_task: worktree.path must be a non-empty string, got %r")
+TASK_START_WORKTREE_BRANCH_INVALID = (
+    "start_task: worktree.branch must be a non-empty string"
+    " or None, got %r")
+TASK_START_SPEC_INVALID = (
+    "start_task: spec_path and spec_blob must be non-empty strings"
+    " or None (spec_path=%r, spec_blob=%r)")
 
 # —— 批次生命周期（record_batch / reserve / release_reservation /
 #    mark_submit） ——
@@ -902,3 +965,22 @@ STATE_DISCOVER_NEEDS_MIGRATION = (
 WRITER_GUARD_TASK_ID_INVALID = (
     "writer_guard: task_id must be a non-empty string (supplied "
     "by the caller), got %r")
+
+# ============================================================
+# —— runtime/worktree.py：可选独立工作区（create-only） ——
+# ============================================================
+
+WORKTREE_TASK_ID_INVALID = (
+    "worktree.create: task_id must be a non-empty string, got %r")
+WORKTREE_NAME_INVALID = (
+    "worktree.create: name must be a non-empty string when given,"
+    " got %r")
+WORKTREE_PATH_EXISTS = (
+    "worktree.create: the worktree path already exists; refusing"
+    " to overwrite or reuse it: %s")
+WORKTREE_BRANCH_EXISTS = (
+    "worktree.create: the branch %s already exists; refusing to"
+    " overwrite or reuse it (path %s)")
+WORKTREE_CREATE_FAILED = (
+    "worktree.create: `git worktree add %s -b %s` returned"
+    " returncode=%d (repo=%s); stderr: %s")

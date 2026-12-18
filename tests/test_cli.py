@@ -123,6 +123,13 @@ class CliCase(support.GitRepoCase):
         path.write_text(json.dumps(payload), encoding="utf-8")
         return rel
 
+    def write_text(self, rel, content):
+        """仓库相对路径写文本文件，返回该相对路径名（--spec 用例用）。"""
+        path = Path(self.repo) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return rel
+
     def blocks_file(self, name="src/a/blocks.json", nodes=None):
         """标准两节点块文件（放在 ownership 覆盖的路径下——验收与完
         成判定的越界检查会把仓库根的杂散文件判出界）。"""
@@ -236,6 +243,9 @@ class TestStart(CliCase):
         self.assertEqual(loaded["policy"]["sources"]["assure"], "task")
 
     def test_start_roles_model_override(self):
+        # --model 只覆盖 worker（主会话提交工作流时显式传 subagent_model）；
+        # scout 生效定义来自插件 frontmatter（conductor-scout.md 钉了
+        # model + thoughtLevel），reviewer 无定义 → unknown / default
         blocks = self.blocks_file()
         code, p = self.run_cli(
             "start", "t-1", "goal", "--blocks", blocks, "--model",
@@ -245,7 +255,12 @@ class TestStart(CliCase):
                          "account:team-a/GLM-5.3-Flash")
         self.assertEqual(p["roles"]["effective"]["worker"],
                          "account:team-a/GLM-5.3-Flash")
-        self.assertEqual(p["roles"]["effective"]["scout"], "unknown")
+        self.assertEqual(
+            p["roles"]["effective"]["scout"],
+            "account:bigmodel-individual-coding-plan/GLM-5.3-Flash")
+        self.assertEqual(p["roles"]["sources"]["scout"], "frontmatter")
+        self.assertEqual(p["roles"]["effective"]["reviewer"], "unknown")
+        self.assertEqual(p["roles"]["sources"]["reviewer"], "default")
         self.assertEqual(p["roles"]["sources"]["worker"], "task")
 
     def test_start_models_manifest_without_worker_model(self):
@@ -318,8 +333,8 @@ class TestStart(CliCase):
         self.assertTrue(wake["command"].startswith("sleep 11100; echo "))
 
     def test_start_task_card_contents_and_line_limit(self):
-        # 任务卡：目标 / 范围 / 验证命令（去重全给）/ 有效模型 / 策略 /
-        # 免确认档与信任状态 / 自动续跑 / 高风险授权逐项，不超过 12 行
+        # 任务卡：目标 / 范围 / 验证命令（去重全给）/ 角色模型逐行 /
+        # 策略 / 免确认档与信任状态 / 自动续跑 / 高风险授权逐项
         blocks = self.gated_blocks()
         code, p = self.run_cli(
             "start", "t-card", "ship the thing", "--blocks", blocks,
@@ -327,7 +342,6 @@ class TestStart(CliCase):
         self.assertEqual(code, 0, p)
         card = p["task_card"]
         lines = card.split("\n")
-        self.assertLessEqual(len(lines), 12)
         self.assertEqual(lines[0], "## conductor task t-card")
         self.assertIn("goal: ship the thing", card)
         self.assertIn("blocks: 2 (impl-a, impl-b)", card)
@@ -340,13 +354,19 @@ class TestStart(CliCase):
             "first submit prompts once for confirmation", card)
         self.assertIn("auto resume: on (budget 3, first wake ", card)
         self.assertIn("enabled authorizations: real execution", card)
-        # 有效模型行与 gates 行相邻（models 行之后紧跟 gates 行）
-        models_index = [i for i, line in enumerate(lines)
-                        if line.startswith("models: ")]
+        # models 逐角色三行；gates 行紧跟 models 块（无冲突行时紧邻）
+        model_indexes = [i for i, line in enumerate(lines)
+                         if line.startswith("models: ")]
+        self.assertEqual(len(model_indexes), 3)
         gates_index = [i for i, line in enumerate(lines)
                        if line.startswith("gates: ")]
         self.assertEqual(len(gates_index), 1)
-        self.assertEqual(gates_index[0], models_index[0] + 1)
+        self.assertEqual(gates_index[0],
+                         model_indexes[-1] + 1)
+        self.assertIn(
+            "models: reviewer requested default -> effective unknown"
+            " (default)", card)
+        self.assertIn("models: scout requested default -> effective", card)
 
     def test_start_task_card_trusted_workspace(self):
         # 用户级信任清单包含本仓库 → 卡上的信任子句为已信任
@@ -405,13 +425,168 @@ class TestStart(CliCase):
         self.assertIn("error", p)
 
     def test_start_spec_flag_rejected_as_unknown(self):
-        # --spec 归规格驱动块，落地前按未知旗标拒绝（不做空壳）
+        # --spec 已落地：可读的规格文件与它的 Git 对象号一起进 journal
+        blocks = self.blocks_file()
+        spec = self.write_text("docs/spec.md", "goal spec\n")
+        code, p = self.run_cli(
+            "start", "t-spec", "goal", "--blocks", blocks, "--spec", spec,
+            "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        events = journal.read_events(self.repo, "t-spec")
+        started = [e for e in events
+                   if e.get("event") == "task_started"]
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0]["spec_path"], "docs/spec.md")
+        # spec_blob = git hash-object（无 -w）的对象号（装置自取对账）
+        expected_blob = support.run_git(
+            self.repo, "hash-object", "docs/spec.md").strip()
+        self.assertEqual(started[0]["spec_blob"], expected_blob)
+
+    def test_start_spec_unreadable_rejected(self):
+        # 文件不可读 → CLI_START_SPEC_UNREADABLE，退出码 2
         blocks = self.blocks_file()
         code, p = self.run_cli(
-            "start", "t-1", "goal", "--blocks", blocks, "--spec", "s.md",
+            "start", "t-1", "goal", "--blocks", blocks, "--spec",
+            "no-such-spec.md", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("cannot read the spec file", p["error"])
+
+    def test_start_spec_outside_repo_records_absolute_path(self):
+        # 文件在仓库外 → journal 记绝对路径的正斜杠形式
+        blocks = self.blocks_file()
+        outside = Path(self.home) / "outside-spec.md"
+        outside.write_text("outer spec\n", encoding="utf-8")
+        code, p = self.run_cli(
+            "start", "t-out", "goal", "--blocks", blocks, "--spec",
+            str(outside), "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        started = [e for e in journal.read_events(self.repo, "t-out")
+                   if e.get("event") == "task_started"]
+        self.assertEqual(started[0]["spec_path"],
+                         outside.as_posix())
+
+    def test_start_spec_required_enforced(self):
+        # 冻结策略 spec_required 为真：不给 --spec 拒绝，给了则通过
+        blocks = self.blocks_file()
+        self.write_json(Path(".glm-conductor") / "config.json",
+                        {"spec_required": True})
+        code, p = self.run_cli(
+            "start", "t-req", "goal", "--blocks", blocks,
             "--repo", self.repo)
         self.assertEqual(code, 2)
-        self.assertIn("unknown flag", p["error"])
+        self.assertIn("spec_required is true", p["error"])
+        spec = self.write_text("spec.md", "content\n")
+        code, p = self.run_cli(
+            "start", "t-req", "goal", "--blocks", blocks, "--spec", spec,
+            "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+
+    def test_start_worktree_creates_and_survives_finish(self):
+        # --worktree 建立独立工作区（create-only）；status 显示它；
+        # finish 之后 worktree 仍在（没有任何自动清理入口）
+        blocks = self.blocks_file()
+        code, p = self.run_cli(
+            "start", "t-wt", "goal", "--blocks", blocks, "--worktree",
+            "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        expected_dir = (Path(self.repo).name + "-conductor-t-wt")
+        expected_path = (Path(self.repo).parent / expected_dir)
+        self.assertTrue(expected_path.is_dir())
+        st = state.load_state(self.repo, "t-wt")
+        self.assertEqual(st["repository"]["root"], str(expected_path))
+        self.assertEqual(st["repository"]["worktree"]["branch"],
+                         "conductor/t-wt")
+        self.assertEqual(st["repository"]["worktree"]["path"],
+                         Path(expected_path).as_posix())
+        code, p = self.run_cli("status", "t-wt", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["worktree"]["branch"], "conductor/t-wt")
+        # finish 之后 worktree 仍在（create-only：无自动清理）
+        code, p = self.run_cli("finish", "t-wt", "cancel",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertTrue(expected_path.is_dir())
+
+    def test_start_worktree_compile_repository_points_at_worktree(self):
+        # compile 的 task_context.repository 取任务冻结的 repository.root
+        # （worktree 任务即 worktree 路径；编译产物注释里点名）
+        blocks = self.blocks_file()
+        code, p = self.run_cli(
+            "start", "t-wtc", "goal", "--blocks", blocks, "--worktree",
+            "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        code, p = self.run_cli("compile", blocks, "--task", "t-wtc",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        source = Path(p["out"]).read_text(encoding="utf-8")
+        st = state.load_state(self.repo, "t-wtc")
+        self.assertIn("// repository: %s" % st["repository"]["root"],
+                      source)
+
+    def test_start_card_models_spec_worktree_lines(self):
+        # 任务卡：models 逐角色行（requested -> effective (来源)）；
+        # 冲突说明紧随其后；spec / worktree 行按需出现
+        blocks = self.blocks_file()
+        self.write_json(Path(".glm-conductor") / "config.json",
+                        {"scout_model": "account:team-x/model-x"})
+        code, p = self.run_cli(
+            "start", "t-card2", "ship it", "--blocks", blocks,
+            "--spec", self.write_text("spec.md", "content\n"),
+            "--worktree", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        card = p["task_card"]
+        self.assertIn(
+            "models: worker requested "
+            "account:bigmodel-individual-coding-plan/GLM-5.3-Flash$max"
+            " -> effective "
+            "account:bigmodel-individual-coding-plan/GLM-5.3-Flash$max"
+            " (default)", card)
+        self.assertIn("models: scout requested account:team-x/model-x",
+                      card)
+        self.assertIn(
+            "models: reviewer requested default -> effective unknown"
+            " (default)", card)
+        self.assertIn("conflict: role scout: requested model"
+                      " account:team-x/model-x", card)
+        self.assertIn("spec: spec.md", card)
+        wt_path = state.load_state(self.repo, "t-card2")[
+            "repository"]["worktree"]["path"]
+        self.assertIn("worktree: %s (conductor/t-card2)" % wt_path, card)
+
+    def test_start_worktree_leak_reported_not_deleted(self):
+        # 创建成功而启动失败 → 如实报告残留的 worktree（消息给出
+        # git worktree list 与手动清理办法），绝不自动删除
+        blocks = self.blocks_file()
+        with mock.patch("runtime.task.start_task",
+                        side_effect=ValueError("boom")):
+            code, p = self.run_cli(
+                "start", "t-leak", "goal", "--blocks", blocks,
+                "--worktree", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("worktree remains on disk", p["error"])
+        self.assertIn("git worktree list", p["error"])
+        expected = Path(self.repo).parent / (
+            Path(self.repo).name + "-conductor-t-leak")
+        self.assertTrue(expected.is_dir())
+        self.addCleanup(support.run_git, self.repo, "worktree", "remove",
+                        str(expected), "--force")
+
+    def test_doctor_roles_check_warns_on_unobservable(self):
+        # doctor 的 roles 检查：冻结 roles 有「无法观察」说明 → warn，
+        # 且顶层 ok 仍为 true（warn 不是 fail）
+        blocks = self.blocks_file()
+        self.write_json(Path(".glm-conductor") / "config.json",
+                        {"reviewer_model": "account:other/m-1"})
+        code, p = self.run_cli(
+            "start", "t-doc", "goal", "--blocks", blocks,
+            "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        roles_check = [c for c in p["checks"] if c["name"] == "roles"][0]
+        self.assertEqual(roles_check["status"], "warn")
+        self.assertIn("task t-doc: role reviewer", roles_check["detail"])
+        self.assertTrue(p["ok"])
 
 
 class TestCompile(CliCase):
@@ -1437,16 +1612,20 @@ class TestStatus(CliCase):
         self.assertEqual(code, 0)
         self.assertEqual(
             sorted(p.keys()),
-            ["batches", "blockers", "blocks", "cancel", "delivery",
-             "delivery_now", "goal", "next_action", "policy", "report",
-             "repository", "resume", "review", "roles", "status",
-             "task_id", "validation", "writer_guard"])
+            ["batches", "blockers", "blocks", "cancel", "commits",
+             "delivery", "delivery_now", "goal", "next_action", "policy",
+             "report", "repository", "resume", "review", "roles",
+             "roles_conflicts", "status", "task_id", "validation",
+             "worktree", "writer_guard"])
         self.assertEqual(p["task_id"], "t-1")
         self.assertEqual(p["status"], "active")
         self.assertEqual(p["next_action"], "await_submit")
         self.assertEqual(sorted(p["repository"].keys()),
                          ["branch", "dirty_at_start_count", "root",
                           "start_head", "worktree"])
+        self.assertIsNone(p["worktree"])
+        self.assertEqual(p["commits"], [])
+        self.assertEqual(p["roles_conflicts"], [])
         # blocks 文件在 start 前已落盘 → 启动基线记为 1 条未提交事实
         self.assertEqual(p["repository"]["dirty_at_start_count"], 1)
         self.assertEqual(p["blocks"], [
@@ -1473,9 +1652,10 @@ class TestStatus(CliCase):
         self.assertNotIn("report", p)
         self.assertEqual(
             sorted(p.keys()),
-            ["batches", "blockers", "blocks", "cancel", "delivery",
-             "delivery_now", "goal", "next_action", "policy", "repository",
-             "resume", "review", "roles", "status", "task_id", "validation",
+            ["batches", "blockers", "blocks", "cancel", "commits",
+             "delivery", "delivery_now", "goal", "next_action", "policy",
+             "repository", "resume", "review", "roles", "roles_conflicts",
+             "status", "task_id", "validation", "worktree",
              "writer_guard"])
 
     def test_status_blocks_after_result(self):
@@ -2228,7 +2408,7 @@ class TestDoctor(CliCase):
         self.assertEqual(names, ["python", "plugin_root", "hooks_manifest",
                                  "config", "auto_approve", "ledger",
                                  "writer_guard", "quota",
-                                 "agent_overrides"])
+                                 "agent_overrides", "roles"])
         ledger_check = [c for c in p["checks"] if c["name"] == "ledger"][0]
         self.assertEqual(ledger_check["status"], "ok")
         self.assertEqual(
@@ -2327,8 +2507,12 @@ class TestHandoff(CliCase):
         "# Conductor handoff: t-1",
         "## Goal",
         "## Repository",
+        "## Spec",
+        "## Git",
         "## Policy",
+        "## Decisions and authorizations",
         "## Roles",
+        "## Models",
         "## Blocks",
         "## Batches",
         "## Validation",
@@ -2402,7 +2586,8 @@ class TestHandoff(CliCase):
         obj = p["handoff"]
         for key in ("task_id", "goal", "repository", "policy", "roles",
                     "blocks", "batches", "validation", "review", "cancel",
-                    "resume", "next_action", "uncommitted_evidence"):
+                    "resume", "next_action", "uncommitted_evidence",
+                    "spec", "commits", "conflicts"):
             self.assertIn(key, obj)
         self.assertEqual(obj["task_id"], "t-1")
         self.assertEqual(obj["next_action"], "await_review")

@@ -778,5 +778,55 @@ class TestSharedFactIsolation(GitRepoFixture):
                          [f["target"] for f in second["facts"]])
 
 
+# —— 15. commit summary（基线 → HEAD 的提交摘要；B11 的 Git 摘要） ——
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class TestCommitSummary(GitRepoFixture):
+    """commit_summary：顺序（新的在前）/ 上限 / 基线缺失与解析失败。"""
+
+    def setUp(self):
+        GitRepoFixture.setUp(self)
+        self.base = self.head()
+
+    def commits_of(self, repo):
+        return delivery.commit_summary(repo, self.base)
+
+    def test_spawn_git_is_public_and_commit_summary_shape(self):
+        # spawn_git 改名为公开面（worktree.py 复用同一子进程纪律）
+        self.assertTrue(hasattr(delivery, "spawn_git"))
+        self.assertFalse(hasattr(delivery, "_spawn_git"))
+        self.assertEqual(self.commits_of(self.repo), [])
+        (self.repo / "f.txt").write_bytes(b"one\n")
+        run_git(self.repo, "add", ".")
+        run_git(self.repo, "commit", "-m", "first delivery commit")
+        entries = self.commits_of(self.repo)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["subject"], "first delivery commit")
+        self.assertEqual(entries[0]["oid"], self.head())
+        self.assertEqual(sorted(entries[0].keys()), ["oid", "subject"])
+
+    def test_order_newest_first_and_limit(self):
+        for subject in ("commit one", "commit two", "commit three"):
+            (self.repo / "f.txt").write_bytes(
+                (subject + "\n").encode("utf-8"))
+            run_git(self.repo, "add", ".")
+            run_git(self.repo, "commit", "-m", subject)
+        entries = self.commits_of(self.repo)
+        self.assertEqual([e["subject"] for e in entries],
+                         ["commit three", "commit two", "commit one"])
+        limited = delivery.commit_summary(self.repo, self.base, limit=2)
+        self.assertEqual([e["subject"] for e in limited],
+                         ["commit three", "commit two"])
+        # limit 更大时不补条目
+        self.assertEqual(
+            len(delivery.commit_summary(self.repo, self.base, limit=10)), 3)
+
+    def test_base_none_and_unresolvable_base_give_empty_list(self):
+        self.assertEqual(delivery.commit_summary(self.repo, None), [])
+        self.assertEqual(
+            delivery.commit_summary(self.repo,
+                                    "0" * 40 + "no-such-rev"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

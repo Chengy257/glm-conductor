@@ -9,10 +9,14 @@
     部在领域层（runtime.config / runtime.resume / runtime.state /
     runtime.task / runtime.workflow.compiler / runtime.writer_guard /
     runtime.completion / runtime.recovery / runtime.delivery /
+    runtime.roles / runtime.worktree / runtime.handoff /
     runtime.quota.resolver），本模块只做参数解析、调用领域层、输出单
-    行 JSON、退出码映射；任务要冻结的 policy / roles 也在这里从
-    config.load_config_with_sources 的结果构造（effective_policy /
-    frozen_roles），status / handoff 的呈现面同样在本模块。
+    行 JSON、退出码映射；任务要冻结的 policy 在这里从
+    config.load_config_with_sources 的结果构造（effective_policy），
+    roles 由 runtime.roles.resolve_roles 构造（宿主覆盖 / 工作区级
+    agent 文件 / 插件 frontmatter 三处观察），handoff 的构建与渲染在
+    runtime.handoff（本模块只读状态、现场观测、journal 规格引用后
+    调用），status / handoff 的总览呈现仍在本模块。
 
 调用形态：
     python3 plugins/glm-conductor/runtime/cli.py <command> [位置参数]
@@ -69,22 +73,14 @@ COMMANDS = ("compile", "config", "doctor", "finish", "handoff", "launch",
             "reserve", "result", "review", "start", "status", "validate",
             "wake")
 
-# doctor 读取宿主 agent 状态文件的环境变量名
+# doctor / start 读取宿主 agent 状态文件与工作区级 agent 目录的环境变量名
 AGENTS_STATE_ENV = "ZCODE_AGENTS_STATE"
+WORKSPACE_AGENTS_ENV = "ZCODE_WORKSPACE_AGENTS"
 
 # 验收未通过的块结果词汇（blockers 的失败块口径；state.BLOCK_RESULT_
 # STATUSES 里的 complete 与 not_applicable 不算失败）
 _BLOCKING_BLOCK_STATUSES = ("failed", "partial", "blocked",
                             "skipped_dependency")
-
-# handoff 免责声明（写进每个任务级 Markdown 的 Uncommitted evidence
-# 小节；英文面向用户）
-_HANDOFF_EVIDENCE_NOTE = (
-    "These changes and the .glm-conductor/ ledger are not in Git"
-    " history; this handoff does not back up any files — migrate"
-    " them separately when switching machines and re-verify in the"
-    " new environment. Reservations and timers on the old machine"
-    " must not be treated as still valid.")
 
 
 class _UsageError(ValueError):
@@ -320,41 +316,27 @@ def effective_policy(config_result, overrides):
     return policy
 
 
-def frozen_roles(config_result, worker_override):
-    """从 load_config_with_sources 的结果构造任务要冻结的 roles
-    （恰五键）。
+def _agents_state_path():
+    """宿主 agent 状态文件路径（env ZCODE_AGENTS_STATE 覆盖 → 默认路径）；
+    doctor 与 start 的角色观察共用同一解析。"""
+    raw = os.environ.get(AGENTS_STATE_ENV)
+    if raw:
+        return raw
+    return str(pathlib.Path("~/.zcode/v2/agents-state.json").expanduser())
 
-    worker_model 是覆盖后的值（--model 缺省取配置层）；scout_model /
-    reviewer_model 取配置；effective 恰三键——worker 取 worker_model
-    （主会话提交工作流时显式传它），scout / reviewer 本块观察不到宿主
-    实际用的模型，写 "unknown"；sources 恰三键，取值
-    "task" | "user" | "project" | "default"：worker 按是否给过 --model
-    记 "task" 或其配置键来源，scout / reviewer 按其配置键的来源
-    （未设置即 "default"）。
-    """
-    cfg = config_result["config"]
-    src = config_result["sources"]
-    if worker_override is not None:
-        worker = worker_override
-        worker_source = "task"
-    else:
-        worker = cfg["worker_model"]
-        worker_source = src["worker_model"]
-    return {
-        "worker_model": worker,
-        "scout_model": cfg["scout_model"],
-        "reviewer_model": cfg["reviewer_model"],
-        "effective": {
-            "worker": worker,
-            "scout": "unknown",
-            "reviewer": "unknown",
-        },
-        "sources": {
-            "worker": worker_source,
-            "scout": src["scout_model"],
-            "reviewer": src["reviewer_model"],
-        },
-    }
+
+def _workspace_agents_dir(effective_root):
+    """工作区级 agent 文件目录（env ZCODE_WORKSPACE_AGENTS 覆盖 →
+    <仓库根>/.zcode/agents）；start 的角色观察用它。"""
+    raw = os.environ.get(WORKSPACE_AGENTS_ENV)
+    if raw:
+        return raw
+    return str(pathlib.Path(effective_root) / ".zcode" / "agents")
+
+
+def _plugin_agents_dir():
+    """插件自身 agents 目录（start 角色观察的 frontmatter 来源）。"""
+    return str(PLUGIN_ROOT / "agents")
 
 
 def _parse_checks(values):
@@ -528,6 +510,16 @@ def _show(value):
     return str(value)
 
 
+def _worktree_text(worktree):
+    """status report / 任务卡共用的 worktree 行（none 或 path (branch)）。"""
+    if not isinstance(worktree, dict):
+        return "none"
+    branch = worktree.get("branch")
+    if branch:
+        return "%s (%s)" % (worktree.get("path"), branch)
+    return "%s (unknown)" % worktree.get("path")
+
+
 def _batch_report_line(batch):
     """status report 的单批次行（号 / 类型 / 预约 / 提交 / run 事实）。"""
     run = batch.get("run")
@@ -594,6 +586,13 @@ def _render_status_report(payload):
     lines.append("blockers: %s"
                  % ("; ".join(str(item) for item in blockers_value)
                     if blockers_value else "none"))
+    commits = payload.get("commits") or []
+    lines.append("commits: %d" % len(commits))
+    conflicts = payload.get("roles_conflicts") or []
+    lines.append("roles conflicts: %s"
+                 % ("; ".join(str(item) for item in conflicts)
+                    if conflicts else "none"))
+    lines.append("worktree: %s" % _worktree_text(payload.get("worktree")))
     return "\n".join(lines)
 
 
@@ -630,179 +629,6 @@ def _render_overview_report(payload):
 # —— handoff（只读导出） ——
 # ============================================================
 
-def _worktree_text(worktree):
-    """handoff Repository 小节的 worktree 行（none 或 path (branch)）。"""
-    if not isinstance(worktree, dict):
-        return "none"
-    branch = worktree.get("branch")
-    if branch:
-        return "%s (%s)" % (worktree.get("path"), branch)
-    return "%s (unknown)" % worktree.get("path")
-
-
-def _uncommitted_counts(observed):
-    """现场观测里 index / worktree / untracked 三层各多少条；
-    观测失败返回 {"error": <原因>}。"""
-    if not isinstance(observed, dict) or "error" in observed:
-        return observed if isinstance(observed, dict) else {"error": "unknown"}
-    counts = {"index": 0, "worktree": 0, "untracked": 0}
-    for fact in observed.get("facts") or []:
-        if not isinstance(fact, dict):
-            continue
-        layer = fact.get("layer")
-        if layer in counts:
-            counts[layer] += 1
-    return counts
-
-
-def _render_handoff(st, observed):
-    """任务级 handoff Markdown（恰含：标题、Goal、Repository、Policy、
-    Roles、Blocks、Batches、Validation、Review、Cancel、Resume、
-    Next action、Uncommitted evidence 小节）。observed 为现场观测
-    （失败时为 {"error": <原因>}）。"""
-    repository = st.get("repository") \
-        if isinstance(st.get("repository"), dict) else {}
-    policy = st.get("policy") if isinstance(st.get("policy"), dict) else {}
-    roles = st.get("roles") if isinstance(st.get("roles"), dict) else {}
-    effective = roles.get("effective") \
-        if isinstance(roles.get("effective"), dict) else {}
-    role_sources = roles.get("sources") \
-        if isinstance(roles.get("sources"), dict) else {}
-    lines = [
-        "# Conductor handoff: %s" % st.get("task_id"),
-        "",
-        "## Goal",
-        str(st.get("goal") or "unknown"),
-        "",
-        "## Repository",
-        "root: %s" % _show(repository.get("root")),
-        "branch: %s" % _show(repository.get("branch")),
-        "start head: %s" % _show(repository.get("start_head")),
-        "worktree: %s" % _worktree_text(repository.get("worktree")),
-        "",
-        "## Policy",
-    ]
-    for key in state.POLICY_KEYS:
-        lines.append("- %s: %s" % (key, policy.get(key)))
-    lines.append("")
-    lines.append("## Roles")
-    for slot in ("worker", "scout", "reviewer"):
-        lines.append("- effective %s: %s" % (slot, effective.get(slot)
-                                             or "unknown"))
-    for slot in ("worker", "scout", "reviewer"):
-        lines.append("- source %s: %s" % (slot, role_sources.get(slot)
-                                          or "unknown"))
-    lines.append("")
-    lines.append("## Blocks")
-    for item in task_block_results(st):
-        if item.get("status") is None:
-            lines.append("- %s: not run" % item["id"])
-        else:
-            lines.append("- %s: %s / %s" % (
-                item["id"], _show(item.get("status")),
-                _show(item.get("gate"))))
-    lines.append("")
-    lines.append("## Batches")
-    batches = st.get("batches") \
-        if isinstance(st.get("batches"), list) else []
-    if batches:
-        for batch in batches:
-            if not isinstance(batch, dict):
-                continue
-            run = batch.get("run")
-            run = run if isinstance(run, dict) else None
-            lines.append(
-                "- #%s %s reservation=%s submit=%s run=%s state=%s"
-                " stop=%s" % (
-                    batch.get("batch"), batch.get("kind"),
-                    batch.get("reservation"), batch.get("submit"),
-                    run.get("run_id") if run is not None else "none",
-                    run.get("state") if run is not None else "none",
-                    (run.get("stop_reason") or "none")
-                    if run is not None else "none"))
-    else:
-        lines.append("- none")
-    lines.append("")
-    lines.append("## Validation")
-    validation = st.get("validation")
-    if isinstance(validation, dict):
-        lines.append("- status: %s" % validation.get("status"))
-        lines.append("- evidence: %s" % validation.get("evidence"))
-        lines.append("- recorded_at: %s" % validation.get("recorded_at"))
-    else:
-        lines.append("- none")
-    lines.append("")
-    lines.append("## Review")
-    review = st.get("review")
-    if isinstance(review, dict):
-        lines.append("- verdict: %s (round %s)" % (
-            review.get("verdict"), review.get("round")))
-        lines.append("- recorded_at: %s" % review.get("recorded_at"))
-    else:
-        lines.append("- none")
-    lines.append("")
-    lines.append("## Cancel")
-    cancel = st.get("cancel")
-    if isinstance(cancel, dict):
-        lines.append("- requested_at: %s; confirmed_at: %s" % (
-            cancel.get("requested_at"), cancel.get("confirmed_at")))
-    else:
-        lines.append("- none")
-    lines.append("")
-    lines.append("## Resume")
-    resume_block = st.get("resume")
-    if isinstance(resume_block, dict):
-        lines.append(
-            "- mode %s; count %s/%s; wake_state %s"
-            % (resume_block.get("mode"), resume_block.get("count"),
-               resume_block.get("max"), resume_block.get("wake_state")))
-    else:
-        lines.append("- unknown")
-    lines.append("")
-    lines.append("## Next action")
-    from runtime import recovery
-    lines.append(str(recovery.next_action(st)))
-    lines.append("")
-    lines.append("## Uncommitted evidence")
-    counts = _uncommitted_counts(observed)
-    if "error" in counts:
-        lines.append("- live observation failed: %s"
-                     % counts.get("error"))
-    else:
-        lines.append("- index layer: %d entries" % counts["index"])
-        lines.append("- worktree layer: %d entries" % counts["worktree"])
-        lines.append("- untracked layer: %d entries" % counts["untracked"])
-    lines.append("- %s" % _HANDOFF_EVIDENCE_NOTE)
-    return "\n".join(lines)
-
-
-def _handoff_object(st, observed):
-    """任务级 handoff 的 JSON 对象形态（与 Markdown 同信息）。"""
-    repository = st.get("repository") \
-        if isinstance(st.get("repository"), dict) else {}
-    validation = st.get("validation")
-    review = st.get("review")
-    obj = {
-        "task_id": st.get("task_id"),
-        "goal": st.get("goal"),
-        "repository": _compact_repository(repository),
-        "policy": st.get("policy") if isinstance(st.get("policy"), dict)
-        else {},
-        "roles": st.get("roles") if isinstance(st.get("roles"), dict)
-        else {},
-        "blocks": task_block_results(st),
-        "batches": st.get("batches")
-        if isinstance(st.get("batches"), list) else [],
-        "validation": _compact_validation(validation),
-        "review": _compact_review(review),
-        "cancel": st.get("cancel"),
-        "resume": st.get("resume"),
-        "next_action": recovery_next_action(st),
-        "uncommitted_evidence": _uncommitted_counts(observed),
-    }
-    return obj
-
-
 def recovery_next_action(st):
     """next_action 的取值入口（recovery.next_action 薄转；命令函数体
     内 import 的 monkeypatch 风格在纯助手面不可行，故本助手在函数体
@@ -835,17 +661,18 @@ def _render_handoff_overview(summary):
 # ============================================================
 
 def _cmd_start(args):
-    """start <task_id> <goal> --blocks <blocks.json> [...]：冻结配置为
-    policy / roles 创建任务并输出启动面（结果对象 + task_card）。
+    """start <task_id> <goal> --blocks <blocks.json> [--spec <path>]
+    [--worktree] [...]：冻结配置为 policy / roles 创建任务并输出启动
+    面（结果对象 + task_card）。
 
-    流程：配置 → --models 清单对账 → 读块文件 → 建任务 → 规划唤醒 →
-    任务卡。--spec / --worktree 归规格驱动与 Git 交付块，落地前按未
-    知旗标拒绝。"""
+    流程：配置 → 角色观察（宿主覆盖 / 工作区级 agent 文件 / 插件
+    frontmatter）→ --models 清单对账 → 读块文件 → 规格闸与对象号 →
+    可选 worktree → 建任务 → 规划唤醒 → 任务卡。"""
     positions, flags, _multi = _parse_args(
         "start", args,
         value_flags=("--blocks", "--assure", "--model", "--models",
-                     "--max-resumes", "--repo"),
-        boolean_flags=("--no-review", "--no-resume"),
+                     "--max-resumes", "--spec", "--repo"),
+        boolean_flags=("--no-review", "--no-resume", "--worktree"),
         usage=messages.CLI_USAGE_START)
     if len(positions) != 2:
         raise _UsageError(messages.CLI_USAGE_START)
@@ -866,10 +693,19 @@ def _cmd_start(args):
         "auto_resume": (False if flags.get("--no-resume") else None),
     }
     policy = effective_policy(config_result, overrides)
-    roles = frozen_roles(config_result, flags.get("--model"))
     merged = config.merge_options(config_result["config"], overrides)
 
-    # 2) --models 清单对账（给出时）：worker 模型基础 id 必须在清单内
+    # 2) 角色观察（resolve_roles）：宿主覆盖 / 工作区级 agent 文件 /
+    #    插件 frontmatter 三处依次解析 scout / reviewer 的生效定义
+    from runtime import roles as roles_mod, writer_guard
+    effective_root = writer_guard.canonical_root(repo)
+    roles = roles_mod.resolve_roles(
+        config_result, flags.get("--model"),
+        agents_dir=_plugin_agents_dir(),
+        host_state_path=_agents_state_path(),
+        workspace_agents_dir=_workspace_agents_dir(effective_root))
+
+    # 3) --models 清单对账（给出时）：worker 模型基础 id 必须在清单内
     if flags.get("--models"):
         manifest_ids = _load_model_manifest(flags["--models"])
         base_ids = sorted({raw.split("$", 1)[0] for raw in manifest_ids})
@@ -880,22 +716,52 @@ def _cmd_start(args):
                 % (roles["worker_model"], worker_base,
                    ", ".join(base_ids)))
 
-    # 3) 块文件：读取 + 校验，空列表拒绝
+    # 4) 块文件：读取 + 校验，空列表拒绝
     nodes = _load_block_nodes(blocks_path)
     if not nodes:
         raise ValueError(messages.CLI_USAGE_START_BLOCKS_EMPTY)
 
-    # 4) 任务启动（start_task 的 options 恒三键；resume 构造不变）
-    from runtime import task, writer_guard
+    # 5) 规格闸：spec_required 为真必须给 --spec；给了则文件必须可读
+    #    且对象号用 git hash-object（不带 -w，只读）记录
+    spec_raw = flags.get("--spec")
+    spec_path_value = None
+    spec_blob = None
+    if policy.get("spec_required") and spec_raw is None:
+        raise ValueError(messages.CLI_START_SPEC_REQUIRED)
+    if spec_raw is not None:
+        spec_path_value, spec_blob = _resolve_spec(
+            repo, spec_raw, effective_root)
+
+    # 6) 可选 worktree：用户显式 --worktree 才建立（create-only）；
+    #    创建成功而任务启动失败时如实报告残留，不自动删除
+    worktree_info = None
+    if flags.get("--worktree"):
+        from runtime import worktree as worktree_mod
+        worktree_info = worktree_mod.create(repo, task_id)
+
+    # 7) 任务启动（start_task 的 options 恒三键；resume 构造不变）
+    from runtime import task
     resume_block = {
         "mode": "auto" if merged["auto_resume"] else "manual",
         "max": merged["max_resumes"] if merged["auto_resume"] else 0,
     }
-    st = task.start_task(
-        repo, task_id, goal, nodes,
-        {"policy": policy, "roles": roles, "resume": resume_block})
+    try:
+        st = task.start_task(
+            repo, task_id, goal, nodes,
+            {"policy": policy, "roles": roles, "resume": resume_block},
+            worktree=worktree_info, spec_path=spec_path_value,
+            spec_blob=spec_blob)
+    except ValueError as exc:
+        if worktree_info is not None:
+            # 创建成功而启动失败：如实报告残留的 worktree（给出
+            # git worktree list 与手动清理办法），绝不自动删除
+            raise ValueError(
+                messages.CLI_START_WORKTREE_LEAK
+                % (worktree_info["path"], worktree_info["branch"],
+                   exc)) from exc
+        raise
 
-    # 5) 续跑武装指令（auto 模式才规划唤醒；peak 配置随之生效——
+    # 8) 续跑武装指令（auto 模式才规划唤醒；peak 配置随之生效——
     #    唤醒落在高峰窗口内即推迟到窗口结束 + 宽限分钟）
     if merged["auto_resume"]:
         from runtime.quota import resolver
@@ -910,15 +776,22 @@ def _cmd_start(args):
     else:
         wake = {"action": "none", "reason": "manual"}
 
-    # 6) 任务卡：工作流免确认的有效档 / 来源 / 信任状态一起给
-    effective_root = writer_guard.canonical_root(repo)
+    # 9) 任务卡：工作流免确认的有效档 / 来源 / 信任状态一起给；冲突
+    #    说明按同一套观察源派生（与冻结 roles 一致）
+    from runtime import roles as roles_mod
+    conflicts = roles_mod.role_conflicts(
+        roles, agents_dir=_plugin_agents_dir(),
+        host_state_path=_agents_state_path(),
+        workspace_agents_dir=_workspace_agents_dir(effective_root))
     trust = {
         "mode": merged["auto_approve_workflow"],
         "source": config_result["sources"]["auto_approve_workflow"],
         "trusted": config.is_trusted(config_result["config"],
                                      effective_root),
     }
-    card = _task_card(task_id, goal, policy, roles, nodes, wake, trust)
+    card = _task_card(task_id, goal, policy, roles, nodes, wake, trust,
+                      conflicts=conflicts, spec=spec_path_value,
+                      worktree=worktree_info)
     _emit({
         "task_id": task_id,
         "goal": goal,
@@ -933,10 +806,48 @@ def _cmd_start(args):
     return 0
 
 
-def _task_card(task_id, goal, policy, roles, nodes, wake, trust):
-    """start 输出的 markdown 任务卡（不超过 12 行）：目标、范围（块数
-    与块 id）、验证命令（全部 gate 去重，没有则 none）、有效模型、策
-    略、工作流免确认档与信任状态、自动续跑、当前开启的高风险授权。
+def _resolve_spec(repo, spec_raw, effective_root):
+    """--spec 的读取与对象号（读取在入口边界，全部只读）。
+
+    文件不可读 → ValueError（CLI_START_SPEC_UNREADABLE，退出码 2）；
+    对象号 = `git hash-object -- <path>`（不带 -w，只读），失败 →
+    ValueError（CLI_START_SPEC_BLOB_FAILED）。返回 (spec_path,
+    spec_blob)：spec_path 在仓库内时为仓库相对路径的正斜杠形式，在仓
+    库外时为绝对路径的正斜杠形式。"""
+    from runtime import delivery
+    try:
+        with open(spec_raw, "rb") as handle:
+            handle.read(1)
+    except OSError as exc:
+        raise ValueError(
+            messages.CLI_START_SPEC_UNREADABLE % (spec_raw, exc)) from exc
+    code, stdout, stderr = delivery.spawn_git(
+        repo, ["hash-object", "--", spec_raw],
+        "spec object id (git hash-object)")
+    if code != 0:
+        stderr_summary = stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(
+            messages.CLI_START_SPEC_BLOB_FAILED
+            % (spec_raw, repo, stderr_summary[:200]))
+    spec_blob = stdout.decode("utf-8", errors="replace").strip()
+    spec_abs = os.path.abspath(spec_raw)
+    try:
+        rel = os.path.relpath(spec_abs, effective_root)
+    except ValueError:
+        rel = None
+    outside = (rel is None or rel.startswith("..")
+               or os.path.isabs(rel))
+    if outside:
+        return pathlib.Path(spec_abs).as_posix(), spec_blob
+    return pathlib.Path(rel).as_posix(), spec_blob
+
+
+def _task_card(task_id, goal, policy, roles, nodes, wake, trust,
+               conflicts=(), spec=None, worktree=None):
+    """start 输出的 markdown 任务卡：目标、范围（块数与块 id）、验证
+    命令（全部 gate 去重，没有则 none）、角色模型逐行（requested ->
+    effective 与来源，冲突说明紧随其后）、规格与 worktree 行、策略、
+    工作流免确认档与信任状态、自动续跑、当前开启的高风险授权。
 
     trust 恰三键 {"mode", "source", "trusted"}：工作流免确认的有效档、
     其配置来源与规范仓库根的信任状态。"""
@@ -957,27 +868,30 @@ def _task_card(task_id, goal, policy, roles, nodes, wake, trust):
     source = trust.get("source") if isinstance(trust, dict) else None
     effective = roles.get("effective") \
         if isinstance(roles.get("effective"), dict) else {}
-    authorizations = []
-    for key, label in (
-            ("allow_real_execution", "real execution"),
-            ("allow_downloads", "external downloads"),
-            ("allow_hpc_submit", "HPC submit"),
-            ("git_push", "git push"),
-            ("git_merge", "git merge")):
-        if policy.get(key) is True:
-            authorizations.append(label)
-    if not authorizations:
-        authorizations.append("none")
-    return "\n".join([
+    role_sources = roles.get("sources") \
+        if isinstance(roles.get("sources"), dict) else {}
+    lines = [
         "## conductor task %s" % task_id,
         "goal: %s" % goal,
         "blocks: %d (%s)" % (len(nodes), ", ".join(
             str(node.get("id") or "") for node in nodes
             if isinstance(node, dict))),
-        "models: worker %s | scout %s | reviewer %s" % (
-            effective.get("worker") or "unknown",
-            effective.get("scout") or "unknown",
-            effective.get("reviewer") or "unknown"),
+    ]
+    for slot in ("worker", "scout", "reviewer"):
+        requested = roles.get("%s_model" % slot)
+        lines.append("models: %s requested %s -> effective %s (%s)" % (
+            slot,
+            requested if requested is not None else "default",
+            effective.get(slot) or "unknown",
+            role_sources.get(slot) or "unknown"))
+    for note in conflicts or ():
+        lines.append("conflict: %s" % note)
+    if spec:
+        lines.append("spec: %s" % spec)
+    if isinstance(worktree, dict):
+        lines.append("worktree: %s (%s)" % (worktree.get("path"),
+                                            worktree.get("branch")))
+    lines.extend([
         "gates: %s" % (" | ".join(_gate_commands(nodes, dedup=True))
                        if _gate_commands(nodes, dedup=True) else "none"),
         "assure: %s | final review: %s | fix rounds: %s" % (
@@ -987,8 +901,26 @@ def _task_card(task_id, goal, policy, roles, nodes, wake, trust):
         "workflow confirmation-free: %s (source %s, %s)" % (
             mode or "unknown", source or "unknown", trust_clause),
         "auto resume: %s" % resume_line,
-        "enabled authorizations: %s" % ", ".join(authorizations),
+        "enabled authorizations: %s" % ", ".join(authorizations_of(
+            policy)),
     ])
+    return "\n".join(lines)
+
+
+def authorizations_of(policy):
+    """任务卡的开启授权清单（五个布尔键按固定顺序；没有则 ["none"]）。"""
+    labels = []
+    for key, label in (
+            ("allow_real_execution", "real execution"),
+            ("allow_downloads", "external downloads"),
+            ("allow_hpc_submit", "HPC submit"),
+            ("git_push", "git push"),
+            ("git_merge", "git merge")):
+        if policy.get(key) is True:
+            labels.append(label)
+    if not labels:
+        labels.append("none")
+    return labels
 
 
 # ============================================================
@@ -1152,10 +1084,15 @@ def _cmd_compile(args):
     #    构成）
     from runtime import ownership
     from runtime.workflow import compiler
+    # task_context 的 repository 取任务冻结的 repository.root（worktree
+    # 任务即独立工作区自己；账本根回退到 --repo 的规范绝对路径）
+    repository_block = st.get("repository") \
+        if isinstance(st.get("repository"), dict) else {}
     task_context = {
         "task_ref": task_id,
         "goal": st.get("goal"),
-        "repository": _repo_absolute(repo),
+        "repository": (repository_block.get("root")
+                       or _repo_absolute(repo)),
         "restrictions": restrictions,
     }
     try:
@@ -1592,13 +1529,20 @@ def _cmd_status(args):
         effective_root = state.resolve_repository_root(st, repo)
         repository = st.get("repository") \
             if isinstance(st.get("repository"), dict) else {}
-        from runtime import delivery
+        from runtime import delivery, roles as roles_mod
         try:
             observed = delivery.observe(
                 effective_root, base_head=repository.get("start_head"))
             delivery_now = _compact_delivery(observed)
         except delivery.DeliveryError as exc:
             delivery_now = {"error": str(exc)}
+        try:
+            commits = delivery.commit_summary(
+                effective_root, repository.get("start_head"))
+        except delivery.DeliveryError:
+            # 观测预算耗尽 / git 故障时不阻塞整个 status：如实给空清单
+            commits = []
+        roles_conflicts = roles_mod.role_conflicts(st.get("roles"))
         payload = {
             "task_id": st.get("task_id"),
             "status": st.get("status"),
@@ -1616,6 +1560,9 @@ def _cmd_status(args):
             "resume": st.get("resume"),
             "delivery": _compact_delivery(st.get("delivery")),
             "delivery_now": delivery_now,
+            "commits": commits,
+            "roles_conflicts": roles_conflicts,
+            "worktree": repository.get("worktree"),
             "writer_guard": writer_guard.inspect(effective_root),
             "blockers": blockers(st),
         }
@@ -2074,7 +2021,7 @@ def _collect_agent_overrides():
     glm-conductor 的条目：agent 名（键的最后一段）、model
     （providerId/modelId）、reasoning_level、stale（agents/ 目录下
     不存在同名 .md 时为 true）。"""
-    raw = os.environ.get(AGENTS_STATE_ENV)
+    raw = _agents_state_path()
     if raw:
         path = pathlib.Path(raw)
     else:
@@ -2281,6 +2228,26 @@ def _cmd_doctor(args):
                "glm-reviewer has a host model override; it should"
                " follow the main session's model")
 
+    # roles：对每个有冻结角色的未完成任务列一条冲突 / 未知（detail 英文；
+    # 有条目 → warn，没有 → ok；顶层 ok 只看 fail，不受 warn 影响）
+    from runtime import roles as roles_mod
+    role_notes = []
+    for name, _status in discovery["active"]:
+        try:
+            task_state = state.load_state(repo, name)
+        except (ValueError, OSError):
+            continue
+        roles_block = task_state.get("roles") \
+            if isinstance(task_state, dict) else None
+        if not isinstance(roles_block, dict):
+            continue
+        for note in roles_mod.role_conflicts(roles_block):
+            role_notes.append("task %s: %s" % (name, note))
+    if role_notes:
+        _check("roles", "warn", "; ".join(role_notes))
+    else:
+        _check("roles", "ok", "no role conflicts or unobservable roles")
+
     ok = all(entry["status"] != "fail" for entry in checks)
     _emit({"ok": ok, "checks": checks, "quota": window,
            "agent_overrides": overrides})
@@ -2314,19 +2281,39 @@ def _cmd_handoff(args):
         if _ledger_needs_migration(st):
             # 旧账本的小节（十四键 policy 等）无从构造，按消息拒绝
             raise ValueError(messages.TASK_NEEDS_MIGRATION % task_id)
+        # journal 的 task_started 里读规格引用（spec_path / spec_blob，
+        # 没有则 None）；journal 是只读溯源，坏行按容错读跳过
+        from runtime import journal
+        spec_ref = None
+        for entry in journal.read_events(repo, task_id):
+            if entry.get("event") == "task_started":
+                path_value = entry.get("spec_path")
+                if isinstance(path_value, str) and path_value:
+                    spec_ref = {"path": path_value,
+                                "blob": entry.get("spec_blob")
+                                if isinstance(entry.get("spec_blob"), str)
+                                and entry.get("spec_blob") else None}
+                break
         repository = st.get("repository") \
             if isinstance(st.get("repository"), dict) else {}
-        from runtime import delivery
+        from runtime import delivery, handoff
         effective_root = state.resolve_repository_root(st, repo)
         try:
             observed = delivery.observe(
                 effective_root, base_head=repository.get("start_head"))
         except delivery.DeliveryError as exc:
             observed = {"error": str(exc)}
+        try:
+            commits = delivery.commit_summary(
+                effective_root, repository.get("start_head"))
+        except delivery.DeliveryError:
+            # 观测预算耗尽 / git 故障时不阻塞整个 handoff：如实给空清单
+            commits = []
+        data = handoff.build_handoff(st, observed, spec_ref, commits)
         if json_mode:
-            content = _handoff_object(st, observed)
+            content = data
         else:
-            content = _render_handoff(st, observed)
+            content = handoff.render_handoff_markdown(data)
     else:
         summary = recovery.build_recovery_summary(repo)
         if json_mode:

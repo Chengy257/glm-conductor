@@ -350,6 +350,90 @@ class TestStartTask(GitTaskCase):
         self.assertIsNotNone(state.load_state(self.repo, "t-race"))
 
 
+class TestStartTaskWorktree(GitTaskCase):
+    """start_task(worktree=...)：独立工作区上的基线观测与账本落点。"""
+
+    def make_worktree(self, task_id):
+        """夹具自建真实 git worktree（不经被测的 worktree 模块）。"""
+        path = Path(self.repo).parent / (
+            Path(self.repo).name + "-conductor-%s" % task_id)
+        run_git(self.repo, "worktree", "add", str(path), "-b",
+                "conductor/%s" % task_id)
+        return path
+
+    def test_start_task_with_worktree(self):
+        path = self.make_worktree("t-wt")
+        # 独立工作区里的脏文件进基线；主检出里的脏文件不进基线
+        (path / "wt-dirty.txt").write_bytes(b"pre-existing\n")
+        self.write("main-dirty.txt", b"main side\n")
+        st = task.start_task(
+            self.repo, "t-wt", "worktree task", [],
+            {"policy": valid_policy(), "roles": valid_roles(),
+             "resume": None},
+            worktree={"path": str(path), "branch": "conductor/t-wt"})
+        repository = st["repository"]
+        self.assertEqual(repository["root"],
+                         writer_guard.canonical_root(str(path)))
+        self.assertEqual(repository["branch"], "conductor/t-wt")
+        self.assertEqual(repository["worktree"],
+                         {"path": Path(path).as_posix(),
+                          "branch": "conductor/t-wt"})
+        paths = [fact["path"]
+                 for fact in repository["dirty_at_start"]]
+        self.assertIn("wt-dirty.txt", paths)
+        self.assertNotIn("main-dirty.txt", paths)
+        # 账本仍落在 repo_root 参数所指的主检出
+        self.assertIsNotNone(state.load_state(self.repo, "t-wt"))
+
+    def test_start_task_worktree_shape_rejections(self):
+        path = self.make_worktree("t-shape")
+        cases = (
+            "not-a-dict",
+            42,
+            {"path": str(path)},
+            {"branch": "conductor/x"},
+            {"path": str(path), "branch": "b", "extra": 1},
+            {"path": "", "branch": "conductor/x"},
+            {"path": str(path), "branch": 42},
+        )
+        for bad in cases:
+            with self.assertRaises(ValueError):
+                task.start_task(
+                    self.repo, "t-shape", "g", [],
+                    {"policy": valid_policy(), "roles": valid_roles(),
+                     "resume": None},
+                    worktree=bad)
+        self.assertIsNone(state.load_state(self.repo, "t-shape"))
+
+    def test_start_task_spec_into_journal(self):
+        st = task.start_task(
+            self.repo, "t-spec", "g", [],
+            {"policy": valid_policy(), "roles": valid_roles(),
+             "resume": None},
+            spec_path="docs/spec.md", spec_blob="abc123")
+        self.assertIsNotNone(st)
+        started = journal.read_events(self.repo, "t-spec")[0]
+        self.assertEqual(started["spec_path"], "docs/spec.md")
+        self.assertEqual(started["spec_blob"], "abc123")
+        # 没给规格 → payload 不含 spec 两键
+        self.start(task_id="t-nospec")
+        started = journal.read_events(self.repo, "t-nospec")[0]
+        self.assertNotIn("spec_path", started)
+        self.assertNotIn("spec_blob", started)
+
+    def test_start_task_spec_shape_rejections(self):
+        for kwargs in ({"spec_path": ""}, {"spec_path": 42},
+                       {"spec_blob": ""},
+                       {"spec_path": "x", "spec_blob": 7}):
+            with self.assertRaises(ValueError):
+                task.start_task(
+                    self.repo, "t-bad-spec", "g", [],
+                    {"policy": valid_policy(), "roles": valid_roles(),
+                     "resume": None},
+                    **kwargs)
+        self.assertIsNone(state.load_state(self.repo, "t-bad-spec"))
+
+
 class TestRecordBatch(GitTaskCase):
 
     def test_record_batch_shape_and_event(self):

@@ -133,8 +133,11 @@ def end_status_sharing() -> None:
 
 # —— 只读 git 子进程纪律 ——
 
-def _spawn_git(repo_root, args, purpose, input_bytes=None):
+def spawn_git(repo_root, args, purpose, input_bytes=None):
     """发起一次只读 git 子进程，返回 (returncode, stdout, stderr)。
+
+    公开面：worktree.py 等消费方复用同一套子进程纪律（参数数组、
+    core.quotepath=false、共享超时预算），不复制子进程纪律。
 
     纪律：命令恒为参数数组（不经 shell）、-c core.quotepath=false、
     cwd=repo_root、单次超时 = effective_git_timeout()；预算耗尽不发起
@@ -167,9 +170,9 @@ def _spawn_git(repo_root, args, purpose, input_bytes=None):
 
 
 def _run_git(repo_root, args, purpose, input_bytes=None):
-    """同 _spawn_git，但非零返回码即 DeliveryError（消息含 returncode
+    """同 spawn_git，但非零返回码即 DeliveryError（消息含 returncode
     与 stderr 摘要前 200 字符，格式对齐旧 ownership 实现）。"""
-    code, stdout, stderr = _spawn_git(repo_root, args, purpose, input_bytes)
+    code, stdout, stderr = spawn_git(repo_root, args, purpose, input_bytes)
     if code != 0:
         stderr_summary = stderr.decode("utf-8", errors="replace").strip()
         raise DeliveryError(
@@ -541,10 +544,10 @@ def observe(repo_root, base_head=None) -> dict:
 def _observe_impl(repo_root, base_head):
     root = str(repo_root)
     # 步骤 1：head 与 branch（期望失败探测：unborn / detached 不算错误）
-    code, stdout, _stderr = _spawn_git(
+    code, stdout, _stderr = spawn_git(
         root, ["rev-parse", "HEAD"], "rev-parse HEAD")
     head = _decode(stdout).strip() if code == 0 else None
-    code, stdout, _stderr = _spawn_git(
+    code, stdout, _stderr = spawn_git(
         root, ["symbolic-ref", "-q", "--short", "HEAD"],
         "symbolic-ref HEAD")
     branch = _decode(stdout).strip() if code == 0 else None
@@ -720,3 +723,29 @@ def compare(a, b) -> bool:
     return (a["head"] == b["head"]
             and a["branch"] == b["branch"]
             and a["facts"] == b["facts"])
+
+
+def commit_summary(repo_root, base_head, limit=50) -> list:
+    """基线到当前 HEAD 的已提交摘要（只读）。
+
+    返回 [{"oid", "subject"}]，最多 limit 条，新的在前（git log 缺省
+    顺序）。base_head 为 None → 空清单；解析失败（非零返回码，含基线
+    不可解析 / 超出仓库历史）→ 空清单。格式串用 %H%x00%s%x00（NUL
+    分隔），不与 -z 混用。"""
+    if base_head is None:
+        return []
+    code, stdout, _stderr = spawn_git(
+        repo_root,
+        ["log", "--format=%H%x00%s%x00", "%s..HEAD" % base_head],
+        "commit summary (git log base..HEAD)")
+    if code != 0:
+        return []
+    fields = _decode(stdout).split("\x00")
+    entries = []
+    for index in range(0, max(0, len(fields) - 1), 2):
+        oid = fields[index]
+        subject = fields[index + 1]
+        if oid == "" or subject == "":
+            continue
+        entries.append({"oid": oid, "subject": subject})
+    return entries[:limit]

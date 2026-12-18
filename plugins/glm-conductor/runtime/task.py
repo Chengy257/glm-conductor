@@ -344,23 +344,33 @@ def merge_blocks(existing, batch):
     return merged
 # —— 启动 / 读取 ——
 
-def start_task(repo_root, task_id, goal, blocks, options) -> dict:
+def start_task(repo_root, task_id, goal, blocks, options, worktree=None,
+               spec_path=None, spec_blob=None) -> dict:
     """校验并持久化一个新任务，返回构造出的完整状态 dict。
 
     - options 恰含 policy / roles / resume 三键（dict / dict / dict
       或 None），否则 TypeError；
+    - worktree：None（现状）或恰含 path / branch 的 dict（形状非法 →
+      ValueError）。给出时：repository.root = 规范化后的 worktree
+      path（独立工作区自己），repository.worktree = 该 dict（path 存
+      绝对路径的正斜杠形式），基线观测在该路径上做；账本仍落在
+      repo_root 参数所指的目录；
+    - spec_path / spec_blob：None 或非空 str（形状非法 → ValueError）。
+      给出时 journal 的 task_started 事件 payload 增加 spec_path /
+      spec_blob 两键；
     - 任务已存在（盘上有任何 state.json，含 pre-3.2 旧账本；损坏文
       件经 load_state 抛 ValueError）→ ValueError——绝不覆盖；
     - root = writer_guard.canonical_root(repo_root)（规范仓库根）；
       baseline = delivery.observe(root)（DeliveryError 原样上抛）；
     - repository 恰五键：root / branch / start_head / dirty_at_start
       （= baseline["facts"]，只含 index / worktree / untracked 三层）
-      / worktree（None）；
+      / worktree（None 或 worktree 参数）；
     - state.new_task_state 构造 → validate_state 有错即拒绝且零落盘
       → update_task_state(allow_missing=True)（锁内复核仍不存在——
       预检与提交之间被并发创建的任务绝不以过时整态 dict 覆盖）；
     - journal task_started（payload：assure / final_review /
-      worker_model）；**本函数绝不取预约**。
+      worker_model；给了规格时另带 spec_path / spec_blob）；**本函数
+      绝不取预约**。
     """
     if not isinstance(options, dict):
         raise TypeError(
@@ -379,17 +389,50 @@ def start_task(repo_root, task_id, goal, blocks, options) -> dict:
         raise TypeError(
             messages.TASK_START_OPTIONS_RESUME_TYPE
             % type(resume).__name__)
+    # —— 入口形状闸（worktree / spec）：持久化边界上一次收口 ——
+    if worktree is not None:
+        if not isinstance(worktree, dict) \
+                or sorted(worktree.keys()) != ["branch", "path"]:
+            raise ValueError(
+                messages.TASK_START_WORKTREE_INVALID
+                % type(worktree).__name__)
+        wt_path = worktree.get("path")
+        wt_branch = worktree.get("branch")
+        if not isinstance(wt_path, str) or wt_path == "":
+            raise ValueError(
+                messages.TASK_START_WORKTREE_PATH_INVALID % (wt_path,))
+        if wt_branch is not None \
+                and (not isinstance(wt_branch, str) or wt_branch == ""):
+            raise ValueError(
+                messages.TASK_START_WORKTREE_BRANCH_INVALID % (wt_branch,))
+    if (spec_path is not None and (not isinstance(spec_path, str)
+                                   or spec_path == "")) \
+            or (spec_blob is not None and (not isinstance(spec_blob, str)
+                                           or spec_blob == "")):
+        raise ValueError(
+            messages.TASK_START_SPEC_INVALID % (spec_path, spec_blob))
     if state.load_state(repo_root, task_id) is not None:
         raise ValueError(messages.TASK_START_ALREADY_EXISTS % task_id)
     root = writer_guard.canonical_root(repo_root)
-    baseline = delivery.observe(root)
+    if worktree is not None:
+        wt_root = writer_guard.canonical_root(wt_path)
+        observed_root = wt_root
+    else:
+        wt_root = None
+        observed_root = root
+    baseline = delivery.observe(observed_root)
     repository = {
-        "root": root,
+        "root": observed_root,
         "branch": baseline["branch"],
         "start_head": baseline["head"],
         "dirty_at_start": baseline["facts"],
         "worktree": None,
     }
+    if worktree is not None:
+        repository["worktree"] = {
+            "path": os.path.abspath(wt_path).replace(os.sep, "/"),
+            "branch": wt_branch,
+        }
     st = state.new_task_state(
         task_id, goal, repository=repository, policy=options["policy"],
         roles=options["roles"], blocks=blocks, resume=resume)
@@ -406,12 +449,17 @@ def start_task(repo_root, task_id, goal, blocks, options) -> dict:
         return st
 
     state.update_task_state(repo_root, task_id, _mutate, allow_missing=True)
-    journal.append_event(
-        repo_root, task_id,
-        {"event": "task_started",
-         "assure": st["policy"]["assure"],
-         "final_review": st["policy"]["final_review"],
-         "worker_model": st["roles"]["worker_model"]})
+    event = {
+        "event": "task_started",
+        "assure": st["policy"]["assure"],
+        "final_review": st["policy"]["final_review"],
+        "worker_model": st["roles"]["worker_model"],
+    }
+    if spec_path is not None:
+        event["spec_path"] = spec_path
+    if spec_blob is not None:
+        event["spec_blob"] = spec_blob
+    journal.append_event(repo_root, task_id, event)
     return st
 
 
