@@ -7,10 +7,10 @@ test_auto_approve_workflow）；本文件一律以 subprocess 运行**真实的�
 脚本**，以钩子的 stdin / stdout / stderr / 退出码为断言对象——钩子的
 进程 I/O 外壳本身（UTF-8 编码、block 恰单行 JSON、退出码恒 0、fail-open、
 弃权即 stdout 空）在此被端到端验收。启动方式：sys.executable，环境注入
-PYTHONUTF8=1，cwd 为临时仓库，超时 10 秒。任务的构造沿用
-tests/test_completion_guard.py 的运行时接口写法（task.start_task /
-task.record_launch / task.record_validation / task.set_status）；权限钩子
-的 stdin 载荷沿用 tests/test_auto_approve_workflow.py 的构造。
+PYTHONUTF8=1，cwd 为临时仓库，超时 10 秒。任务账本经共享装置
+tests.support_v32 的正门一条龙构造（make_task → compile_batch →
+reserve → bind → report → validate → review）；权限钩子的 stdin 载荷
+沿用 tests/test_auto_approve_workflow.py 的构造。
 
 stop_gate 覆盖（stdin 给 {}，v3.2 夹具：compile → reserve → bind →
 report → validate → review 正门一条龙）：
@@ -33,17 +33,22 @@ report → validate → review 正门一条龙）：
     - 旧账本（pre-3.2）任务目录 → 只在 stderr 提示 NOTE 行（点名目
       录），不拦会话；超过 5 个按 +N more 截断。
 
-permission_request_workflow 覆盖（项目配置写入临时仓库的
-.glm-conductor/config.json）：
-    - all：path 型（仓库内）、inline 型、saved 型 → stdout 恰一行
-      JSON，decision.behavior == "allow"；
-    - path：仓库内 path 型 → allow；inline 型 → stdout 空（弃权）；
-    - off：path 型 → stdout 空；
-    - all：仓库外的 path 型 → stdout 空；
+permission_request_workflow 覆盖（v3.2 判定链；用户级配置经
+GLM_CONDUCTOR_HOME 指向临时 home，项目配置写入临时仓库的
+.glm-conductor/config.json；任务账本经 tests.support_v32 正门构造）：
+    - all：path 型（仓库内、仓库外）、inline 型、saved 型 → stdout 恰
+      一行 JSON，decision.behavior == "allow"；
+    - path：仓库内 path 型 → allow；inline 型 → stdout 空（弃权
+      non_path_submission）；仓库外 path 型 → path_outside；
+    - off：path 型 → stdout 空（弃权 disabled）；
+    - 缺省 conductor 档：未信任仓库 → workspace_untrusted；已信任 +
+      正门预约批次的脚本绝对路径 → allow（message 与观测行点名 task 与
+      batch）；仅登记未预约 → script_not_reserved；相对路径 →
+      relative_path；
     - 配置文件内容为 "{ not json" → stdout 空，stderr 提示配置无法读取
       （config_unreadable）；
-    - 配置值 "Off"（大小写不匹配）与 true（布尔不是模式）→ stdout
-      空，stderr 报 config_unreadable（S2：合法取值恰为小写字符串）。
+    - 配置取值非法（"Off" 大小写不匹配 / true 布尔不是模式）→ stdout
+      空，stderr 报 config_unreadable。
 
 所有情形退出码都是 0。全部离线：git fixture 在 tempfile 内（仅
 git init，unborn 基线，绝不提交、绝不触碰仓库内真实账本），零网络
@@ -58,7 +63,6 @@ import io
 import json
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -76,7 +80,7 @@ sys.path.insert(0, str(PLUGIN_ROOT / "hooks"))
 STOP_GATE = PLUGIN_ROOT / "hooks" / "stop_gate.py"
 PERMISSION_HOOK = PLUGIN_ROOT / "hooks" / "permission_request_workflow.py"
 
-from runtime import cli, state, task, work_unit, writer_guard  # noqa: E402
+from runtime import cli, state, writer_guard  # noqa: E402
 from tests import support_v32 as support  # noqa: E402
 import stop_gate  # noqa: E402
 
@@ -89,8 +93,9 @@ NO_RUN_PHRASE = "no workflow run at all"
 class StopGateFixtureCase(support.GitRepoCase):
     """Stop 守卫进程级用例的 v3.2 共享夹具（git init + 首次提交）。
 
-    取代旧 TempRepoCase 的 Stop-gate 侧用法：TempRepoCase 及其夹具保留
-    给 PermissionHookProcessCase（本块不动它）。"""
+    旧 TempRepoCase 及其 v3.1 助手（make_task / launch 调用已删除的
+    task.record_launch 等）已无任何用例使用，已删除；本夹具与
+    PermissionHookProcessCase 一并改走 tests.support_v32 共享装置。"""
 
     def setUp(self):
         support.GitRepoCase.setUp(self)
@@ -108,12 +113,19 @@ class StopGateFixtureCase(support.GitRepoCase):
 
     def run_batch(self, task_id=None, run_id="run-1",
                   run_state="completed"):
-        """compile → reserve → bind → report 一条龙，返回批号。"""
+        """compile → reserve → bind → report 一条龙，返回批号。
+
+        completed 的 run 按现行合同登记块结果（本批恰一块 build：status
+        complete / gate passed）——并行块收紧 record_validation 后，
+        passed 验收要求 completed run 有块结果。"""
         task_id = task_id or self.tid
         number = support.compile_batch(self.repo, task_id, [self.node()])
         support.reserve(self.repo, task_id, number)
         support.bind(self.repo, task_id, number, run_id)
-        support.report(self.repo, task_id, number, run_id, run_state)
+        support.report(self.repo, task_id, number, run_id, run_state,
+                       blocks={"build": {"status": "complete",
+                                         "gate": "passed"}}
+                       if run_state == "completed" else None)
         return number
 
     def validated_task(self, run_id="run-1"):
@@ -141,73 +153,6 @@ class StopGateFixtureCase(support.GitRepoCase):
             cwd=self.repo,
             env=dict(os.environ, PYTHONUTF8="1",
                      ZCODE_PROJECT_DIR=self.repo))
-
-
-class TempRepoCase(unittest.TestCase):
-    """每测试隔离的临时仓库 + 统一的子进程执行装置。"""
-
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._force_cleanup)
-        self.repo = self._tmp.name
-        self.tid = "hooks-proc-a1b2c"
-
-    def _force_cleanup(self):
-        """解除 git 只读对象后清理临时目录（tests/test_guard_budget 手法）。"""
-        git_dir = os.path.join(self._tmp.name, ".git")
-        if os.path.isdir(git_dir):
-            for dirpath, _dirnames, filenames in os.walk(git_dir):
-                for name in filenames:
-                    try:
-                        os.chmod(os.path.join(dirpath, name), stat.S_IWRITE)
-                    except OSError:
-                        pass
-        self._tmp.cleanup()
-
-    # —— 装置助手（写法沿用 tests/test_completion_guard.py） ——
-
-    def init_git(self):
-        """在临时仓库 git init（unborn 基线）；无 git 可执行时 skipTest。"""
-        try:
-            proc = subprocess.run(
-                ["git", "init", "-q"], cwd=self.repo,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        except FileNotFoundError:
-            self.skipTest("环境无 git 可执行")
-        if proc.returncode != 0:
-            raise AssertionError("测试装置 git init 失败")
-
-    def write_file(self, rel, text="内容\n"):
-        """写入仓库相对路径文本文件，父目录自动创建。"""
-        target = Path(self.repo) / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
-        return target
-
-    def node(self, node_id="build"):
-        """构造合法静态节点（经 work_unit.new_node 正门）。"""
-        return work_unit.new_node(
-            node_id, "实现 %s 节点" % node_id,
-            ownership=("src/%s.py" % node_id,))
-
-    def make_task(self, task_id=None, final_review=False):
-        """在临时仓库创建活动任务（task.start_task 正门）。"""
-        return task.start_task(
-            self.repo, task_id or self.tid, "验证钩子完整进程入口",
-            [self.node()],
-            {"worker_model": WORKER_MODEL, "final_review": final_review})
-
-    def launch(self, run_id="run-1", task_id=None):
-        """实施 run 记账（task.record_launch 正门：守卫 + workflow_runs）。"""
-        return task.record_launch(self.repo, task_id or self.tid, run_id)
-
-    def load(self, task_id=None):
-        return state.load_state(self.repo, task_id or self.tid)
-
-    def bound_root(self, task_id=None):
-        """任务的生效仓库根（守卫 inspect 用同一形态）。"""
-        return state.resolve_repository_root(
-            self.load(task_id), self.repo)
 
 
 # —— stop_gate.py（完整进程入口） ——
@@ -440,19 +385,26 @@ class StopGateSourceCase(unittest.TestCase):
 
 # —— permission_request_workflow.py（完整进程入口） ——
 
-class PermissionHookProcessCase(TempRepoCase):
-    """驱动真实 permission_request_workflow.py 子进程：项目配置写入
-    临时仓库的 .glm-conductor/config.json，用户级配置经 GLM_CONDUCTOR_HOME
-    指向临时 home 隔离。"""
+class PermissionHookProcessCase(support.GitRepoCase):
+    """驱动真实 permission_request_workflow.py 子进程：用户级配置经
+    GLM_CONDUCTOR_HOME 指向临时 home 隔离；项目配置写入临时仓库的
+    .glm-conductor/config.json；任务账本经 tests.support_v32 正门构造
+    （git init + make_task → compile_batch → reserve 一条龙）。夹具基座
+    取代旧 TempRepoCase（本块删除的死夹具）。"""
+
+    tid = "hooks-proc-a1b2c"
 
     def setUp(self):
-        super().setUp()
+        support.GitRepoCase.setUp(self)
         self.home = tempfile.mkdtemp(prefix="glm-hooksproc-home-")
         self.addCleanup(shutil.rmtree, self.home, True)
 
+    # —— 执行装置 ——
+
     def run_hook(self, stdin_text):
-        """以真实进程运行权限钩子：sys.executable + PYTHONUTF8=1，cwd
-        为临时仓库，超时 10 秒。"""
+        """以真实进程运行权限钩子：sys.executable + PYTHONUTF8=1，cwd 与
+        ZCODE_PROJECT_DIR 指向临时仓库，GLM_CONDUCTOR_HOME 指向临时 home，
+        超时 10 秒。"""
         return subprocess.run(
             [sys.executable, str(PERMISSION_HOOK)],
             input=stdin_text, text=True, capture_output=True,
@@ -462,7 +414,7 @@ class PermissionHookProcessCase(TempRepoCase):
                      ZCODE_PROJECT_DIR=self.repo,
                      GLM_CONDUCTOR_HOME=self.home))
 
-    # —— 事件构造（沿用 tests/test_auto_approve_workflow.py） ——
+    # —— 事件构造（stdin 载荷构造沿用 tests/test_auto_approve_workflow.py） ——
 
     def event(self, tool_input, event_name="PermissionRequest",
               tool_name="CreateWorkflow"):
@@ -483,7 +435,13 @@ class PermissionHookProcessCase(TempRepoCase):
         """saved 型提交：toolInput.saved 是 dict。"""
         return self.event({"saved": saved})
 
-    # —— 配置 / 路径 fixture ——
+    # —— 配置 / 账本 fixture ——
+
+    def write_user_config(self, value):
+        """写用户级 config.json（GLM_CONDUCTOR_HOME 指向的临时 home）。"""
+        with open(os.path.join(self.home, "config.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"auto_approve_workflow": value}, fh)
 
     def write_project_config(self, value):
         """写 <repo>/.glm-conductor/config.json（合法 JSON 对象）。"""
@@ -495,13 +453,28 @@ class PermissionHookProcessCase(TempRepoCase):
             json.dump({"auto_approve_workflow": value}, fh)
 
     def write_raw_project_config(self, text):
-        """直写项目配置文件原文（构造损坏 JSON）。"""
+        """直写项目配置文件原文（构造损坏 JSON / 非法取值）。"""
         cfg_dir = os.path.join(self.repo, ".glm-conductor")
         if not os.path.isdir(cfg_dir):
             os.makedirs(cfg_dir)
         with open(os.path.join(cfg_dir, "config.json"), "w",
                   encoding="utf-8") as fh:
             fh.write(text)
+
+    def trust_repo(self):
+        """把临时仓库加进用户级 trusted_workspaces（信任清单仅用户级）。"""
+        with open(os.path.join(self.home, "config.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"trusted_workspaces": [self.repo]}, fh)
+
+    def reserve_batch(self, task_id=None):
+        """support 正门一条龙：make_task → compile_batch → reserve，返回
+        (批号, script 绝对路径)——script 形态即 compile 登记的账本事实。"""
+        task_id = task_id or self.tid
+        support.make_task(self.repo, task_id)
+        number = support.compile_batch(self.repo, task_id, [support.node()])
+        support.reserve(self.repo, task_id, number)
+        return number, self.load(task_id)["batches"][-1]["script"]
 
     def in_path(self, name="compiled.mjs"):
         """仓库根之内的脚本路径。"""
@@ -511,6 +484,8 @@ class PermissionHookProcessCase(TempRepoCase):
         """仓库根之外的脚本路径（临时仓库父目录下的兄弟目录）。"""
         return os.path.join(os.path.dirname(self.repo),
                             "elsewhere", name)
+
+    # —— 契约断言 ——
 
     def assert_allow_decision(self, proc):
         """放行契约：stdout 恰一行 JSON，decision.behavior == "allow"。"""
@@ -522,10 +497,25 @@ class PermissionHookProcessCase(TempRepoCase):
             payload["hookSpecificOutput"]["decision"]["behavior"], "allow")
         return payload
 
+    def assert_abstain(self, proc, reason):
+        """弃权契约：exit 0 + stdout 空 + stderr 首行
+        `PERMISSION_HOOK abstain: reason=<code> detail=…`。"""
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertTrue(
+            proc.stderr.startswith(
+                "PERMISSION_HOOK abstain: reason=%s detail=" % (reason,)),
+            "reason 码不符: %r" % (proc.stderr,))
+        self.assertNotIn("ENFORCEMENT DEGRADED", proc.stderr)
+        return proc
+
+    # —— v3.1 七条用例语义映射（判定链与新原因码） ——
+
     def test_all_mode_allows_three_kinds(self):
         """all：path 型（仓库内）、inline 型、saved 型 → stdout 恰一行
-        JSON，decision.behavior == "allow"。"""
-        self.write_project_config("all")
+        JSON，decision.behavior == "allow"（用户级显式 all；all 档不问
+        类型与边界）。"""
+        self.write_user_config("all")
         for payload, kind in ((self.event_path(self.in_path()), "path"),
                               (self.event_inline(), "inline"),
                               (self.event_saved(), "saved")):
@@ -535,57 +525,93 @@ class PermissionHookProcessCase(TempRepoCase):
                           ["decision"]["message"])
 
     def test_path_mode_allows_in_repo_path_abstains_inline(self):
-        """path：仓库内 path 型 → allow；inline 型 → stdout 空（弃权）。"""
-        self.write_project_config("path")
+        """path：仓库内 path 型 → allow；inline 型 → stdout 空（弃权
+        non_path_submission）。"""
+        self.write_user_config("path")
         proc = self.run_hook(self.event_path(self.in_path()))
         self.assert_allow_decision(proc)
         proc = self.run_hook(self.event_inline())
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, "")
+        self.assert_abstain(proc, "non_path_submission")
 
     def test_off_mode_abstains_path_submission(self):
-        """off：path 型 → stdout 空（弃权）。"""
-        self.write_project_config("off")
+        """off：path 型 → stdout 空（弃权 disabled；用户显式 off 永远
+        弹卡）。"""
+        self.write_user_config("off")
         proc = self.run_hook(self.event_path(self.in_path()))
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, "")
+        self.assert_abstain(proc, "disabled")
 
-    def test_outside_repo_path_abstains_under_all_mode(self):
-        """all：仓库外的 path 型 → stdout 空（弃权）。"""
-        self.write_project_config("all")
+    def test_outside_repo_path_boundary_moves_with_mode(self):
+        """仓库外 path 型的边界随档位移动：all → 放行（判定链第 7 步先
+        于边界检查）；path → path_outside 弃权（v3.1 在 all 档也报
+        path_outside——边界检查移进 path 档的口径差）。"""
+        self.write_user_config("all")
         proc = self.run_hook(self.event_path(self.outside_path()))
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, "")
+        self.assert_allow_decision(proc)
+        self.write_user_config("path")
+        proc = self.run_hook(self.event_path(self.outside_path()))
+        self.assert_abstain(proc, "path_outside")
 
     def test_corrupt_project_config_abstains(self):
         """配置文件内容为 "{ not json" → stdout 空，stderr 提示配置无法
         读取（config_unreadable）。"""
         self.write_raw_project_config("{ not json")
         proc = self.run_hook(self.event_path(self.in_path()))
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, "")
-        self.assertIn("config_unreadable", proc.stderr)
-        self.assertIn("cannot be read", proc.stderr)
+        self.assert_abstain(proc, "config_unreadable")
+        self.assertIn("cannot read config file", proc.stderr)
 
     def test_wrong_case_off_value_abstains(self):
-        """配置为 {"auto_approve_workflow": "Off"} → stdout 空（弃权，
-        stderr 报 config_unreadable——合法取值恰为小写字符串）。"""
+        """配置为 {"auto_approve_workflow": "Off"} → stdout 空（弃权
+        config_unreadable——合法取值恰为小写字符串）。"""
         self.write_project_config("Off")
         proc = self.run_hook(self.event_path(self.in_path()))
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, "")
-        self.assertIn("config_unreadable", proc.stderr)
-        self.assertIn("cannot be read", proc.stderr)
+        self.assert_abstain(proc, "config_unreadable")
 
     def test_boolean_true_config_abstains(self):
-        """配置为 {"auto_approve_workflow": true} → stdout 空（弃权，
-        stderr 报 config_unreadable——布尔不是模式）。"""
+        """配置为 {"auto_approve_workflow": true} → stdout 空（弃权
+        config_unreadable——布尔不是模式）。"""
         self.write_project_config(True)
         proc = self.run_hook(self.event_path(self.in_path()))
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, "")
-        self.assertIn("config_unreadable", proc.stderr)
-        self.assertIn("cannot be read", proc.stderr)
+        self.assert_abstain(proc, "config_unreadable")
+
+    # —— conductor 档的正门账本用例（support 正门构造真实预约） ——
+
+    def test_conductor_untrusted_abstains(self):
+        """缺省 conductor 档（两层均未设置）：未信任仓库 → 弃权
+        workspace_untrusted，宿主确认卡照常弹出。"""
+        proc = self.run_hook(self.event_path(self.in_path()))
+        self.assert_abstain(proc, "workspace_untrusted")
+
+    def test_conductor_reserved_script_allows(self):
+        """已信任 + 正门预约批次的脚本绝对路径 → allow；stdout decision-
+        only、message 含 task 与 batch，观测行附 task=/batch=；账本事实
+        为正门登记的 reservation == "reserved" 批次。"""
+        self.trust_repo()
+        number, script = self.reserve_batch()
+        proc = self.run_hook(self.event_path(script))
+        payload = self.assert_allow_decision(proc)
+        message = payload["hookSpecificOutput"]["decision"]["message"]
+        self.assertIn("task %s batch %s" % (self.tid, number), message)
+        self.assertIn(" task=%s batch=%s" % (self.tid, number), proc.stderr)
+        st = self.load(self.tid)
+        self.assertEqual(st["batches"][-1]["reservation"], "reserved")
+
+    def test_conductor_registered_without_reservation_abstains(self):
+        """已信任但批次仅登记未预约（reservation == "none"）→ 弃权
+        script_not_reserved（预约的事实是 reserved 批次，不是登记）。"""
+        self.trust_repo()
+        support.make_task(self.repo, self.tid)
+        support.compile_batch(self.repo, self.tid, [support.node()])
+        script = self.load(self.tid)["batches"][-1]["script"]
+        proc = self.run_hook(self.event_path(script))
+        self.assert_abstain(proc, "script_not_reserved")
+
+    def test_conductor_relative_path_abstains(self):
+        """conductor 档只认绝对路径：已信任仓库里相对路径 → 弃权
+        relative_path。"""
+        self.trust_repo()
+        proc = self.run_hook(self.event_path(
+            os.path.join("gen", "compiled.mjs")))
+        self.assert_abstain(proc, "relative_path")
 
 
 if __name__ == "__main__":
