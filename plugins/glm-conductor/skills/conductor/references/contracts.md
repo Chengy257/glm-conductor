@@ -11,7 +11,7 @@
 | `interfaces` | no | Surfaces that must keep working |
 | `constraints` | no | Conventions and safety boundaries |
 | `local_check` | no | Commands the worker runs and reports honestly |
-| `label` | no | Stage name in the user's language (default: the first 40 characters of the objective) |
+| `label` | no | Stage name in the user's language (default: the first 40 characters of the objective, cut at a word boundary) |
 | `gate` | no | One deterministic command `[cmd, ...args]` the script runs after the block; a non-zero exit hands the output back to the same worker |
 | `max_attempts` | no | Gate attempts per block, 1 to 5 (default 2), never above the project policy cap `max_gate_attempts` |
 
@@ -24,10 +24,11 @@ A gate command name is a plain executable: no shell interpreter (also not with a
 - Blocks map to deliverables, never to review stages. Do not split a deliverable to get a review between its parts.
 - A `standard` task may arrive in batches; each batch is merged into the task with `<cli> compile`, which compiles only the blocks in the file it is given. Only a block whose last delivery in this task ended `complete` with its gate passed may serve as an out-of-batch dependency; otherwise put it in this batch too. When a block is revised, every downstream block that depends on it must be delivered again - `compile` lists them in `stale_downstream`. A `strict` task specifies every block up front and runs one workflow.
 - Give a block a `gate` whenever a command can decide its result (the test module, the lint, the build). Keep `local_check` for checks whose output a person must read.
+- A parallel block's `gate` covers only that block's own modules (for example `python3 -m unittest -v test_<module>`): a whole-repository test command races with sibling blocks still being edited and fails on changes unrelated to this block.
 
 ## Spec file template
 
-Path: `.glm-conductor/specs/<task_id>/<block_id>.md`. The spec is the real instruction; the objective only points at it.
+Path: `.glm-conductor/specs/<task_id>/<block_id>.md`. The spec is the real instruction; the objective only points at it. `start` and `compile` reject `.glm-conductor/specs/...` references in an objective that point at nonexistent files (the message names the node and the path), so the paths in the objective must match the files as actually written - verbatim, including the task id directory.
 
 ```markdown
 # <block id> - <deliverable in one sentence>
@@ -52,7 +53,7 @@ Tell the worker what to do when the spec conflicts with the code: describe the c
 
 ## Final review protocol (`glm-reviewer`)
 
-Dispatch it once per task, after the last block landed and acceptance passed. Record the verdict as `pending` with `--dispatch <agent id>` before you dispatch (once recorded, the guard lets the turn end while the review runs) and record the real verdict when it is back. Hand over:
+Dispatch it once per task, after the last block landed and acceptance passed. Dispatch first, note the agent id the dispatch returns, then record the verdict as `pending` with `--dispatch <agent id>` before the turn ends (once recorded, the guard lets the turn end while the review runs); record the real verdict when it is back. Hand over:
 
 - the user's goal;
 - the blocks with their ownership, and the base revision to diff against;

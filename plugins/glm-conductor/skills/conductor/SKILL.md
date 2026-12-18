@@ -27,7 +27,7 @@ ZCode owns execution (workflow runs, subagent lifecycle, scheduling); Conductor 
                 -> <cli> launch <task> <run_id> --batch <k> -> end the turn
                 on the completion notification: <cli> result ... --source workflow_reported
 [4] accept      read the full diff, run what the gates did not cover -> <cli> validate passed
-[5] review      <cli> review pending --dispatch <agent id> -> glm-reviewer, once
+[5] review      dispatch glm-reviewer once -> <cli> review pending --dispatch <agent id>
                 -> <cli> review <verdict> --findings
 [6] close       the Stop guard completes the task when [4] and [5] are recorded
 ```
@@ -46,7 +46,7 @@ ZCode owns execution (workflow runs, subagent lifecycle, scheduling); Conductor 
 | see progress | Read-only `<cli> status`; report phase, blockers and the next step; never start, resume, stop or finish a task |
 | continue | Recover from the existing task and host facts: `<cli> status` first, act by the wake-turn table in references/runbook.md; never re-create the task, re-run finished blocks or add manual resume budget |
 | pause | `<cli> wake <task> --wait`; stop the background timer you started; report in-flight runs truthfully - pausing does not stop the Worker |
-| cancel | Real stop confirmation: `TaskStop(run_id)` and confirm with `GetWorkflowRun`; record `<cli> result <task> --batch <k> --run <run_id> --state stopped --stop-reason model --source host_observed`; release the unsubmitted reservation (`reserve --release`); then `<cli> finish <task> cancel`. When the refusal names an in-flight run, the cancel request is already registered: stop that run as the message directs, record it, then run `finish cancel` again |
+| cancel | Real stop confirmation: `TaskStop(run_id)` and confirm with `GetWorkflowRun`; record `<cli> result <task> --batch <k> --run <run_id> --state stopped --stop-reason model --source host_observed`; release only a never-submitted reservation (`reserve --release` - a batch that already carries a run keeps its reservation, and the CLI refusing the release is expected: do not retry); then `<cli> finish <task> cancel`. When the refusal names an in-flight run, the cancel request is already registered: stop that run as the message directs, record it, then run `finish cancel` again |
 | export a handoff | `<cli> handoff <task>`; it changes no delivery state |
 | a read-only question or review | No write task, no workflow; enter the loop for a fix only after explicit authorization |
 | change config (incl. role models) | `<cli> config get|set` (project file, or `--user` for the user-level file); role models take effect only through host-proven abilities - report requested and effective exactly as the task card / `<cli> status` show them; never modify host-global settings |
@@ -70,9 +70,9 @@ When the workspace is untrusted, the first CreateWorkflow makes the host show on
 
 ## [2] Decide
 
-1. Write one spec file per block: `.glm-conductor/specs/<task_id>/<block_id>.md` (a bookkeeping directory: not delivered, and the delivery observation ignores it). Block fields and the spec template are in `references/contracts.md`. Start from a clean working tree, or declare the files you are already changing inside some block's ownership: the Stop guard compares the whole working tree.
+1. Write one spec file per block: `.glm-conductor/specs/<task_id>/<block_id>.md` (a bookkeeping directory: not delivered, and the delivery observation ignores it). `start` and `compile` reject `.glm-conductor/specs/...` references in an objective that point at nonexistent files (the message names the node and the path), so write the files first and keep the paths in the objective verbatim - including the task id directory. Block fields and the spec template are in `references/contracts.md`. Start from a clean working tree, or declare the files you are already changing inside some block's ownership: the Stop guard compares the whole working tree.
 2. Write the block list: `{"task_context": {"task_ref": "<task_id>", "goal": "<goal>", "repository": "."}, "nodes": [...]}`.
-3. `<cli> start <task_id> "<goal>" --blocks <blocks.json> [--assure strict] [--no-review] [--model <id>] [--models <path>] [--max-resumes N] [--no-resume] [--spec <path>] [--worktree]`. Show the `task_card` to the user verbatim.
+3. `<cli> start <task_id> "<goal>" --blocks <blocks.json> [--assure strict] [--no-review] [--model <id>] [--models <path>] [--max-resumes N] [--no-resume] [--spec <path>] [--worktree]`. A model id that carries `$<level>` must be single-quoted in Bash (`--model 'provider/model$high'`), or the shell expands `$level` to empty and the ledger keeps only the bare id; without `$<level>` the host runs the model at its default level. Show the `task_card` to the user verbatim: the `requested ... -> effective ...` lines are the cross-check.
 4. `--spec <path>` binds the loop to an existing spec's frozen constraints; it is required when the task's `spec_required` policy is on. `--worktree` is only for an explicit user request for isolation or a genuinely conflicting workspace: it creates a branch and a separate working tree and the reservation lives in that worktree, gate commands still run in the session workspace - so blocks in a worktree task must not declare gates that depend on the working directory (verification is yours), and the worktree is not deleted automatically when the task ends.
 5. If `wake.action` is `background`: read `wake.carrier_id`, run `wake.command` with Bash in background mode, then `<cli> wake <task_id> --armed <wake.carrier_id> --wake-at <wake.wake_at>`. Remember the background task id you started for this carrier; you stop it when pausing or stopping the timer.
 
@@ -94,7 +94,7 @@ When the workspace is untrusted, the first CreateWorkflow makes the host show on
 
 ## [5] Review: once, after all implementation
 
-- Only when every block has landed and [4] passed: `<cli> review <task_id> glm-reviewer pending --dispatch <agent id>` (once recorded, the guard lets the turn end while the review runs), then dispatch `glm-reviewer` once with the input listed in `references/contracts.md`.
+- Only when every block has landed and [4] passed: dispatch `glm-reviewer` once with the input listed in `references/contracts.md`, note the agent id the dispatch returns, then - before ending the turn - record `<cli> review <task_id> glm-reviewer pending --dispatch <agent id>` (once recorded, the guard lets the turn end while the review runs).
 - When the verdict is back: `<cli> review <task_id> glm-reviewer <ship|fix-first|rethink> --findings "<findings>"`.
 - The reviewer was interrupted: `<cli> review <task_id> glm-reviewer pending --interrupted --dispatch <agent id>`, then continue it with `SendMessage` or read its transcript; record the verdict once when found; re-dispatch only after confirming there is none.
 - `fix-first`: write fix blocks, go back to [3], accept again, then dispatch a **new** `glm-reviewer`. `rethink`: go back to [1]. Both consume a fix round (cap: `policy.max_fix_rounds`).

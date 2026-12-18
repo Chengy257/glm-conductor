@@ -137,7 +137,7 @@ GLM Conductor 是一个 ZCode 插件：主会话（强模型）只做分析、�
 
 ### 模型
 
-worker 的模型来自 `worker_model`（或启动任务时一次性的 `--model`）；主会话在提交工作流时把它显式传给宿主。侦察员和终审者没有逐次派发的模型参数。实际生效的判定顺序：ZCode 的 agent 设置里的模型覆盖，然后是你仓库里的 `.zcode/agents/<agent>.md`，然后是插件自带 agent 文件的 `model`，最后是会话模型。当宿主覆盖与仓库副本同时存在时，谁优先没有经过验证；任务卡按仓库副本上报，并注明这一点。任务卡与 `conductor status` 显示每个角色的 requested → effective 模型及其来源。
+worker 的模型来自 `worker_model`（或启动任务时一次性的 `--model`）；主会话在提交工作流时把它显式传给宿主。侦察员和终审者没有逐次派发的模型参数。实际生效的判定顺序：ZCode 的 agent 设置里的模型覆盖，然后是你仓库里的 `.zcode/agents/<agent>.md`，然后是插件自带 agent 文件的 `model`，最后是会话模型。当宿主覆盖与仓库副本同时存在时，谁优先没有经过验证；任务卡按仓库副本上报，并注明这一点。未钉 scout / reviewer 模型时，任务卡与交接显示 `继承会话模型（未钉）`（界面原文为 `inherits the session model (not pinned)`）。任务卡与 `conductor status` 显示每个角色的 requested → effective 模型及其来源。
 
 要给一个仓库换终审者或侦察员的模型：把插件自带的 agent 文件（例如 `agents/glm-reviewer.md`）复制到 `<repo>/.zcode/agents/` 下，只改 `model` 与 `thoughtLevel`。钉了 `model` 就必须带理由档（`thoughtLevel` 或 `$level` 后缀），否则 ZCode 拒绝启动该 agent。重启 ZCode 后生效；此后启动的会话里，这份副本优先于插件自带的文件。
 

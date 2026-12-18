@@ -28,6 +28,12 @@ All notable changes to GLM Conductor are documented here. The 2.x history is pre
 - The CI workflow is back: the unit suite and lint run on ubuntu and windows runners for every push.
 - A gate command that cannot even start (spawn failure, timeout) no longer reads as a fake success: the block is `failed` with `gate: "error"` and the run's output names the cause.
 - An invalid tier value in any configuration file is now a clear `ConfigError` naming the key and the allowed tier order, instead of an opaque failure at use time.
+- `conductor status` shows a run's stop segment only when the run actually stopped.
+- After a task closes, a timer that was already stopped no longer reads as armed: `resume.wake_state` is cleared to `none` in the same transaction that applies the terminal status.
+- `conductor config get <key>` reports the source of the effective value.
+- `conductor start` and `compile` reject `.glm-conductor/specs/...` references in an objective that point at nonexistent files (the message names the node and the path).
+- The default stage label cuts the objective at a word boundary within the first 40 characters.
+- The skill text now states the model-id quoting rule, the final-review dispatch order, the reservation release scope on cancel and the gate scope of parallel blocks.
 
 ### Removed
 
