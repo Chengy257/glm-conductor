@@ -995,15 +995,71 @@ def _task_card(task_id, goal, policy, roles, nodes, wake, trust):
 # —— compile ——
 # ============================================================
 
+def _policy_restrictions(policy):
+    """从任务冻结的 policy 派生 worker 约束清单（只列禁止项）：五个
+    布尔策略键按固定顺序逐键检查，值为 False 才列条目；键缺失或为
+    True 不列。返回 list[str]（可能为空；顺序固定，输出确定性）。
+
+    这些条目经 task_context["restrictions"] 下发编译器，逐条出现在每
+    块 ask 文本末尾——项目策略对 worker 的约束。"""
+    restrictions = []
+    for key, text in (
+            ("allow_real_execution",
+             "Do not run commands or tests: real execution is not "
+             "authorized by the project policy."),
+            ("allow_downloads", "Do not download anything."),
+            ("allow_hpc_submit", "Do not submit HPC jobs."),
+            ("git_push", "Do not push."),
+            ("git_merge", "Do not merge branches.")):
+        if policy.get(key) is False:
+                restrictions.append(text)
+    return restrictions
+
+
+def _success_delivery_batches(st):
+    """每块最近一次成功交付所在批号（status == complete 且 gate ∈
+    (passed, not_applicable)；批次按号升序回放，后到覆盖先到）。
+
+    compile 的跨批依赖剪枝用它给 depends_on_batches 记录来源批次
+    （「最近一次成功交付所在的批次号」）；非 dict / 缺键容错跳过。
+    """
+    numbers = {}
+    batches = [
+        item for item in (st.get("batches") or [])
+        if isinstance(item, dict)
+        and isinstance(item.get("batch"), int)
+        and not isinstance(item.get("batch"), bool)]
+    batches.sort(key=lambda item: item["batch"])
+    for batch in batches:
+        run = batch.get("run")
+        blocks = run.get("blocks") if isinstance(run, dict) else None
+        if not isinstance(blocks, dict):
+            continue
+        for block_id, entry in blocks.items():
+            if isinstance(entry, dict) \
+                    and entry.get("status") == "complete" \
+                    and entry.get("gate") in ("passed", "not_applicable"):
+                numbers[block_id] = batch["batch"]
+    return numbers
+
+
 def _cmd_compile(args):
     """compile <blocks.json> --task <task_id> [--out <path>]
     [--kind implement|fix]：把块文件的块（仅本批）编译为确定性 TS 源
     并登记批次（只生成源码，绝不自动执行）。
 
-    顺序沿用：读批次 → 候选状态校验 → 子图编译 → 全部成功才落盘（先
-    写脚本文件，再经 task.record_batch 登记批次）。登记失败时脚本文
-    件已经写出——如实报告（退出码 2 / 1），不回删。缺省输出路径的批
-    次号 k = 任务现有最大批次号 + 1（没有批次即 1）。"""
+    策略面（compile 专属）：restrictions 从任务冻结的 policy 派生（只
+    列禁止项）并下发编译器；allow_real_execution 为假而本批有块声明
+    gate → 直接拒绝（没有授权就不能编译出会真的执行命令的脚本）；
+    max_gate_attempts 取冻结 policy 的同名键传给编译器（每块门尝试次
+    数上限，块显式值优先但不超过它）。
+
+    顺序沿用：读批次 → 候选状态校验 → 跨批依赖闸 → 策略拒绝 → 子图
+    编译 → 全部成功才落盘（先写脚本文件，再经 task.record_batch 登记批次
+    ，depends_on_batches 传被剪依赖的最近成功交付批号升序列表）。登记
+    失败时脚本文件已经写出——如实报告（退出码 2 / 1），不回删。输出对象
+    带 stale_downstream（编译后状态的重验边提示，不拒绝）。缺省输出路径
+    的批次号 k = 任务现有最大批次号 + 1（没有批次即 1）。"""
     positions, flags, _multi = _parse_args(
         "compile", args,
         value_flags=("--task", "--out", "--kind", "--repo"),
@@ -1040,40 +1096,79 @@ def _cmd_compile(args):
         raise ValueError(
             messages.CLI_COMPILE_REJECTED % "; ".join(errors))
 
-    # 4) 编译子图：本批的深拷贝，depends_on 剪掉不在本批的 id——
-    #    这些依赖由任务里已有的块满足；既不在本批也不在任务里的依
-    #    赖已被第 3 步整图校验拒绝
+    # 4) 编译子图：本批的深拷贝；批外依赖剪掉——但被剪依赖必须有既
+    #    有成功事实（最新块结果 status == complete 且 gate ∈ (passed,
+    #    not_applicable)），否则拒绝（点名本块、依赖块与其当前结果，
+    #    并说明两条出路）；被剪依赖的最近成功交付批号随批次登记
     batch_ids = set()
     for node in batch:
         node_id = node.get("id") if isinstance(node, dict) else None
         if isinstance(node_id, str) and node_id != "":
             batch_ids.add(node_id)
+    results_by_id = {item.get("id"): item
+                     for item in task.block_results(st)}
+    success_batches = _success_delivery_batches(st)
+    pruned_batches = []
     subgraph = copy.deepcopy(batch)
     for node in subgraph:
-        if isinstance(node, dict):
-            node["depends_on"] = [
-                dep for dep in (node.get("depends_on") or [])
-                if dep in batch_ids]
+        if not isinstance(node, dict):
+            continue
+        node_id = node.get("id")
+        kept = []
+        for dep in (node.get("depends_on") or []):
+            if dep in batch_ids:
+                kept.append(dep)
+                continue
+            entry = results_by_id.get(dep)
+            ok = (isinstance(entry, dict)
+                  and entry.get("status") == "complete"
+                  and entry.get("gate") in ("passed", "not_applicable"))
+            if not ok:
+                current = ("status=%s gate=%s"
+                           % (entry.get("status") if entry else None,
+                              entry.get("gate") if entry else None))
+                raise ValueError(
+                    messages.CLI_COMPILE_DEPENDENCY_UNSATISFIED
+                    % (node_id, dep, current, dep))
+            pruned_batches.append(success_batches[dep])
+        node["depends_on"] = kept
 
-    # 5) 子图上的编译期校验（形状 / 门命令名 / ownership 冲突 →
-    #    退出码 2，不写任何东西；task_context 由任务事实构成）
+    # 5) 策略面：restrictions 从冻结 policy 派生（只列禁止项）；
+    #    allow_real_execution 为假而本批有块声明 gate → 直接拒绝
+    #    （点名块）；max_gate_attempts 取冻结 policy 的同名键
+    policy = st.get("policy") if isinstance(st.get("policy"), dict) else {}
+    restrictions = _policy_restrictions(policy)
+    max_gate_attempts = policy.get("max_gate_attempts")
+    gated_ids = sorted(
+        str(node.get("id") or "") for node in subgraph
+        if isinstance(node, dict)
+        and isinstance(node.get("gate"), list) and node.get("gate"))
+    if policy.get("allow_real_execution") is False and gated_ids:
+        raise ValueError(
+            messages.CLI_COMPILE_REAL_EXECUTION_OFF % ", ".join(gated_ids))
+
+    # 6) 子图上的编译期校验（形状 / 门命令名 / ownership 冲突 →
+    #    退出码 2，不写任何东西；task_context 由任务事实 + 策略约束
+    #    构成）
     from runtime import ownership
     from runtime.workflow import compiler
     task_context = {
         "task_ref": task_id,
         "goal": st.get("goal"),
         "repository": _repo_absolute(repo),
+        "restrictions": restrictions,
     }
     try:
         stages = ownership.plan_stages(subgraph)
-        source = compiler.compile_workflow(subgraph, task_context)
+        source = compiler.compile_workflow(
+            subgraph, task_context, max_gate_attempts=max_gate_attempts)
     except (compiler.WorkflowCompileError, ownership.OwnershipConflictError,
             ownership.OwnershipError) as exc:
         raise ValueError(messages.CLI_COMPILE_REJECTED % exc) from exc
 
     # 6) 全部成功才写盘：先写出脚本文件（写失败 → 退出码 1，任务零
     #    改动），再经 task.record_batch 登记批次（第三个参数是节点而
-    #    不是 id；depends_on_batches 本命令不传）
+    #    不是 id；depends_on_batches 见第 7 步）
     if flags.get("--out"):
         raw_out = flags["--out"]
     else:
@@ -1091,9 +1186,12 @@ def _cmd_compile(args):
     out_path.write_bytes(source.encode("utf-8"))
 
     # 7) 登记批次（失败 → ValueError 退出码 2；脚本文件如实保留，不
-    #    回删）；登记成功后取状态里的最大批次号
+    #    回删）；depends_on_batches 传「被剪依赖的最近成功交付批号」
+    #    的升序列表（status / handoff 的来源记录）
+    pruned_list = sorted(set(pruned_batches))
     new_state = task.record_batch(
-        repo, task_id, list(batch), out_path.as_posix(), kind=kind)
+        repo, task_id, list(batch), out_path.as_posix(), kind=kind,
+        depends_on_batches=pruned_list)
     numbers = [
         item.get("batch") for item in (new_state.get("batches") or [])
         if isinstance(item, dict)
@@ -1110,7 +1208,12 @@ def _cmd_compile(args):
         "nodes": len(subgraph),
         "gates": _gate_commands(batch),
         "out": out_path.as_posix(),
-        "depends_on_batches": [],
+        "depends_on_batches": pruned_list,
+        "stale_downstream": [
+            "%s -> %s" % edge
+            for edge in task.stale_downstream(new_state)],
+        "restrictions": restrictions,
+        "max_gate_attempts": max_gate_attempts,
     })
     return 0
 

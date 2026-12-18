@@ -426,7 +426,8 @@ class TestCompile(CliCase):
         self.assertEqual(
             sorted(p.keys()),
             ["batch", "blocks", "depends_on_batches", "gates", "kind",
-             "nodes", "ok", "out", "stages", "task_id"])
+             "max_gate_attempts", "nodes", "ok", "out", "restrictions",
+             "stages", "stale_downstream", "task_id"])
         self.assertTrue(p["ok"])
         self.assertEqual(p["batch"], 1)
         self.assertEqual(p["kind"], "implement")
@@ -435,6 +436,7 @@ class TestCompile(CliCase):
         self.assertEqual(p["nodes"], 2)
         self.assertEqual(p["gates"], [])
         self.assertEqual(p["depends_on_batches"], [])
+        self.assertEqual(p["stale_downstream"], [])
         self.assertTrue(os.path.isabs(p["out"]))
         self.assertNotIn("\\", p["out"])
         self.assertTrue(p["out"].endswith("workflow-t-1-1.ts"))
@@ -514,6 +516,112 @@ class TestCompile(CliCase):
             "--repo", self.repo)
         self.assertEqual(code, 2)
         self.assertEqual(self.state_bytes("t-1"), before)
+
+    def test_compile_cross_batch_dependency_success_prunes(self):
+        # 跨批依赖：依赖块在早批成功交付 → 允许剪枝；depends_on_batches
+        # 记录来源批号；剪掉的依赖不进子图（生成源不含其结果键）
+        first = self.blocks_file("src/a/first.json", [NODES[0]])
+        second = self.write_json("src/b/second.json",
+                                 {"nodes": [NODES[1]]})
+        self.run_cli("start", "t-x", "goal", "--blocks", first,
+                     "--repo", self.repo)
+        self.run_cli("compile", first, "--task", "t-x", "--repo", self.repo)
+        self.run_cli("reserve", "t-x", "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", "t-x", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        rb1 = self.write_json(
+            "src/a/rb1.json",
+            {"impl-a": {"status": "complete", "gate": "passed"}})
+        code, p = self.run_cli(
+            "result", "t-x", "--batch", "1", "--run", "run-1",
+            "--state", "completed", "--source", "host_observed",
+            "--blocks", rb1, "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        code, p = self.run_cli("compile", second, "--task", "t-x",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["depends_on_batches"], [1])
+        self.assertEqual(p["stale_downstream"], [])
+        self.assertEqual(p["nodes"], 1)
+        self.assertEqual(p["blocks"], ["impl-b"])
+        text = Path(self.repo, p["out"]).read_text(encoding="utf-8")
+        self.assertIn('allResults["impl-b"]', text)
+        self.assertNotIn('allResults["impl-a"]', text)
+        loaded = state.load_state(self.repo, "t-x")
+        self.assertEqual(loaded["batches"][1]["depends_on_batches"], [1])
+
+    def test_compile_cross_batch_dependency_unsatisfied_rejected(self):
+        # 跨批依赖无既有成功事实（从未交付）→ 退出码 2，点名本块、依
+        # 赖块与其当前结果，并给出两条出路
+        first = self.blocks_file("src/a/first.json", [NODES[0]])
+        second = self.write_json("src/b/second.json",
+                                 {"nodes": [NODES[1]]})
+        self.run_cli("start", "t-y", "goal", "--blocks", first,
+                     "--repo", self.repo)
+        self.run_cli("compile", first, "--task", "t-y", "--repo", self.repo)
+        code, p = self.run_cli("compile", second, "--task", "t-y",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("impl-b", p["error"])
+        self.assertIn("impl-a", p["error"])
+        self.assertIn("status=None gate=None", p["error"])
+        self.assertIn("Either include", p["error"])
+        # 交付失败 / 部分成功同样拒绝（点名当前结果）
+        for status, gate in (("failed", "failed"), ("partial", "failed")):
+            task_id = "t-y-" + status
+            self.run_cli("start", task_id, "goal", "--blocks", first,
+                         "--repo", self.repo)
+            self.run_cli("compile", first, "--task", task_id,
+                         "--repo", self.repo)
+            self.run_cli("reserve", task_id, "--batch", "1",
+                         "--repo", self.repo)
+            self.run_cli("launch", task_id, "run-1", "--batch", "1",
+                         "--repo", self.repo)
+            rb = self.write_json(
+                "src/a/rb-%s.json" % status,
+                {"impl-a": {"status": status, "gate": gate}})
+            code, p = self.run_cli(
+                "result", task_id, "--batch", "1", "--run", "run-1",
+                "--state", "completed", "--source", "host_observed",
+                "--blocks", rb, "--repo", self.repo)
+            self.assertEqual(code, 0, p)
+            code, p = self.run_cli("compile", second, "--task", task_id,
+                                   "--repo", self.repo)
+            self.assertEqual(code, 2)
+            self.assertIn("status=%s gate=%s" % (status, gate), p["error"])
+            # 收尾：释放本任务持有的写者守卫（同一仓库同时只有一个任
+            # 务持预约），避免影响下一轮
+            code, p = self.run_cli("finish", task_id, "cancel",
+                                   "--repo", self.repo)
+            self.assertEqual(code, 0, p)
+
+    def test_compile_output_lists_stale_downstream(self):
+        # compile 输出带 stale_downstream 提示（不拒绝）：批 1 两块交付
+        # 成功后批 2 只重交上游 impl-a → impl-b 的旧结果不再算数
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-s", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-s", "--repo", self.repo)
+        self.run_cli("reserve", "t-s", "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", "t-s", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        rb = self.write_json("src/a/rb.json", {
+            "impl-a": {"status": "complete", "gate": "passed"},
+            "impl-b": {"status": "complete", "gate": "passed"}})
+        code, p = self.run_cli(
+            "result", "t-s", "--batch", "1", "--run", "run-1",
+            "--state", "completed", "--source", "host_observed",
+            "--blocks", rb, "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        upstream = self.write_json("src/a/upstream.json",
+                                   {"nodes": [NODES[0]]})
+        code, p = self.run_cli("compile", upstream, "--task", "t-s",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["stale_downstream"], ["impl-a -> impl-b"])
+        # 只是提示：批次照常登记
+        loaded = state.load_state(self.repo, "t-s")
+        self.assertEqual([b["batch"] for b in loaded["batches"]], [1, 2])
 
 
 class TestReserve(CliCase):
@@ -639,7 +747,7 @@ class TestReserve(CliCase):
         self.run_cli("compile", blocks, "--task", "t-1",
                      "--repo", self.repo)
         self.write_json("src/a/more.json", {"nodes": [
-            {"id": "impl-c", "objective": "C", "depends_on": ["impl-b"],
+            {"id": "impl-c", "objective": "C", "depends_on": [],
              "ownership": ["src/c/**"]}]})
         self.run_cli("compile", "src/a/more.json", "--task", "t-1",
                      "--repo", self.repo)

@@ -617,6 +617,51 @@ class TestReserve(GitTaskCase):
         with self.assertRaises(ValueError):
             task.mark_submit(self.repo, "t-main", 1, "unknown")
 
+    def test_reserve_run_budget_none_unlimited(self):
+        """policy.max_workflow_runs=None（缺省）→ 不设上限：两批各绑一
+        个 run 后第三批照常取得预约。"""
+        self.start(policy=valid_policy(max_workflow_runs=None))
+        self.run_batch(run_id="run-1", run_state="completed")
+        self.make_batch(nodes=("b2",), number=2)
+        st = task.reserve(self.repo, "t-main", 2)
+        self.assertEqual(st["batches"][1]["reservation"], "reserved")
+        task.release_reservation(self.repo, "t-main", 2)
+
+    def test_reserve_run_budget_exhausted_parks_and_refuses(self):
+        """run 预算命中：不取预约（批次保持 none、守卫未取得），任务
+        停泊 waiting_user（恰落一次事件）后拒绝（点名已用 / 上限）；
+        wake --resume（= set_status active）后再 reserve 仍被拒并再次
+        停泊——预算不自动扩大。"""
+        self.start(policy=valid_policy(max_workflow_runs=1))
+        self.run_batch(run_id="run-1", run_state="completed")
+        self.make_batch(nodes=("b2",), number=2)
+        with self.assertRaises(ValueError) as cm:
+            task.reserve(self.repo, "t-main", 2)
+        message = str(cm.exception)
+        self.assertIn("run budget of task t-main is exhausted", message)
+        self.assertIn("1 of 1", message)
+        self.assertIn("wake", message)
+        # 不取预约：批次保持 none；任务停泊 waiting_user；守卫仍由本
+        # 任务持有（第一批 reserve 的既有事实，拒绝路径零改动）
+        st = state.load_state(self.repo, "t-main")
+        self.assertEqual(st["status"], "waiting_user")
+        self.assertEqual(st["batches"][1]["reservation"], "none")
+        holder = writer_guard.inspect(self.canonical())
+        self.assertEqual(holder["task_id"], "t-main")
+        # 恰落一次 waiting_user 事件；batch_reserved 只有一笔（第一批
+        # reserve 的既有事实，拒绝路径零新事件）
+        names = self.journal_names()
+        self.assertEqual(names.count("waiting_user"), 1)
+        self.assertEqual(names.count("batch_reserved"), 1)
+        # 用户经 wake --resume 转回 active（waiting_user 的「继续」不
+        # 消耗自动预算，等价 set_status active）→ 再 reserve 仍被拒
+        task.set_status(self.repo, "t-main", "active")
+        with self.assertRaises(ValueError):
+            task.reserve(self.repo, "t-main", 2)
+        st = state.load_state(self.repo, "t-main")
+        self.assertEqual(st["status"], "waiting_user")
+        self.assertEqual(st["batches"][1]["reservation"], "none")
+        self.assertEqual(self.journal_names().count("waiting_user"), 2)
 
 
 class TestBindRun(GitTaskCase):
@@ -1084,6 +1129,37 @@ class TestRecordValidation(GitTaskCase):
             blocks={"b2": {"status": "complete", "gate": "passed"}})
         st = task.record_validation(self.repo, "t-main", "passed")
         self.assertEqual(st["validation"]["status"], "passed")
+
+    def test_validation_stale_downstream_rejected_for_passed(self):
+        """passed 新闸四：上游在下游最后一次交付之后又被修复（修复批
+        只含上游）→ passed 拒绝（逐边点名 a -> b）；failed 不受限。"""
+        self.start()
+        task.record_batch(
+            self.repo, "t-main",
+            [self.node("a"), self.node("b", deps=("a",))],
+            self.script_for("t-main", 1))
+        task.reserve(self.repo, "t-main", 1)
+        task.bind_run(self.repo, "t-main", 1, "run-1")
+        task.record_result(
+            self.repo, "t-main", 1, "run-1", "completed",
+            blocks={"a": {"status": "complete", "gate": "passed"},
+                    "b": {"status": "complete", "gate": "passed"}})
+        # 修复批只含上游 a：a 的最新批号 > b → stale 边 (a, b)
+        task.record_batch(self.repo, "t-main", [self.node("a")],
+                          self.script_for("t-main", 2), kind="fix")
+        task.reserve(self.repo, "t-main", 2)
+        task.bind_run(self.repo, "t-main", 2, "run-2")
+        task.record_result(
+            self.repo, "t-main", 2, "run-2", "completed",
+            blocks={"a": {"status": "complete", "gate": "passed"}})
+        with self.assertRaises(ValueError) as blocks_arg:
+            task.record_validation(self.repo, "t-main", "passed")
+        self.assertIn("stale downstream edge", str(blocks_arg.exception))
+        self.assertIn("a -> b", str(blocks_arg.exception))
+        # failed 不受限
+        st = task.record_validation(self.repo, "t-main", "failed",
+                                    evidence="not_run")
+        self.assertEqual(st["validation"]["status"], "failed")
 
     def test_validation_terminal_and_missing(self):
         self.start(task_id="t-term")
@@ -1620,6 +1696,79 @@ class TestDerivedHelpers(unittest.TestCase):
                          [{"id": "b1", "status": None, "gate": None}])
         self.assertEqual(task.block_results({}), [])
         self.assertEqual(task.block_results(None), [])
+
+    def test_latest_batch_by_block(self):
+        """latest_batch_by_block：每块取包含它的最大批次号（只算批次里
+        出现过的块）；形状异常容错跳过。"""
+        st = {"batches": [
+            {"batch": 1, "blocks": ["a", "b"]},
+            {"batch": 2, "blocks": ["b", "c"]},
+        ]}
+        self.assertEqual(task.latest_batch_by_block(st),
+                         {"a": 1, "b": 2, "c": 2})
+        # 无批次 / 空 / None → 空映射；非 dict 批次与缺批号容错跳过
+        self.assertEqual(task.latest_batch_by_block({"batches": []}), {})
+        self.assertEqual(task.latest_batch_by_block({}), {})
+        self.assertEqual(task.latest_batch_by_block(None), {})
+        self.assertEqual(task.latest_batch_by_block({"batches": [
+            "junk",
+            {"blocks": ["a"]},
+            {"batch": 1},
+            {"batch": 3, "blocks": ["junk-id", 42, "ok"]},
+        ]}), {"junk-id": 3, "ok": 3})
+
+    def test_stale_downstream(self):
+        """stale_downstream：按 (上游, 下游) 排序的去重边清单——上游在
+        下游最后一次交付之后又被修订过才入列。"""
+        def graph(st):
+            nodes = {
+                "a": [], "b": ["a"], "c": ["b"],
+                "x": [], "y": ["x"],
+            }
+            return {
+                "blocks": [{"id": uid, "depends_on": deps}
+                           for uid, deps in nodes.items()],
+                "batches": st,
+            }
+
+        # 无批次 / 无边图 → 空
+        self.assertEqual(task.stale_downstream(graph([])), [])
+        self.assertEqual(task.stale_downstream({"blocks": [], "batches": []}),
+                         [])
+        # 单批含上下游 → 批号相等 → 不 stale
+        self.assertEqual(
+            task.stale_downstream(
+                graph([{"batch": 1, "blocks": ["a", "b"]}])), [])
+        # 修复批只含上游 → stale 边 (a, b)
+        self.assertEqual(
+            task.stale_downstream(graph([
+                {"batch": 1, "blocks": ["a", "b"]},
+                {"batch": 2, "blocks": ["a"]}]),
+            ), [("a", "b")])
+        # 修复批同时含上下游 → 不 stale
+        self.assertEqual(
+            task.stale_downstream(graph([
+                {"batch": 1, "blocks": ["a", "b"]},
+                {"batch": 2, "blocks": ["a", "b"]}]),
+            ), [])
+        # 多级链 a→b→c：修复批只含 a → 只有 (a, b) 入列；含 a 与 b →
+        # (a, b) 与 (b, c) 都入列
+        self.assertEqual(
+            task.stale_downstream(graph([
+                {"batch": 1, "blocks": ["a", "b", "c"]},
+                {"batch": 2, "blocks": ["a"]}]),
+            ), [("a", "b")])
+        self.assertEqual(
+            task.stale_downstream(graph([
+                {"batch": 1, "blocks": ["a", "b", "c"]},
+                {"batch": 2, "blocks": ["a", "b"]}]),
+            ), [("b", "c")])
+        # 无关分支不受影响：修复批重交 a → 只有 (a, b) 入列，x→y 不动
+        self.assertEqual(
+            task.stale_downstream(graph([
+                {"batch": 1, "blocks": ["a", "b", "x", "y"]},
+                {"batch": 2, "blocks": ["a"]}]),
+            ), [("a", "b")])
 
     def test_ownership_scopes(self):
         st = {"blocks": [

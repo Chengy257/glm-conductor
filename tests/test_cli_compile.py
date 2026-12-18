@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.cli compile 命令测试（确定性 + 批次登记）。
+"""runtime.cli compile 命令测试（确定性 + 批次登记 + 冻结策略面）。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_cli_compile -v
 
 compile 对一个两节点 DAG 生成确定的 TypeScript 源码：两次编译字节
 一致（确定性红线在 CLI 面复验），节点 id 原样出现在生成源码中；编
-译成功即经 task.record_batch 登记批次，缺省输出路径的批次号递增，
-同一脚本路径不得复用。进程内调用 cli.main（同 tests/test_cli.py 的
-夹具风格，tests/support_v32.py 共享装置）；临时 git 仓库 + 临时账
-本；GLM_CONDUCTOR_HOME 注入临时目录；resolve_window 注入固定观测
-（零网络）。仅 Python 3.7 标准库。
+译成功即经 task.record_batch 登记批次，缺省策略下 restrictions 为四
+条禁止项、max_gate_attempts 为 5，冻结策略经 CLI 传到编译输出与生成
+源（max_gate_attempts 钳制落在生成源的门循环上界），而
+allow_real_execution 为假时带门块直接拒绝（退出码 2、零磁盘写入）。
+进程内调用 cli.main（同 tests/test_cli.py 的夹具风格）；临时 git 仓库
++ 临时账本；GLM_CONDUCTOR_HOME 注入临时目录；resolve_window 注入固
+定观测（零网络）。仅 Python 3.7 标准库。
 """
 
 import io
@@ -44,6 +46,19 @@ TWO_NODE_DAG = {"nodes": [
      "depends_on": ["impl-auth"], "ownership": ["docs/auth/**"]},
 ]}
 
+GATED_DAG = {"nodes": [
+    {"id": "impl-auth", "objective": "Implement auth",
+     "depends_on": [], "ownership": ["src/auth/**"],
+     "gate": ["npm", "test"]},
+]}
+
+DEFAULT_RESTRICTIONS = [
+    "Do not download anything.",
+    "Do not submit HPC jobs.",
+    "Do not push.",
+    "Do not merge branches.",
+]
+
 
 class CompileCase(unittest.TestCase):
     """每测试隔离的临时 git 仓库 + env 隔离 + cwd 钉扎 + 固定窗口。"""
@@ -55,10 +70,11 @@ class CompileCase(unittest.TestCase):
         subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
         home = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, home, True)
+        self.home = home
         env_patch = mock.patch.dict(os.environ, {
             "GLM_CONDUCTOR_HOME": home,
             "ZCODE_AGENTS_STATE": os.path.join(home, "agents-state.json"),
-        })
+       })
         env_patch.start()
         self.addCleanup(env_patch.stop)
         original_cwd = os.getcwd()
@@ -76,6 +92,12 @@ class CompileCase(unittest.TestCase):
         with redirect_stdout(buf):
             code = cli.main(list(args))
         return code, json.loads(buf.getvalue())
+
+    def write_user_config(self, payload):
+        """把用户级配置写进隔离的 GLM_CONDUCTOR_HOME（冻结策略面用）。"""
+        with open(os.path.join(self.home, "config.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump(payload, handle)
 
 
 class CompileDeterminismTest(CompileCase):
@@ -168,9 +190,10 @@ class CompileBatchRegistrationTest(CompileCase):
         self.assertTrue(p["out"].endswith("workflow-t-b-1.ts"))
         first = Path(self.repo, ".glm-conductor", "workflow-t-b-1.ts"
                      ).read_bytes()
-        # 第二批（新块 impl-c）写入 workflow-t-b-2.ts，第一批保持原样
+        # 第二批（新块 impl-c，无批外依赖）写入 workflow-t-b-2.ts，
+        # 第一批保持原样
         Path(self.repo, "more.json").write_text(json.dumps({"nodes": [
-            {"id": "impl-c", "objective": "C", "depends_on": ["impl-docs"],
+            {"id": "impl-c", "objective": "C", "depends_on": [],
              "ownership": ["src/c/**"]},
         ]}), encoding="utf-8")
         code, p = self.run_cli("compile", "more.json", "--task", "t-b",
@@ -197,7 +220,7 @@ class CompileBatchRegistrationTest(CompileCase):
                                "--out", out, "--repo", self.repo)
         self.assertEqual(code, 0, p)
         Path(self.repo, "more.json").write_text(json.dumps({"nodes": [
-            {"id": "impl-c", "objective": "C", "depends_on": ["impl-auth"],
+            {"id": "impl-c", "objective": "C", "depends_on": [],
              "ownership": ["src/c/**"]},
         ]}), encoding="utf-8")
         code, p = self.run_cli("compile", "more.json", "--task", "t-b",
@@ -208,6 +231,210 @@ class CompileBatchRegistrationTest(CompileCase):
         self.assertTrue(os.path.isfile(out))
         loaded = state.load_state(self.repo, "t-b")
         self.assertEqual([b["batch"] for b in loaded["batches"]], [1])
+
+
+class CompilePolicyTest(CompileCase):
+    """冻结策略面：restrictions 与 max_gate_attempts 从冻结 policy 传
+    到编译输出与生成源；allow_real_execution 为假 + 带门块 → 拒绝。"""
+
+    def test_compile_output_includes_restrictions_and_cap(self):
+        """缺省冻结策略 → 输出恰四条禁止项（固定顺序）与 cap 5。"""
+        Path(self.repo, "dag.json").write_text(
+            json.dumps(TWO_NODE_DAG), encoding="utf-8")
+        self.run_cli("start", "t-p", "goal", "--blocks", "dag.json",
+                     "--repo", self.repo)
+        code, p = self.run_cli("compile", "dag.json", "--task", "t-p",
+                               "--out", "out-p.ts", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["restrictions"], DEFAULT_RESTRICTIONS)
+        self.assertEqual(p["max_gate_attempts"], 5)
+        text = Path(self.repo, "out-p.ts").read_text(encoding="utf-8")
+        for item in DEFAULT_RESTRICTIONS:
+            self.assertIn("- %s" % item, text)
+        self.assertIn("Policy restrictions", text)
+
+    def test_compile_passes_policy_cap_to_compiler(self):
+        """用户配置 max_gate_attempts=2 → 冻结后传给编译器，钳制落进
+        生成源的门循环上界与输出键。"""
+        self.write_user_config({"max_gate_attempts": 2})
+        Path(self.repo, "dag.json").write_text(
+            json.dumps(GATED_DAG), encoding="utf-8")
+        self.run_cli("start", "t-cap", "goal", "--blocks", "dag.json",
+                     "--repo", self.repo)
+        code, p = self.run_cli("compile", "dag.json", "--task", "t-cap",
+                               "--out", "out-cap.ts", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["max_gate_attempts"], 2)
+        text = Path(self.repo, "out-cap.ts").read_text(encoding="utf-8")
+        self.assertIn("attempt_impl_2dauth <= 2", text)
+
+    def test_compile_refuses_gated_blocks_when_real_execution_off(self):
+        """allow_real_execution 为假 + 本批带门块 → 退出码 2（点名块），
+        零磁盘写入（无脚本、无批次登记）。"""
+        self.write_user_config({"allow_real_execution": False})
+        Path(self.repo, "dag.json").write_text(
+            json.dumps(GATED_DAG), encoding="utf-8")
+        self.run_cli("start", "t-off", "goal", "--blocks", "dag.json",
+                     "--repo", self.repo)
+        out = str(Path(self.repo, "out-off.ts"))
+        code, p = self.run_cli("compile", "dag.json", "--task", "t-off",
+                               "--out", out, "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("allow_real_execution is false", p["error"])
+        self.assertIn("impl-auth", p["error"])
+        self.assertFalse(os.path.isfile(out))
+        loaded = state.load_state(self.repo, "t-off")
+        self.assertEqual(loaded["batches"], [])
+
+    def test_compile_non_gated_ok_when_real_execution_off(self):
+        """allow_real_execution 为假但本批无带门块 → 正常编译，输出带
+        真实执行禁令的 restrictions。"""
+        self.write_user_config({"allow_real_execution": False})
+        Path(self.repo, "dag.json").write_text(
+            json.dumps(TWO_NODE_DAG), encoding="utf-8")
+        self.run_cli("start", "t-off2", "goal", "--blocks", "dag.json",
+                     "--repo", self.repo)
+        code, p = self.run_cli("compile", "dag.json", "--task", "t-off2",
+                               "--out", "out-off2.ts", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertIn(
+            "Do not run commands or tests: real execution is not "
+            "authorized by the project policy.", p["restrictions"])
+        text = Path(self.repo, "out-off2.ts").read_text(encoding="utf-8")
+        self.assertIn("Do not run commands or tests: real execution is "
+                      "not authorized by the project policy.", text)
+
+
+class CrossBatchDependencyTest(CompileCase):
+    """跨批依赖的剪枝面（B10）：剪枝以既有成功事实为前提；被剪依赖
+    的来源批号落 depends_on_batches；输出带 stale_downstream 提示。"""
+
+    def _first_batch_delivered(self, task_id, status="complete",
+                               gate="passed", finish=True):
+        """批 1（impl-auth 单节点）编译、交付并登记结果，返回批 2 块文
+        件名。finish=True 时顺带 finish cancel（释放写者守卫，供同一仓
+        库里的下一个任务使用）；要继续用同一任务（如成功剪枝用例）传
+        finish=False。"""
+        first = Path(self.repo, "first.json")
+        first.write_text(
+            json.dumps({"nodes": [TWO_NODE_DAG["nodes"][0]]}),
+            encoding="utf-8")
+        self.run_cli("start", task_id, "goal", "--blocks", "first.json",
+                     "--repo", self.repo)
+        self.run_cli("compile", "first.json", "--task", task_id,
+                     "--repo", self.repo)
+        self.run_cli("reserve", task_id, "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", task_id, "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        rb = Path(self.repo, "rb1.json")
+        rb.write_text(json.dumps(
+            {"impl-auth": {"status": status, "gate": gate}}),
+            encoding="utf-8")
+        code, p = self.run_cli(
+            "result", task_id, "--batch", "1", "--run", "run-1",
+            "--state", "completed", "--source", "host_observed",
+            "--blocks", "rb1.json", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        if finish:
+            # 收尾：释放本任务持有的写者守卫（同一仓库同时只有一个任
+            # 务持预约），避免影响同一仓库里的下一个任务
+            code, p = self.run_cli("finish", task_id, "cancel",
+                                   "--repo", self.repo)
+            self.assertEqual(code, 0, p)
+        second = Path(self.repo, "second.json")
+        second.write_text(
+            json.dumps({"nodes": [TWO_NODE_DAG["nodes"][1]]}),
+            encoding="utf-8")
+        return "second.json"
+
+    def test_compile_cross_batch_dependency_success_prunes(self):
+        """依赖块已成功交付 → 批 2 剪掉跨批依赖并通过；depends_on_batches
+        记录来源批号，生成源不含被剪块。"""
+        second = self._first_batch_delivered("t-dep", finish=False)
+        code, p = self.run_cli("compile", second, "--task", "t-dep",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["depends_on_batches"], [1])
+        self.assertEqual(p["stale_downstream"], [])
+        self.assertEqual(p["nodes"], 1)
+        self.assertEqual(p["blocks"], ["impl-docs"])
+        text = Path(self.repo, p["out"]).read_text(encoding="utf-8")
+        self.assertIn('allResults["impl-docs"]', text)
+        self.assertNotIn('allResults["impl-auth"]', text)
+        loaded = state.load_state(self.repo, "t-dep")
+        self.assertEqual(loaded["batches"][1]["depends_on_batches"], [1])
+
+    def test_compile_cross_batch_dependency_refused_without_success(self):
+        """从未交付 / failed / partial → 退出码 2，点名本块、依赖块与
+        其当前结果。"""
+        second = Path(self.repo, "second.json")
+        second.write_text(
+            json.dumps({"nodes": [TWO_NODE_DAG["nodes"][1]]}),
+            encoding="utf-8")
+        # a) 从未交付：批 1 只登记未运行
+        first = Path(self.repo, "first.json")
+        first.write_text(
+            json.dumps({"nodes": [TWO_NODE_DAG["nodes"][0]]}),
+            encoding="utf-8")
+        self.run_cli("start", "t-r1", "goal", "--blocks", "first.json",
+                     "--repo", self.repo)
+        self.run_cli("compile", "first.json", "--task", "t-r1",
+                     "--repo", self.repo)
+        code, p = self.run_cli("compile", "second.json", "--task", "t-r1",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("impl-docs", p["error"])
+        self.assertIn("impl-auth", p["error"])
+        self.assertIn("status=None gate=None", p["error"])
+        # b) failed 交付
+        second = self._first_batch_delivered("t-r2", status="failed",
+                                             gate="failed")
+        code, p = self.run_cli("compile", second, "--task", "t-r2",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("status=failed gate=failed", p["error"])
+        # c) partial 交付
+        second = self._first_batch_delivered("t-r3", status="partial",
+                                             gate="failed")
+        code, p = self.run_cli("compile", second, "--task", "t-r3",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("status=partial gate=failed", p["error"])
+
+    def test_compile_output_includes_stale_downstream(self):
+        """compile 输出带 stale_downstream（只是提示）：批 1 两块交付成
+        功后批 2 只重交上游 impl-auth。"""
+        dag = Path(self.repo, "dag.json")
+        dag.write_text(json.dumps(TWO_NODE_DAG), encoding="utf-8")
+        self.run_cli("start", "t-stale", "goal", "--blocks", "dag.json",
+                     "--repo", self.repo)
+        self.run_cli("compile", "dag.json", "--task", "t-stale",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-stale", "--batch", "1",
+                     "--repo", self.repo)
+        self.run_cli("launch", "t-stale", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        rb = Path(self.repo, "rb-dag.json")
+        rb.write_text(json.dumps({
+            "impl-auth": {"status": "complete", "gate": "passed"},
+            "impl-docs": {"status": "complete", "gate": "passed"}}),
+            encoding="utf-8")
+        code, p = self.run_cli(
+            "result", "t-stale", "--batch", "1", "--run", "run-1",
+            "--state", "completed", "--source", "host_observed",
+            "--blocks", "rb-dag.json", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        upstream = Path(self.repo, "upstream.json")
+        upstream.write_text(
+            json.dumps({"nodes": [TWO_NODE_DAG["nodes"][0]]}),
+            encoding="utf-8")
+        code, p = self.run_cli("compile", "upstream.json", "--task",
+                               "t-stale", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["stale_downstream"], ["impl-auth -> impl-docs"])
+        # 只是提示：批次照常登记
+        loaded = state.load_state(self.repo, "t-stale")
+        self.assertEqual([b["batch"] for b in loaded["batches"]], [1, 2])
 
 
 if __name__ == "__main__":

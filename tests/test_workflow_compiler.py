@@ -1,35 +1,37 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.workflow（v3.0 编译器 2.0）单元测试（P2-I）。
+"""runtime.workflow（v3.2 编译器 3）单元测试。
 
 运行：
-    cd <repo_root> && python3 -X utf8 -m unittest tests.test_workflow_compiler -v
+    cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_workflow_compiler -v
 
-覆盖（P2-I §4 最低集 + 补充）：
+覆盖：
     - compiler.compile_workflow：同输入两次编译字节全等（确定性红线，
       含输入顺序无关的更强形态）；阶段名用用户的语言——显式 label、
-      缺省取 objective 折叠空白后前 40 字符、多块 " / " 连接、同名
-      阶段追加 " (n)"；每块恰一个 const worker_<id> = agent(...)
-      声明，ask 位于 Promise.all 内且 .then 回调含 report(result)；
-      含 "-" 的 id 生成无歧义编码变量名（- → _2d，a-b 与 a_b 不冲突）；
-      有门的块——world.run 命令名字面量
-      + 参数数组 + for (let attempt_<id> = 1; ...) 循环 + 重试提问
-      复用 worker_<id>；门循环位于该阶段 Promise.all 之后且两门按
-      id 升序先后出现；终段 artifact.markdown("report", ...) 含
-      primary: true 与聚合 return；空 DAG：零 phase / report /
-      artifact 调用；门安全校验（空白 / 元字符 / shell 解释器名，
-      .exe/.cmd/.bat/.com 后缀剥除后同判）与
-      max_attempts 非法值 → WorkflowCompileError；生成源禁词扫描
-      （Date.now / Math.random / permit / lease / receipt，大小写
-      不敏感）；注释边界卫生（非法 id 格式编译期拒绝 + hostile label
-      折叠 + 代码位转义 + _ts_ident 无歧义编码单测）；
-    - persona：v3 人设锚点（含门重试纪律、零 "routing decisions"）与
-      禁词；build_ask 含 gate 小节（声明与未声明两种）；build_retry_ask
+      缕述 objective 折叠空白后前 40 字符、多块 " / " 连接、同名阶段
+      追加 " (n)"；两层结果契约——WorkerResult（恰六字段）与
+      NodeResult（恰八字段）两个接口逐行出现，三个联合类型常量的取值；
+      依赖成功门只对有批内依赖的块生成（status 与 gate 两个条件都在，
+      gaps 逐条记每个不满足的上游），无依赖块不生成；gate 四分支的
+      生成代码（通过记序号 / 耗尽 / world.run 抛出 / 无门
+      not_applicable）；worker ask 抛出的兜底；成员兜底 catch；每阶段
+      Promise.all 成员为异步箭头函数；重试复用同一个 worker 且覆盖六
+      个自述字段；终段 gate 行与聚合 return；空 DAG：零 phase / report
+      / artifact 调用；max_gate_attempts 的钳制与非法值拒绝；
+      restrictions 的追加与形状校验；门安全校验（空白 / 元字符 /
+      shell 解释器名，后缀剥除后同判）与 max_attempts 非法值 →
+      WorkflowCompileError；生成源禁词扫描（Date.now / Math.random /
+      permit / lease / receipt，大小写不敏感）；注释边界卫生（非法 id
+      编译期拒绝 + hostile label 折叠 + 代码位转义 + _ts_ident 无歧义
+      编码单测）；
+    - persona：v3 人设锚点与禁词；build_ask 的 WorkerResult 六字段
+      契约、「gate 由工作流在你返回之后运行、你不报告 gate、返回前
+      自己跑完 local_check」声明与 restrictions 追加；build_retry_ask
       返回三键且含节点 id 与命令全文；
     - 导入冒烟：runtime.workflow 及两个子模块可独立导入，包级重导出
       与子模块同源。
 
-全部离线：生成源只做静态断言、绝不执行。
+全部离线：生成源只做断言、绝不执行。
 """
 
 import json
@@ -95,10 +97,15 @@ def compile_sample():
     return compiler.compile_workflow(sample_nodes(), TASK_CONTEXT)
 
 
+def compile_sample_with_cap(cap):
+    """带编译上限的样例 DAG 编译产物（钳制测试用）。"""
+    return compiler.compile_workflow(sample_nodes(), TASK_CONTEXT,
+                                     max_gate_attempts=cap)
+
+
 # —— compiler：确定性 ——
 
 class CompileDeterminismTest(unittest.TestCase):
-    """确定性红线：同输入两次编译字节全等；无时间戳 / 随机 / 禁词面。"""
 
     def test_double_compile_byte_identical(self):
         first = compile_sample()
@@ -113,6 +120,18 @@ class CompileDeterminismTest(unittest.TestCase):
             list(reversed(sample_nodes())), TASK_CONTEXT)
         self.assertEqual(ordered, shuffled)
 
+    def test_deterministic_with_cap_and_restrictions(self):
+        # 带 max_gate_attempts 与 restrictions 的两次编译也逐字节相同
+        context = dict(TASK_CONTEXT)
+        context["restrictions"] = ["Do not push.",
+                                   "Do not download anything."]
+        first = compiler.compile_workflow(sample_nodes(), context,
+                                          max_gate_attempts=2)
+        second = compiler.compile_workflow(sample_nodes(), context,
+                                           max_gate_attempts=2)
+        self.assertEqual(first, second)
+        self.assertEqual(first.encode("utf-8"), second.encode("utf-8"))
+
     def test_no_timestamp_or_random_surface(self):
         # 确定性声明注释锚定；禁词扫描只作用于代码面（非注释行）
         source = compile_sample()
@@ -125,7 +144,7 @@ class CompileDeterminismTest(unittest.TestCase):
             self.assertNotIn(banned, code_surface)
 
     def test_forbidden_tokens_case_insensitive(self):
-        # P2-I §4：生成源不含 Date.now / Math.random / permit / lease /
+        # 生成源不含 Date.now / Math.random / permit / lease /
         # receipt（大小写不敏感，全文含注释）
         source = compile_sample().lower()
         for banned in ("date.now", "math.random") + FORBIDDEN_SOURCE_TOKENS:
@@ -151,7 +170,7 @@ class CompileStageLabelTest(unittest.TestCase):
 
     def test_default_label_folds_whitespace_then_truncates_40(self):
         # 折叠先于截断：objective 含换行 / 制表 / 多空白 → 单空格折叠后
-        # 取前 40 字符（第 40 个字符恰为 "t" 后的空格）
+        # 取前 40 字符
         node = work_unit.new_node(
             "impl-fold", "a  b\n\tc   d  e f g h i j k l m n o p q r s t "
             "u v w x y z",
@@ -180,15 +199,71 @@ class CompileStageLabelTest(unittest.TestCase):
         self.assertIn("// == Stage 2: impl-tests ==", source)
 
 
+# —— compiler：两层结果契约 ——
+
+class CompileResultContractTest(unittest.TestCase):
+    """两层结果契约：WorkerResult（恰六字段）与 NodeResult（恰八字段）
+    两个接口逐行出现；三个联合类型常量是生成源文本的单一出处。"""
+
+    def test_worker_result_interface_six_fields(self):
+        source = compile_sample()
+        for line in ("interface WorkerResult {",
+                     "  node_id: string;",
+                     '  status: %s;' % compiler.WORKER_STATUS_UNION,
+                     "  changes: string[];",
+                     "  local_checks: string[];",
+                     "  reassessment: string;",
+                     "  gaps: string[];"):
+            self.assertIn(line, source)
+
+    def test_node_result_interface_eight_fields(self):
+        source = compile_sample()
+        for line in ("interface NodeResult {",
+                     "  node_id: string;",
+                     '  status: %s;' % compiler.STATUS_UNION,
+                     '  gate: %s;' % compiler.GATE_UNION,
+                     "  gate_attempts: number;",
+                     "  changes: string[];",
+                     "  local_checks: string[];",
+                     "  reassessment: string;",
+                     "  gaps: string[];"):
+            self.assertIn(line, source)
+
+    def test_union_constants_values(self):
+        self.assertEqual(
+            compiler.STATUS_UNION,
+            '"complete" | "partial" | "blocked" | "failed" | '
+            '"skipped_dependency"')
+        self.assertEqual(
+            compiler.WORKER_STATUS_UNION,
+            '"complete" | "partial" | "blocked"')
+        self.assertEqual(
+            compiler.GATE_UNION,
+            '"passed" | "failed" | "error" | "not_applicable"')
+        self.assertEqual(compiler.NODE_RESULT_FIELDS,
+                         ("node_id", "status", "gate", "gate_attempts",
+                          "changes", "local_checks", "reassessment", "gaps"))
+        self.assertEqual(compiler.WORKER_RESULT_FIELDS,
+                         ("node_id", "status", "changes", "local_checks",
+                          "reassessment", "gaps"))
+
+    def test_asks_use_worker_result_generic(self):
+        # ask 泛型是 WorkerResult（worker 不报告 gate）；NodeResult 只
+        # 出现在脚本合成的结果对象上；样例：三块各一次首问 + 两个带门
+        # 块各一次重试
+        source = compile_sample()
+        self.assertEqual(source.count(".ask<WorkerResult>("), 5)
+        self.assertEqual(source.count(".ask<NodeResult>("), 0)
+
+
 # —— compiler：生成源结构 ——
 
 class CompileStructureTest(unittest.TestCase):
-    """每块恰一个 agent 声明；ask 在 Promise.all 内；.then 含 report；
-    含 "-" 的 id 生成合法变量名；persona 内嵌；零 CJK 脚手架。"""
+    """每块恰一个 agent 声明；阶段成员是异步箭头函数；ask 在
+    Promise.all 内且写入结果映射后 report；含 "-" 的 id 生成合法变量名；
+    persona 内嵌；零 CJK 脚手架。"""
 
     def test_one_agent_declaration_per_block(self):
-        # 每块恰一个 const worker_<id> = agent("node-<id>", persona) 声明
-        #（变量名经 compiler._ts_ident 无歧义编码）
         source = compile_sample()
         self.assertEqual(source.count('= agent("node-'),
                          len(SAMPLE_NODE_IDS))
@@ -197,31 +272,41 @@ class CompileStructureTest(unittest.TestCase):
                           % (compiler._ts_ident("worker", node_id),
                              node_id), source)
 
+    def test_async_arrow_members_with_catch_all(self):
+        # 每个阶段成员是异步箭头函数；每块恰一个成员兜底 catch（兄弟块
+        # 不受影响），ask 兜底与门 catch 另计
+        source = compile_sample()
+        self.assertEqual(source.count("(async (): Promise<void> => {"),
+                         len(SAMPLE_NODE_IDS))
+        # 3 首问兜底 + 3 成员兜底 + 2 门 error 分支 = 8
+        self.assertEqual(source.count("} catch (error) {"), 8)
+        self.assertEqual(
+            source.count("// Any other failure inside this member is "
+                         "caught here so sibling members are unaffected"),
+            len(SAMPLE_NODE_IDS))
+
     def test_ask_inside_promise_all_with_report(self):
-        # ask 位于 await Promise.all([ ... ]) 内，.then 回调含
-        # report(result)；每块恰一次
         source = compile_sample()
         starts = [m for m in range(len(source))
                   if source.startswith("await Promise.all([", m)]
-        ends = [source.index("]);", start) for start in starts]
+        # 终点用行首的 "\n]);"（成员内的 report(allResults[...]); 也会
+        # 含 "]);" 子串，不能做终点锚）
+        ends = [source.index("\n]);", start) for start in starts]
         body = "\n".join(source[s:e] for s, e in zip(starts, ends))
         for node_id in SAMPLE_NODE_IDS:
-            self.assertIn("%s.ask<NodeResult>("
+            self.assertIn("%s.ask<WorkerResult>("
                           % compiler._ts_ident("worker", node_id), body)
-            self.assertIn('allResults["%s"] = result; report(result); })'
-                          % node_id, body)
-        self.assertEqual(body.count(".ask<NodeResult>("),
-                         len(SAMPLE_NODE_IDS))
+            self.assertIn('report(allResults["%s"]);' % node_id, body)
+        # 三块各一次首问 + 两个带门块各一次重试，都在 Promise.all 成员内
+        self.assertEqual(body.count(".ask<WorkerResult>("), 5)
 
     def test_hyphen_ids_yield_unambiguous_identifiers(self):
-        # 含 "-" 的节点 id：变量名经 _ts_ident 无歧义编码（- → _2d），
-        # 且与同字符集的其它 id 派生名不冲突
         source = compile_sample()
         self.assertIn("const worker_impl_2dauth = agent(", source)
         self.assertIn("for (let attempt_impl_2dauth = 1; "
                       "attempt_impl_2dauth <= 3; attempt_impl_2dauth++) {",
                       source)
-        self.assertIn("const gate_impl_2dauth = await world.run(", source)
+        self.assertIn("gate_impl_2dauth = await world.run(", source)
         self.assertIn("const worker_impl_2ddocs = agent(", source)
         self.assertIn("const worker_impl_2dtests = agent(", source)
 
@@ -233,8 +318,6 @@ class CompileStructureTest(unittest.TestCase):
         self.assertIn(embedded, source)
 
     def test_compiled_artifact_zero_cjk_scaffold(self):
-        # 编译产物脚手架零非 ASCII：英文夹具的每个字符都必须是 ASCII
-        # （节点内容原样保留，不受此约束）
         english_nodes = [
             work_unit.new_node("impl-auth", "implement auth signature",
                                ownership=("src/auth/**",)),
@@ -251,11 +334,89 @@ class CompileStructureTest(unittest.TestCase):
                             "non-ascii char: %r" % ch)
 
 
+# —— compiler：依赖成功门 ——
+
+class CompileDependencyGateTest(unittest.TestCase):
+    """依赖成功门：只对有批内 depends_on 的块生成；status 与 gate 两个
+    条件都在；gaps 逐条记每个不满足的上游；skipped_dependency 结果不
+    创建 agent、不发 ask；无依赖块不生成这段判定。"""
+
+    def test_dependency_gate_only_for_blocks_with_in_batch_deps(self):
+        source = compile_sample()
+        self.assertIn(compiler._ts_ident("skippedDeps", "impl-tests"),
+                      source)
+        self.assertNotIn(compiler._ts_ident("skippedDeps", "impl-auth"),
+                         source)
+        self.assertNotIn(compiler._ts_ident("skippedDeps", "impl-docs"),
+                         source)
+
+    def test_dependency_gate_conditions_and_gaps(self):
+        source = compile_sample()
+        dep = 'allResults["impl-auth"]'
+        self.assertIn('if (%s.status !== "complete" || (%s.gate !== '
+                      '"passed" && %s.gate !== "not_applicable")) {'
+                      % (dep, dep, dep), source)
+        self.assertIn('skippedDeps_impl_2dtests.push("skipped: impl-auth '
+                      'status=" + allResults["impl-auth"].status + '
+                      '" gate=" + allResults["impl-auth"].gate);', source)
+        self.assertIn('const skipped_impl_2dtests: NodeResult = { '
+                      'node_id: "impl-tests", status: '
+                      '"skipped_dependency", gate: "not_applicable", '
+                      'gate_attempts: 0, changes: [], local_checks: [], '
+                      'reassessment: "", gaps: skippedDeps_impl_2dtests };',
+                      source)
+        tail = source[source.index("skippedDeps_impl_2dtests.push("):]
+        report_at = tail.index('report(skipped_impl_2dtests);')
+        agent_at = tail.index('const worker_impl_2dtests = agent(')
+        self.assertLess(report_at, agent_at)
+
+    def test_dependency_gate_comment_mentions_stage_order(self):
+        source = compile_sample()
+        self.assertIn(compiler.DEPENDENCY_GATE_COMMENT, source)
+        self.assertIn("upstream stages finish before this stage", source)
+
+    def test_multiple_dependencies_each_get_a_gap_line(self):
+        nodes = [
+            work_unit.new_node("impl-base", "改动基座",
+                               ownership=("src/base/**",)),
+            work_unit.new_node("impl-base2", "改动基座二",
+                               ownership=("src/base2/**",)),
+            work_unit.new_node("impl-join", "汇合块",
+                               depends_on=("impl-base", "impl-base2"),
+                               ownership=("src/join/**",)),
+        ]
+        source = compiler.compile_workflow(nodes, TASK_CONTEXT)
+        ident = compiler._ts_ident("skippedDeps", "impl-join")
+        self.assertIn('%s.push("skipped: impl-base status=" '
+                      '+ allResults["impl-base"].status + " gate=" '
+                      '+ allResults["impl-base"].gate);' % ident, source)
+        self.assertIn('%s.push("skipped: impl-base2 status=" '
+                      '+ allResults["impl-base2"].status + " gate=" '
+                      '+ allResults["impl-base2"].gate);' % ident, source)
+
+    def test_transitive_propagation_shape(self):
+        # 传递依赖由后续阶段的同一判定传播：B 依赖 A、C 依赖 B——B 与 C
+        # 各自生成同一判定（运行时 B skipped 后 C 的判定同样不满足）
+        nodes = [
+            work_unit.new_node("impl-a", "改动 A", ownership=("src/a/**",)),
+            work_unit.new_node("impl-b", "改动 B",
+                               depends_on=("impl-a",),
+                               ownership=("src/b/**",)),
+            work_unit.new_node("impl-c", "改动 C",
+                               depends_on=("impl-b",),
+                               ownership=("src/c/**",)),
+        ]
+        source = compiler.compile_workflow(nodes, TASK_CONTEXT)
+        self.assertIn(compiler._ts_ident("skippedDeps", "impl-b"), source)
+        self.assertIn(compiler._ts_ident("skippedDeps", "impl-c"), source)
+
+
 # —— compiler：门生成 ——
 
 class CompileGateTest(unittest.TestCase):
     """有门的块：world.run 命令名字面量 + 参数数组 + 有界 for 循环 +
-    重试提问复用同一个 worker；门位于该阶段 Promise.all 之后。"""
+    try / catch；门循环在成员体内、首问之后；重试复用同一个 worker 并
+    覆盖六个自述字段；四个分支各有生成代码。"""
 
     def test_world_run_literal_command_and_args(self):
         source = compile_sample()
@@ -265,49 +426,84 @@ class CompileGateTest(unittest.TestCase):
                       "{ output: { tail: 16384 } });", source)
 
     def test_gate_loop_bounded_with_default_attempts(self):
-        # impl-tests 的门未声明 max_attempts → 缺省 2
+        # impl-tests 的门未声明 max_attempts → 缺省 5
         source = compile_sample()
         self.assertIn("for (let attempt_impl_2dtests = 1; "
-                      "attempt_impl_2dtests <= 2; attempt_impl_2dtests++) {",
+                      "attempt_impl_2dtests <= 5; attempt_impl_2dtests++) {",
                       source)
         self.assertIn("for (let attempt_impl_2dauth = 1; "
                       "attempt_impl_2dauth <= 3; attempt_impl_2dauth++) {",
                       source)
 
-    def test_retry_ask_reuses_same_worker(self):
-        # 重试提问复用 worker_<id>，输出尾部经 stdout/stderr slice 拼接
+    def test_gate_pass_branch_records_ordinal(self):
         source = compile_sample()
-        self.assertIn("await worker_impl_2dauth.ask<NodeResult>(", source)
+        self.assertIn('if (gate_impl_2dauth.exitCode === 0) {', source)
+        self.assertIn('allResults["impl-auth"].gate = "passed";', source)
+        self.assertIn('allResults["impl-auth"].gate_attempts = '
+                      'attempt_impl_2dauth;', source)
+
+    def test_gate_exhaust_branch_records_limit_and_failure(self):
+        source = compile_sample()
+        self.assertIn('if (attempt_impl_2dauth === 3) {', source)
+        self.assertIn('allResults["impl-auth"].gate = "failed";', source)
+        self.assertIn('allResults["impl-auth"].status = "failed";', source)
+        self.assertIn('allResults["impl-auth"].gate_attempts = 3;', source)
+        self.assertIn('gateFailures.push("impl-auth: exit code " '
+                      '+ gate_impl_2dauth.exitCode);', source)
+        self.assertIn('gateFailures.push("impl-tests: exit code " '
+                      '+ gate_impl_2dtests.exitCode);', source)
+
+    def test_gate_throw_branch_records_error(self):
+        source = compile_sample()
+        self.assertIn('let gate_impl_2dauth;', source)
+        self.assertIn('allResults["impl-auth"].gate = "error";', source)
+        self.assertIn('allResults["impl-auth"].status = "failed";', source)
+        self.assertIn('gateFailures.push("impl-auth: gate error: " '
+                      '+ String(error));', source)
+        # world.run 的窄 try：gate error 分支的 catch 在 world.run 之后、
+        # 重试提问之前（重试提问的异常归成员兜底 catch，不误记为门错误）
+        run_at = source.index('gate_impl_2dauth = await world.run(')
+        gate_catch = source.index("        } catch (error) {", run_at)
+        retry_at = source.index(
+            'const retry_impl_2dauth = await '
+            'worker_impl_2dauth.ask<WorkerResult>(', run_at)
+        self.assertLess(run_at, gate_catch)
+        self.assertLess(gate_catch, retry_at)
+
+    def test_no_gate_block_writes_not_applicable(self):
+        source = compile_sample()
+        self.assertIn('allResults["impl-docs"] = { node_id: '
+                      'result_impl_2ddocs.node_id, status: '
+                      'result_impl_2ddocs.status, gate: "not_applicable", '
+                      'gate_attempts: 0, changes: result_impl_2ddocs.changes'
+                      ', local_checks: result_impl_2ddocs.local_checks, '
+                      'reassessment: result_impl_2ddocs.reassessment, '
+                      'gaps: result_impl_2ddocs.gaps };', source)
+        self.assertNotIn("attempt_impl_2ddocs", source)
+
+    def test_retry_ask_reuses_same_worker_and_overwrites_six_fields(self):
+        source = compile_sample()
+        self.assertIn("await worker_impl_2dauth.ask<WorkerResult>(", source)
         self.assertIn("gate_impl_2dauth.stdout.slice(-2000)", source)
         self.assertIn("gate_impl_2dauth.stderr.slice(-4000)", source)
-        self.assertIn('allResults["impl-auth"] = retry_impl_2dauth;',
-                      source)
-        self.assertIn("report(retry_impl_2dauth);", source)
-        # 重试前缀点名节点 id 与门的命令全文
+        for field in ("node_id", "status", "changes", "local_checks",
+                      "reassessment", "gaps"):
+            self.assertIn('allResults["impl-auth"].%s = '
+                          'retry_impl_2dauth.%s;' % (field, field), source)
+        self.assertIn('report(allResults["impl-auth"]);', source)
         self.assertIn("Gate retry", source)
         self.assertIn("gate command: npm test", source)
 
-    def test_gate_failures_push_shape(self):
-        source = compile_sample()
-        self.assertIn('gateFailures.push("impl-auth: exit code " '
-                      "+ gate_impl_2dauth.exitCode);", source)
-        self.assertIn('gateFailures.push("impl-tests: exit code " '
-                      "+ gate_impl_2dtests.exitCode);", source)
-
-    def test_gate_after_promise_all_in_stage(self):
-        # 门循环位于该阶段的 Promise.all 之后
+    def test_gate_inside_member_after_ask(self):
         source = compile_sample()
         join_at = source.index("await Promise.all([")
+        ask_at = source.index('result_impl_2dauth = await '
+                              'worker_impl_2dauth.ask<WorkerResult>(')
         gate_at = source.index("// Gate for node impl-auth:")
-        self.assertLess(join_at, gate_at)
-        # 且下一阶段的 phase 在本阶段门循环之后
-        stage2_phase = source.index('phase("补齐认证模块的回归测试")')
-        gate_end = source.index("}",
-                                source.index("report(retry_impl_2dauth);"))
-        self.assertLess(gate_end, stage2_phase)
+        self.assertLess(join_at, ask_at)
+        self.assertLess(ask_at, gate_at)
 
     def test_two_gates_ascending_id_order(self):
-        # 两个带门的块在同一阶段：门循环按 id 升序先后出现
         nodes = [
             work_unit.new_node("impl-a", "改动 A",
                                ownership=("src/a/**",),
@@ -324,11 +520,135 @@ class CompileGateTest(unittest.TestCase):
         self.assertLess(join_at, gate_a)
 
 
+# —— compiler：worker ask 兜底 ——
+
+class CompileWorkerAskFallbackTest(unittest.TestCase):
+    """worker ask 抛出 / 被拒（含结果校验失败）→ failed 结果兜底并跳过
+    门；成员兜底 catch 覆盖其余一切异常。"""
+
+    def test_ask_throw_fallback_shape(self):
+        source = compile_sample()
+        self.assertIn('const failed_impl_2dauth: NodeResult = { node_id: '
+                      '"impl-auth", status: "failed", gate: '
+                      '"not_applicable", gate_attempts: 0, changes: [], '
+                      'local_checks: [], reassessment: "", gaps: '
+                      '["worker failed: " + String(error)] };', source)
+        self.assertIn('allResults["impl-auth"] = failed_impl_2dauth;',
+                      source)
+        self.assertIn("report(failed_impl_2dauth);", source)
+
+    def test_fallback_skips_gate_loop(self):
+        source = compile_sample()
+        ask_catch = source.index("      } catch (error) {")
+        gate_comment = source.index("// Gate for node impl-auth:")
+        between = source[ask_catch:gate_comment]
+        self.assertIn("return;", between)
+        self.assertIn('allResults["impl-auth"] = failed_impl_2dauth;',
+                      between)
+
+    def test_member_catch_all_fallback(self):
+        source = compile_sample()
+        self.assertIn(compiler.MEMBER_CATCH_COMMENT, source)
+        after = source[source.index(compiler.MEMBER_CATCH_COMMENT):]
+        self.assertIn('allResults["impl-auth"] = failed_impl_2dauth;',
+                      after)
+
+    def test_no_gate_block_has_two_catch_pairs(self):
+        source = compile_sample()
+        member = source[source.index("// Node impl-docs (actor label"):]
+        member = member[:member.index("// == Stage 2")]
+        self.assertEqual(member.count("} catch (error) {"), 2)
+
+
+# —— compiler：max_gate_attempts 钳制 ——
+
+class CompileMaxGateAttemptsTest(unittest.TestCase):
+    """max_gate_attempts：块显式值优先但不超过编译上限；非法值拒绝。"""
+
+    def test_block_explicit_3_cap_2_clamps_to_2(self):
+        source = compile_sample_with_cap(2)
+        self.assertIn("attempt_impl_2dauth <= 2", source)
+        self.assertIn("attempt_impl_2dtests <= 2", source)
+
+    def test_block_explicit_3_cap_5_keeps_3(self):
+        source = compile_sample_with_cap(5)
+        self.assertIn("attempt_impl_2dauth <= 3", source)
+        self.assertIn("attempt_impl_2dtests <= 5", source)
+
+    def test_cap_none_keeps_block_values(self):
+        source = compile_sample_with_cap(None)
+        self.assertIn("attempt_impl_2dauth <= 3", source)
+        self.assertIn("attempt_impl_2dtests <= 5", source)
+
+    def test_cap_invalid_values_rejected(self):
+        for value in (0, 6, True, "3", 2.5):
+            with self.assertRaises(compiler.WorkflowCompileError):
+                compiler.compile_workflow(sample_nodes(), TASK_CONTEXT,
+                                          max_gate_attempts=value)
+        # 边界值 1 与 5 合法
+        for value in (1, 5):
+            compiler.compile_workflow(sample_nodes(), TASK_CONTEXT,
+                                      max_gate_attempts=value)
+
+    def test_cap_boundary_values_compile(self):
+        # cap=5：impl-auth 显式 3 → min(3, 5) = 3；impl-tests 缺省 5 → 5
+        source = compile_sample_with_cap(5)
+        self.assertIn("attempt_impl_2dauth <= 3", source)
+        self.assertIn("attempt_impl_2dtests <= 5", source)
+        # cap=1：两块都钳到 1
+        source = compile_sample_with_cap(1)
+        self.assertIn("attempt_impl_2dauth <= 1", source)
+        self.assertIn("attempt_impl_2dtests <= 1", source)
+
+
+# —— compiler：restrictions ——
+
+class CompileRestrictionsTest(unittest.TestCase):
+    """task_context["restrictions"]：逐条出现在每块 ask 文本末尾；形状
+    不对 → WorkflowCompileError；缺省（键缺失 / 空列表）不加这一段。"""
+
+    def test_restrictions_appended_to_every_ask(self):
+        context = dict(TASK_CONTEXT)
+        context["restrictions"] = ["Do not push.",
+                                   "Do not download anything."]
+        source = compiler.compile_workflow(sample_nodes(), context)
+        self.assertEqual(source.count("- Do not push."), 3)
+        self.assertEqual(source.count("- Do not download anything."), 3)
+        self.assertEqual(source.count("Policy restrictions"), 3)
+
+    def test_restrictions_absent_no_section(self):
+        source = compile_sample()
+        self.assertNotIn("Policy restrictions", source)
+        ask = persona.build_ask(sample_nodes()[0], TASK_CONTEXT)
+        self.assertNotIn("Policy restrictions", ask)
+
+    def test_restrictions_shape_rejected(self):
+        for bad in ("nope", 7, ["ok", ""], ["ok", 7], [None], {"a": 1}):
+            context = dict(TASK_CONTEXT)
+            context["restrictions"] = bad
+            with self.assertRaises(compiler.WorkflowCompileError):
+                compiler.compile_workflow(sample_nodes(), context)
+
+    def test_build_ask_restrictions_section_at_end(self):
+        context = dict(TASK_CONTEXT)
+        context["restrictions"] = ["Do not push."]
+        ask = persona.build_ask(sample_nodes()[0], context)
+        self.assertIn("Policy restrictions", ask)
+        lines = ask.splitlines()
+        self.assertEqual(lines[-1], "- Do not push.")
+
+    def test_build_ask_empty_restrictions_no_section(self):
+        context = dict(TASK_CONTEXT)
+        context["restrictions"] = []
+        ask = persona.build_ask(sample_nodes()[0], context)
+        self.assertNotIn("Policy restrictions", ask)
+
+
 # —— compiler：终段与空 DAG ——
 
 class CompileFinalSectionTest(unittest.TestCase):
-    """终段 artifact.markdown 报告 + 聚合 return；空 DAG 只生成头部
-    与 return。"""
+    """终段 artifact.markdown 报告（每块 gate 行）+ 聚合 return；空 DAG
+    只生成头部与 return。"""
 
     def test_final_artifact_markdown_report(self):
         source = compile_sample()
@@ -344,8 +664,20 @@ class CompileFinalSectionTest(unittest.TestCase):
                       'allResults["impl-tests"]], '
                       "gate_failures: gateFailures };", source)
 
+    def test_final_report_gate_line_per_block(self):
+        source = compile_sample()
+        tail = source[source.index("// == Final report =="):]
+        self.assertIn('if (result.gate === "passed") {', tail)
+        self.assertIn('reportLines.push("gate: passed (attempt " + '
+                      'result.gate_attempts + ")");', tail)
+        self.assertIn('} else if (result.gate === "failed") {', tail)
+        self.assertIn('reportLines.push("gate: failed");', tail)
+        self.assertIn('} else if (result.gate === "error") {', tail)
+        self.assertIn('reportLines.push("gate: error");', tail)
+        self.assertIn("} else {", tail)
+        self.assertIn('reportLines.push("gate: not applicable");', tail)
+
     def test_final_report_loops_over_all_ids(self):
-        # 终段按 allIds 升序遍历，reassessment 非空才推送该行
         source = compile_sample()
         tail = source[source.index("// == Final report =="):]
         self.assertIn("for (const nodeId of allIds) {", tail)
@@ -377,7 +709,6 @@ class CompileGateSafetyTest(unittest.TestCase):
     名 → WorkflowCompileError（消息含节点 id 与命令名）。"""
 
     def test_gate_shapes_rejected(self):
-        # 空数组 / 非字符串项 → validate_node 形状错误聚合抛出
         with self.assertRaises(compiler.WorkflowCompileError):
             compiler.compile_workflow(
                 [node_dict({"gate": []})], TASK_CONTEXT)
@@ -419,14 +750,12 @@ class CompileGateSafetyTest(unittest.TestCase):
                     TASK_CONTEXT)
 
     def test_suffixed_non_interpreter_passes(self):
-        # 后缀剥除只服务解释器黑名单：带 .cmd 的普通命令不受影响
         source = compiler.compile_workflow(
             [node_dict({"gate": ["npm.cmd", "run", "lint"]})], TASK_CONTEXT)
         self.assertIn('world.run("npm.cmd", ["run", "lint"], '
                       "{ output: { tail: 16384 } });", source)
 
     def test_safe_gate_passes_and_lands_in_source(self):
-        # 合法门（无空白 / 无元字符 / 非解释器名）编译通过并落进生成源
         source = compiler.compile_workflow(
             [node_dict({"gate": ["npm", "run", "lint"]})], TASK_CONTEXT)
         self.assertIn('world.run("npm", ["run", "lint"], '
@@ -441,7 +770,6 @@ class CompileGateSafetyTest(unittest.TestCase):
                                 "max_attempts": value})], TASK_CONTEXT)
 
     def test_max_attempts_boundary_values_compile(self):
-        # 1 与 5 边界值合法，循环上界逐字进入生成源
         for value in (1, 5):
             source = compiler.compile_workflow(
                 [node_dict({"gate": ["npm", "test"],
@@ -454,7 +782,7 @@ class CompileGateSafetyTest(unittest.TestCase):
 class CompileCommentSanitizationTest(unittest.TestCase):
     """节点 id 格式由 validate_node 把关（非法 id 编译期拒绝）；合法 id
     进入生成源 // 注释前经 _comment_text 折叠空白；代码位经 _ts_string
-    转义；变量名经 _ts_ident 无歧义编码。"""
+    转义保留原文；变量名经 _ts_ident 无歧义编码。"""
 
     HOSTILE_OBJECTIVE = "bad\n objective\ttext"
 
@@ -464,8 +792,6 @@ class CompileCommentSanitizationTest(unittest.TestCase):
         return compiler.compile_workflow(nodes, TASK_CONTEXT)
 
     def test_invalid_node_id_rejected_at_compile(self):
-        # 不匹配 ^[A-Za-z0-9][A-Za-z0-9-]*$ 的 id → validate_node 拒绝 →
-        # WorkflowCompileError（聚合消息含格式规则）
         for bad_id in ("a_b", "-a", "a b", "a.b", "bad\nid", "a/b"):
             node = {"id": bad_id, "objective": "目标", "depends_on": [],
                     "ownership": ["src/h/**"]}
@@ -474,7 +800,6 @@ class CompileCommentSanitizationTest(unittest.TestCase):
             self.assertIn("node.id", str(caught.exception))
 
     def test_ts_ident_encoding_unambiguous(self):
-        # 无歧义编码：字母与数字原样，其它字符 → "_" + 两位十六进制
         self.assertEqual(compiler._ts_ident("worker", "a-b"),
                          "worker_a_2db")
         self.assertEqual(compiler._ts_ident("worker", "a_b"),
@@ -483,7 +808,6 @@ class CompileCommentSanitizationTest(unittest.TestCase):
                          "worker_impl_2dauth")
         self.assertEqual(compiler._ts_ident("worker", "n1"),
                          "worker_n1")
-        # 任意两个不同 node_id 派生出的变量名必不相同（重复声明面根除）
         ids = ["a-b", "a_b", "a2db", "a b", "a.b", "a_2db", "aBd"]
         derived = [compiler._ts_ident("worker", node_id)
                    for node_id in ids]
@@ -491,20 +815,15 @@ class CompileCommentSanitizationTest(unittest.TestCase):
 
     def test_hostile_label_folds_in_comments(self):
         source = self.hostile_source()
-        # 缺省标签 = objective 折叠空白后的前 40 字符 → phase 实参单行
         self.assertIn('phase("bad objective text")', source)
-        # 合法 id 原样出现在注释与结果映射键中
         self.assertIn(compiler.NODE_COMMENT_TEMPLATE
                       % ("impl-hostile", "impl-hostile"), source)
         self.assertIn('allResults["impl-hostile"]', source)
-        # 变量名：合法 id 经编码（"-" → _2d）
         self.assertIn("const worker_impl_2dhostile = agent(", source)
-        # 结构面：生成源零裸控制字符（\r \v \f \t）
         for char in ("\r", "\x0b", "\x0c", "\t"):
             self.assertNotIn(char, source)
 
     def test_plain_node_id_comment_output_unchanged(self):
-        # 无空白 id：折叠是恒等变换
         source = compile_sample()
         self.assertIn(compiler.STAGE_HEADER_COMMENT_TEMPLATE
                       % (1, "impl-auth, impl-docs"), source)
@@ -576,7 +895,6 @@ class CompileValidationTest(unittest.TestCase):
             compiler.compile_workflow(sample_nodes(), None)
 
     def test_ambiguous_ownership_conflict_raises(self):
-        # 冲突即抛：歧义模式（匹配一切路径）在 plan_stages 编译期拒绝
         nodes = [
             work_unit.new_node("impl-wide", "范围歧义的目标",
                                ownership=("**",)),
@@ -585,7 +903,6 @@ class CompileValidationTest(unittest.TestCase):
             compiler.compile_workflow(nodes, TASK_CONTEXT)
 
     def test_overlapping_scopes_serialized_not_error(self):
-        # scope 明确重叠不是错误：被 plan_stages 确定性串行进相邻两组
         nodes = [
             work_unit.new_node("impl-one", "同文件改动一",
                                ownership=("src/same.ts",)),
@@ -601,8 +918,8 @@ class CompileValidationTest(unittest.TestCase):
 # —— persona ——
 
 class PersonaTest(unittest.TestCase):
-    """v3 人设锚点（含门重试纪律、零 "routing decisions"）与禁词；
-    build_ask 含 gate 小节；build_retry_ask 三键含节点 id 与命令全文。"""
+    """v3 人设锚点与禁词；build_ask 的 WorkerResult 契约、gate 声明与
+    restrictions 追加；build_retry_ask 三键含节点 id 与命令全文。"""
 
     def test_persona_no_permit_or_receipt(self):
         text = persona.TEXT_WORKER_PERSONA.lower()
@@ -618,12 +935,10 @@ class PersonaTest(unittest.TestCase):
             self.assertIn(anchor, text)
 
     def test_persona_no_v2_routing_vocabulary(self):
-        # v3 口径：v2 的 "routing decisions" 词汇已去除
         self.assertNotIn("routing decisions",
                          persona.TEXT_WORKER_PERSONA)
 
     def test_persona_gate_retry_discipline(self):
-        # 新增纪律：门失败 → 再次提问 + 输出尾部 → 只修指出的问题
         text = persona.TEXT_WORKER_PERSONA
         self.assertIn("a gate", text)
         self.assertIn("fix only what that output points out", text)
@@ -647,6 +962,19 @@ class PersonaTest(unittest.TestCase):
                         "complete", "partial", "blocked",
                         "T-U4-001", "glm-conductor"):
             self.assertIn(section, ask)
+
+    def test_build_ask_worker_result_contract(self):
+        # 返回契约改为 WorkerResult 六字段，并写明 gate 的归属与
+        # local_check 的自跑要求
+        ask = persona.build_ask(sample_nodes()[0], TASK_CONTEXT)
+        self.assertIn("Result contract (the returned value must strictly "
+                      "match the WorkerResult structure):", ask)
+        self.assertIn("The workflow runs the gate after you return; you "
+                      "do not report gate (the returned value has no gate "
+                      "field). Before you return, run every item of the "
+                      "local_check yourself and record the results in "
+                      "local_checks.", ask)
+        self.assertNotIn("NodeResult", ask)
 
     def test_build_ask_gate_section_declared(self):
         node = sample_nodes()[0]

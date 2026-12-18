@@ -10,8 +10,9 @@
         把 persona 文本复制进脚本——docs/reviews/
         ZCODE_3_14_NATIVE_WORKFLOW_RESULTS.md W0/WF-02）；
       - build_ask(node, task_context)：单块 ask 指令文本——objective、
-        ownership、interfaces、constraints、local_check、gate 与结果
-        契约逐节展开，随节点经 ask 下发；
+        ownership、interfaces、constraints、local_check、gate、结果契约
+        （WorkerResult 六字段）与策略 restrictions 逐节展开，随节点经
+        ask 下发；
       - build_retry_ask(node, task_context)：门失败重试提问的三段
         文本（prefix / separator / suffix 字符串常量），生成源把它们
         与命令输出尾部拼接后交回同一个 worker。
@@ -50,9 +51,10 @@ Execution discipline:
 Return contract:
 - Complete, partially complete, or blocked, always return the structured implementation result exactly as the ask instructs; a completion claim without evidence is invalid."""
 
-# 门重试缺省尝试次数（max_attempts 缺省为 2；编译器与 ask 文本共用
-# 同一缺省值来源，P2-I §3.4）。
-GATE_DEFAULT_ATTEMPTS = 2
+# 每块门尝试次数的缺省值（块未声明 max_attempts 时生效；块显式值
+# 优先，但不超过编译入口传入的 max_gate_attempts 上限——persona 与
+# compiler 共用同一缺省值来源）。
+GATE_DEFAULT_ATTEMPTS = 5
 
 # 门重试提问三段文本模板（build_retry_ask 的唯一出处；确定性常量）。
 GATE_RETRY_PREFIX_TEMPLATE = (
@@ -86,6 +88,14 @@ def _context_value(task_context, key) -> str:
     if not isinstance(value, str) or value == "":
         return "(not provided)"
     return value
+
+
+def _restrictions(value) -> "list[str]":
+    """容错读取策略约束清单：缺失 / 非 list → 空列表；非字符串 / 空
+    串项忽略（形状校验归编译器，这里只做展示面的容错读取）。"""
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str) and item != ""]
 
 
 def _gate_attempts(node) -> int:
@@ -140,16 +150,20 @@ def build_ask(node, task_context) -> str:
       - 开头点名节点 id 与有界任务口径；
       - objective / ownership / interfaces / constraints / local_check
         逐节展开；
-      - gate 小节（P2-I）：声明了门时列出命令全文与允许的尝试次数，
-        并说明「脚本会在你返回后运行它，你也可以自己先跑」；没有声明
-        时给占位行；
+      - gate 小节：声明了门时列出命令全文与允许的尝试次数，并说明
+        「脚本会在你返回后运行它，你也可以自己先跑」；没有声明时给
+        占位行；
       - Task context（task_ref / goal / repository 回显）；
-      - Result contract：NodeResult 六字段说明（node_id 用节点 id 原文、
-        status 三值、changes、local_checks、reassessment、gaps）。
+      - Result contract：WorkerResult 六字段说明（node_id 用节点 id
+        原文、status 三值、changes、local_checks、reassessment、gaps），
+        并写明门由工作流在 worker 返回之后运行、worker 不报告 gate、
+        返回前自己跑完 local_check；
+      - 末尾追加 task_context["restrictions"]（每条一行、前缀 "- "；
+        可省略 / 空列表时不加这一段）。
 
     node 必须是静态节点 dict（runtime.work_unit 形状；非 dict 抛
-    TypeError）。编译器已先做 validate_node 校验，本函数对其余键只做
-    容错读取，不做二次校验。
+    TypeError）。编译器已先做 validate_node 与 task_context（含
+    restrictions）校验，本函数对其余键只做容错读取，不做二次校验。
     """
     if not isinstance(node, dict):
         raise TypeError(
@@ -206,7 +220,7 @@ def build_ask(node, task_context) -> str:
                  % _context_value(task_context, "repository"))
     lines.append("")
     lines.append("Result contract (the returned value must strictly match "
-                 "the NodeResult structure):")
+                 "the WorkerResult structure):")
     lines.append("- node_id: %s (the Conductor node id verbatim)"
                  % node_label)
     lines.append('- status: "complete" (finished with full evidence) | '
@@ -224,6 +238,20 @@ def build_ask(node, task_context) -> str:
                  "do not redesign the architecture)")
     lines.append("- gaps: uncovered items or known residue (empty array "
                  "when none)")
+    lines.append("")
+    lines.append("The workflow runs the gate after you return; you do not "
+                 "report gate (the returned value has no gate field). "
+                 "Before you return, run every item of the local_check "
+                 "yourself and record the results in local_checks.")
+    restrictions = _restrictions(
+        task_context.get("restrictions")
+        if isinstance(task_context, dict) else None)
+    if restrictions:
+        lines.append("")
+        lines.append("Policy restrictions (binding constraints derived "
+                     "from the task's frozen policy):")
+        for item in restrictions:
+            lines.append("- %s" % item)
     return "\n".join(lines)
 
 

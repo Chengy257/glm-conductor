@@ -97,6 +97,16 @@ CLI_USAGE_COMPILE = (
 CLI_USAGE_COMPILE_TASK_REQUIRED = "compile: --task <task_id> is required."
 CLI_COMPILE_REJECTED = "compile: %s"
 CLI_COMPILE_BLOCKS_EMPTY = "compile: the blocks file contains no nodes."
+CLI_COMPILE_REAL_EXECUTION_OFF = (
+    "compile: real execution is not authorized by the task's frozen"
+    " policy (allow_real_execution is false); refusing to compile gated"
+    " block(s): %s")
+CLI_COMPILE_DEPENDENCY_UNSATISFIED = (
+    "compile: block %r in this batch depends on %r, whose latest"
+    " recorded result is %s; a cross-batch dependency is only pruned"
+    " when that result is complete with gate passed or"
+    " not_applicable. Either include %r in this batch as well, or"
+    " let it deliver successfully first, then compile again.")
 
 CLI_USAGE_RESERVE = (
     "reserve requires <task_id> --batch <k>"
@@ -332,6 +342,13 @@ TASK_BATCH_LIVE_RESERVATION = (
 TASK_RESERVE_GUARD_CONFLICT = (
     "reserve: this repository's writer guard is currently held by "
     "task %s; task %s must not reserve batch %d")
+TASK_RESERVE_RUN_BUDGET_EXHAUSTED = (
+    "reserve: the run budget of task %s is exhausted (%d of %d "
+    "workflow runs used); the budget is not extended automatically"
+    " — after the user agrees, return the task to active with"
+    " `wake <task> --resume`, then decide whether to raise the"
+    " cap (policy.max_workflow_runs is frozen at task start);"
+    " batch %d got no reservation")
 TASK_RELEASE_PRECONDITION = (
     "%s: batch %d of task %s must be a reserved batch without a "
     "bound run (reservation=%r, run=%s); only an unbound reserved "
@@ -436,6 +453,12 @@ TASK_VALIDATION_STATIC_NOT_ALLOWED = (
     " when policy.allow_real_execution is false or none of the"
     " covered blocks declares a gate; these covered blocks declare"
     " gates that must really execute: %s")
+TASK_VALIDATION_STALE_DOWNSTREAM = (
+    "record_validation: %d stale downstream edge(s) after revision;"
+    " these downstream blocks were not re-delivered after their"
+    " upstream was revised: %s; put the downstream blocks into a new"
+    " batch and re-run them, or with the user's decision abandon /"
+    " finish the task (a failed validation is not blocked)")
 
 # —— 终审顺序闸与修复轮上限（v3.2 按事实排序闸） ——
 

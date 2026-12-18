@@ -162,6 +162,8 @@ def in_flight_batches(st) -> list:
         if run is not None and run.get("state") not in state.TERMINAL_RUN_STATES:
             result.append(batch)
     return result
+
+
 def block_results(st) -> list:
     """每块一项 {id, status, gate}（单一出处；completion / CLI 共用）。
 
@@ -208,6 +210,72 @@ def block_results(st) -> list:
             "gate": entry.get("gate") if entry else None,
         })
     return results
+
+
+def latest_batch_by_block(st) -> dict:
+    """每块取包含它的最大批次号（只算 batches 里出现过的块）。
+
+    - 批次按盘上顺序回放，同块取最大批号（盘上批号严格递增，最大
+      即「最后一次包含」）；非 dict 批次 / 缺批号 / blocks 形状异常
+      一律容错跳过；
+    - 从未进过任何批次的块不在结果里（静态 blocks 声明不算——块
+      存在不等于它交付过）。
+    """
+    latest = {}
+    raw_batches = st.get("batches") if isinstance(st, dict) else None
+    if not isinstance(raw_batches, list):
+        return latest
+    for batch in raw_batches:
+        if not isinstance(batch, dict):
+            continue
+        number = batch.get("batch")
+        if isinstance(number, bool) or not isinstance(number, int):
+            continue
+        block_ids = batch.get("blocks")
+        if not isinstance(block_ids, list):
+            continue
+        for block_id in block_ids:
+            if not isinstance(block_id, str) or block_id == "":
+                continue
+            current = latest.get(block_id)
+            if current is None or number > current:
+                latest[block_id] = number
+    return latest
+
+
+def stale_downstream(st) -> "list[tuple[str, str]]":
+    """修复后的必要重验边清单（(上游块 id, 下游块 id) 元组列表）。
+
+    对任务块图（静态 blocks 的 depends_on）里的每条依赖边 上游 → 下
+    游：两块都进过批次且 latest_batch_by_block[下游] < latest_batch_
+    by_block[上游] → 该边入列——含义：上游在下游最后一次交付之后又
+    被修订 / 修复过，下游的旧结果不能再当作当前交付的证据。返回按
+    (上游, 下游) 排序的去重列表；验收与 compile 输出共用。
+    """
+    latest = latest_batch_by_block(st)
+    edges = set()
+    nodes = st.get("blocks") if isinstance(st, dict) else None
+    if not isinstance(nodes, list):
+        return []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        node_id = node.get("id")
+        if not isinstance(node_id, str) or node_id == "":
+            continue
+        deps = node.get("depends_on")
+        if not isinstance(deps, list):
+            continue
+        for dep in deps:
+            if not isinstance(dep, str) or dep == "":
+                continue
+            up_batch = latest.get(dep)
+            down_batch = latest.get(node_id)
+            if up_batch is None or down_batch is None:
+                continue
+            if down_batch < up_batch:
+                edges.add((dep, node_id))
+    return sorted(edges)
 
 
 # —— 相关路径派生（完成守卫与验收 scope 检查共用的同一派生） ——
@@ -503,14 +571,17 @@ def reserve(repo_root, task_id, batch) -> dict:
       1. 读状态；终态拒绝；批次须存在；
       2. 该批次已有 run → 拒绝；同一任务另一批次持有活预约 → 拒绝；
          本批次已是 reserved 且无 run → 幂等返回当前状态；
-      3. 锁外：prior = writer_guard.inspect(root)；outcome =
+      3. run 预算：冻结策略 policy.max_workflow_runs 非 None 且任务
+         里 run 非 None 的批次数已达上限 → 不取预约，先把任务停泊进
+         waiting_user（一次状态事务），再拒绝；
+      4. 锁外：prior = writer_guard.inspect(root)；outcome =
          writer_guard.acquire(root, task_id)；冲突 → 拒绝（点名持有
          者 task_id）；
-      4. 锁内复核第 2 步的不变量，通过后置 reservation = "reserved"；
-      5. 补偿：第 4 步因复核失败或任何 ValueError 抛出，且 prior 不
+      5. 锁内复核第 2 步的不变量，通过后置 reservation = "reserved"；
+      6. 补偿：第 5 步因复核失败或任何 ValueError 抛出，且 prior 不
          是本任务（即本次是新取得），先 writer_guard.release 再上抛
          ——不留错误预约；
-      6. journal batch_reserved（payload：batch）。
+      7. journal batch_reserved（payload：batch）。
     """
     st = _load_task_state(repo_root, task_id)
     _ensure_not_terminal(st, "reserve")
@@ -519,6 +590,20 @@ def reserve(repo_root, task_id, batch) -> dict:
     _ensure_reserve_invariants(record, task_id, number, st)
     if record.get("reservation") == "reserved":
         return st  # 幂等返回当前状态
+    # run 预算（既有闸之后追加）：冻结策略 max_workflow_runs 非 None
+    # 且任务里 run 非 None 的批次数已达上限 → 不取预约、不取写者守卫
+    # ，先把任务停泊进 waiting_user（一次状态事务），再拒绝
+    policy = st.get("policy") if isinstance(st.get("policy"), dict) else {}
+    limit = policy.get("max_workflow_runs")
+    if limit is not None:
+        used = sum(1 for item in st.get("batches") or []
+                   if isinstance(item, dict)
+                   and _run_of(item) is not None)
+        if used >= limit:
+            _park_waiting_user(repo_root, task_id, st)
+            raise ValueError(
+                messages.TASK_RESERVE_RUN_BUDGET_EXHAUSTED
+                % (task_id, used, limit, number))
     root = state.resolve_repository_root(st, repo_root)
     prior = writer_guard.inspect(root)
     outcome = writer_guard.acquire(root, task_id)
@@ -954,7 +1039,11 @@ def record_validation(repo_root, task_id, status, checks=None,
         3. 证据口径：not_run 不能配 passed →
            TASK_VALIDATION_EVIDENCE_NOT_RUN；static_only 只在
            policy.allow_real_execution 为假或被覆盖批次里所有块都没
-           有 gate 时允许 → 否则 TASK_VALIDATION_STATIC_NOT_ALLOWED。
+           有 gate 时允许 → 否则 TASK_VALIDATION_STATIC_NOT_ALLOWED；
+        4. 下游重验：stale_downstream 非空（上游在下游最后一次交付
+           之后又被修订 / 修复过）→ TASK_VALIDATION_STALE_DOWNSTREAM
+           （逐边点名；把下游块放进新批次重跑，或由用户决定放弃 /
+           结束任务；failed 不受限）。
     - 锁内写入恰七键 validation 块与顶层 delivery（最近一次记录的
       交付身份）；journal validation_recorded（payload：status /
       batches / evidence）。
@@ -1025,6 +1114,15 @@ def record_validation(repo_root, task_id, status, checks=None,
                 raise ValueError(
                     messages.TASK_VALIDATION_STATIC_NOT_ALLOWED
                     % ", ".join(gate_blocks))
+        # 下游重验（在既有闸之后追加）：上游在下游最后一次交付之后又
+        # 被修订 / 修复过 → 下游的旧结果不能再当作当前交付的证据 →
+        # passed 拒绝（逐边点名；failed 不受限）
+        stale = stale_downstream(st)
+        if stale:
+            raise ValueError(
+                messages.TASK_VALIDATION_STALE_DOWNSTREAM
+                % (len(stale),
+                   ", ".join("%s -> %s" % edge for edge in stale)))
     validation = {
         "status": status,
         "delivery": observed,
@@ -1067,12 +1165,13 @@ def _commit_validation(repo_root, task_id, st, validation, observed) -> dict:
     return new_state
 # —— 终审记录 ——
 
-def _park_for_fix_round_cap(repo_root, task_id, st) -> dict:
-    """修复轮上限命中时把活动任务停泊进 waiting_user。
+def _park_waiting_user(repo_root, task_id, st) -> dict:
+    """把活动任务停泊进 waiting_user（一次状态事务；停泊共用通道）。
 
     任务状态为 active → 经一次 set_status 状态事务迁入 waiting_user
     （落 waiting_user 事件，from = 原状态）；已是 waiting_user → 不重
-    复迁移（set_status 同态幂等，不落事件、零迁移）。返回迁移后的状态。
+    复迁移（set_status 同态幂等，不落事件、零迁移）。返回迁移后的状态
+    。修复轮上限与 run 预算共用同一停泊通道。
     """
     if st.get("status") == "waiting_user":
         return st
@@ -1211,7 +1310,7 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
         fix_rounds = 0
     if verdict in ("fix-first", "rethink") \
             and fix_rounds + 1 > max_fix_rounds and not extra_round:
-        _park_for_fix_round_cap(repo_root, task_id, st)
+        _park_waiting_user(repo_root, task_id, st)
         raise ValueError(
             messages.TASK_REVIEW_FIX_ROUND_CAP_PARKED % (max_fix_rounds,))
     recorded = {"round": None, "extra_round": bool(extra_round)}

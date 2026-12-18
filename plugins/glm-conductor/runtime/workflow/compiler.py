@@ -1,44 +1,59 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""GLM Conductor v3.0 原生 Workflow 编译器（编译器 2.0，P2-I）。
+"""GLM Conductor v3.2 原生 Workflow 编译器（编译器 3）。
 
 职责：
-    compile_workflow(nodes, task_context)：把静态节点 DAG（块）确定性地
-    编译为面向宿主 dynamic-workflow facade 的 TypeScript Workflow 源码
-    字符串。本模块只生成源码、只做静态断言——绝不启动任何 Workflow，
-    也不对生成源求值（执行是主会话的事）。
+    compile_workflow(nodes, task_context, *, max_gate_attempts=None)：
+    把静态节点 DAG（块）确定性地编译为面向宿主 dynamic-workflow
+    facade 的 TypeScript Workflow 源码字符串。本模块只生成源码、只做
+    静态断言——绝不启动任何 Workflow，也不对生成源求值（执行是主会
+    话的事）。
 
-v3 编排约束（P2-I）：
+v3.2 编排约束：
     1. 阶段名用用户的语言：块的 label（缺省取 objective 折叠空白后
        前 40 字符）；阶段 phase 名 = 该阶段全部块标签按块 id 升序用
        " / " 连接；两个阶段的 phase 名相同时，从第二个起依次追加
        " (2)"、" (3)"（宿主把同名 phase 视为同一个节点）；
-    2. 每个块的结果一落袋即 report(result)——工作流中途失败时已完成
+    2. 每块的结果一落袋即 report(result)——工作流中途失败时已完成
        块的结果不丢；
-    3. 块可声明确定性门 gate：脚本用 world.run 跑它，非零退出时把输出
-       尾部交回同一个 worker 做有界重试（max_attempts 缺省 2，
-       1 ≤ 值 ≤ 5）；工作流内部没有任何 reviewer 角色。
+    3. 依赖成功门：块的全部 depends_on 必须 status == "complete" 且
+       gate 为 "passed" | "not_applicable"，否则该块以 skipped_
+       dependency 收场（gate 为 "not_applicable"、gate_attempts 为 0、
+       gaps 逐条记每个不满足的上游），不创建 agent、不发 ask；传递
+       依赖由后续阶段的同一判定自然传播；
+    4. 结果契约分两层：worker 的 ask 返回 WorkerResult（恰六字段，
+       worker 不报告 gate），脚本在其上补 gate / gate_attempts 与两个
+       失败类状态值合成 NodeResult（worker 不知道的 gate 判定只由
+       脚本做：world.run 的退出码）；
+    5. 块可声明确定性门 gate：脚本用 world.run 跑它，抛出（spawn 失败
+       / 超时）→ gate "error"、块 failed，不生成假成功；非零退出时把
+       输出尾部交回同一个 worker 做有界重试；耗尽后 gate "failed"、
+       块 failed；通过则 gate "passed"、gate_attempts 记通过序号；
+       每块尝试次数 = min(块显式 max_attempts（缺省 5），编译入口
+       max_gate_attempts)；工作流内部没有任何 reviewer 角色。
 
 编译管线（顺序固定）：
     1. 节点先过 work_unit.validate_node（逐节点形状）与
        dependency.graph_errors（全图：重复 id / 缺失依赖 / 自依赖 /
        环），再校验 task_context（至少含 task_ref / goal / repository
-       三个非空字符串），再对每个声明了 gate 的块聚合检查 gate[0]
-       （编译期门安全校验：不含空白 / 不含元字符 / 不是 shell 解释器
-       名）；任一错误聚合抛 WorkflowCompileError；
+       三个非空字符串；可选 restrictions 必须是非空字符串数组），再
+       校验 max_gate_attempts（None 或 1–5 的 int，bool 不算），再对
+       每个声明了 gate 的块聚合检查 gate[0]（编译期门安全校验：不含
+       空白 / 不含元字符 / 不是 shell 解释器名）；任一错误聚合抛
+       WorkflowCompileError；
     2. ownership.plan_stages 规划阶段（组内 scope 两两不相交）：
-       ownership 歧义 / 非法模式的冲突以 ownership.OwnershipConflictError
-       原样上抛（冲突即抛，绝不猜测）；scope 明确重叠的候选被确定性
-       串行（排进后续组），不是错误；
-    3. 逐阶段生成：phase(标签) + 逐块 const worker_<id> = agent(...)
-       声明 + await Promise.all（组内并行，.then 内 allResults 写入
-       与 report(result)）+ 门循环（阶段内按 id 升序顺序执行，位于
-       该阶段的 Promise.all 之后）；
-    4. 终段：artifact.markdown 单页报告（各块结果汇总，首个实参是
-       字面量 "report"）+ return { nodes, gate_failures }（空 DAG：
-       只生成头部与 return { nodes: [], gate_failures: gateFailures }）。
+       ownership 歧义 / 非法模式的冲突以 ownership.OwnershipConflict
+       Error 原样上抛（冲突即抛，绝不猜测）；scope 明确重叠的候选被
+       确定性串行（排进后续组），不是错误；
+    3. 逐阶段生成：phase(标签) + await Promise.all（组内每块恰一个
+       异步箭头函数成员：依赖成功门 → agent 声明 → ask（try / catch）
+       → 结果写入与 report → 声明了门的块的门循环；成员内部捕获一切
+       异常，兄弟块不受影响）；
+    4. 终段：artifact.markdown 单页报告（各块结果汇总，含每块的
+       gate 行）+ return { nodes, gate_failures }（空 DAG：只生成头
+       部与 return { nodes: [], gate_failures: gateFailures }）。
 
-生成源契约（宿主 dynamic-workflow facade；P2-I §3 逐字契约）：
+生成源契约（宿主 dynamic-workflow facade）：
     - world.run 第一实参是生成源里的字符串字面量（宿主在确认时展示
       脚本命令集）；phase 实参是字符串字面量；report 直接调用；
     - 标识符助手 _ts_ident(prefix, node_id)：prefix + "_" + node_id 的
@@ -46,7 +61,10 @@ v3 编排约束（P2-I）：
       十六进制（ord 值），例如 a-b → worker_a_2db（a-b 与 a_b 派生的
       变量名必不相同；节点 id 格式本身由 work_unit.validate_node 限定
       为 ^[A-Za-z0-9][A-Za-z0-9-]*$）；
-    - NodeResult 接口恰六字段不变（NODE_RESULT_FIELDS / STATUS_UNION）；
+    - WorkerResult（恰六字段）与 NodeResult（恰八字段）是两个普通
+      interface（NODE_RESULT_FIELDS / STATUS_UNION / GATE_UNION /
+      WORKER_STATUS_UNION 常量是生成源文本的单一出处）；gate 的判定
+      只由脚本做（world.run 的退出码），worker 不报告 gate；
     - 确定性：无时间戳、无随机数；同一输入两次编译字节全等；
     - Conductor 节点 id 原样出现在 actor 标签、ask 指令与结果映射中
       （进入 // 注释前经 _comment_text 折叠空白，代码位经 _ts_string
@@ -60,8 +78,8 @@ v3 编排约束（P2-I）：
     （均无 v2.3 执行面遗留）。
 
 来源：
-    .local-dev/v3/p2-i.md（v3.0 编译器 2.0）
-    + docs/roadmap/V2_4_PHASE_1_NATIVE_SEMANTIC_CORE_SPEC.md §5（前身）。
+    docs/roadmap/V2_4_PHASE_1_NATIVE_SEMANTIC_CORE_SPEC.md §5（前身）
+    + docs 分支规格 v3.2（依赖成功门与两层结果契约）。
 """
 
 import json
@@ -74,27 +92,45 @@ from runtime.workflow.persona import (
 
 class WorkflowCompileError(Exception):
     """Workflow 编译的结构性错误（节点形状 / 依赖图 / task_context /
-    gate 命令名非法）。
+    max_gate_attempts / gate 命令名非法）。
 
     ownership 歧义冲突不在此列——那由 ownership.plan_stages 以
     OwnershipConflictError 原样上抛（冲突即抛，本模块不转译、不吞并）。
     """
 
 
-# NodeResult 接口的恰六字段（顺序即生成源中的字段声明顺序）
-NODE_RESULT_FIELDS = (
+# WorkerResult 接口的恰六字段（顺序即生成源中的字段声明顺序）
+WORKER_RESULT_FIELDS = (
     "node_id", "status", "changes", "local_checks", "reassessment", "gaps",
 )
-# status 的三值字面量联合（生成源原样形态）
-STATUS_UNION = '"complete" | "partial" | "blocked"'
+# NodeResult 接口的恰八字段（顺序即生成源中的字段声明顺序）
+NODE_RESULT_FIELDS = (
+    "node_id", "status", "gate", "gate_attempts", "changes",
+    "local_checks", "reassessment", "gaps",
+)
+# status / gate 的 TS 字面量联合（生成源原样形态；单一出处）
+STATUS_UNION = ('"complete" | "partial" | "blocked" | "failed" | '
+                '"skipped_dependency"')
+WORKER_STATUS_UNION = '"complete" | "partial" | "blocked"'
+GATE_UNION = '"passed" | "failed" | "error" | "not_applicable"'
 # task_context 必备键（至少含这三个非空字符串）
 TASK_CONTEXT_REQUIRED_KEYS = ("task_ref", "goal", "repository")
+# 接口字段类型表（status / gate 之外的固定类型；status / gate 用上面的
+# 联合常量）
+_FIELD_TYPES = {
+    "node_id": "string",
+    "gate_attempts": "number",
+    "changes": "string[]",
+    "local_checks": "string[]",
+    "reassessment": "string",
+    "gaps": "string[]",
+}
 
 # —— 生成源注释模板（注释位全部英文；编译产物零 CJK 脚手架） ——
 
-# 头部横幅注释块（v3.0 起横幅带版本号，见 P2-I §3.3）
+# 头部横幅注释块
 BANNER_TITLE_COMMENT = (
-    "// GLM Conductor v3.0 native Workflow compilation output"
+    "// GLM Conductor native Workflow compilation output"
     " (runtime/workflow)")
 TASK_REF_COMMENT_TEMPLATE = "// task_ref: %s"
 GOAL_COMMENT_TEMPLATE = "// goal: %s"
@@ -112,7 +148,11 @@ NODE_ID_TRANSPARENCY_COMMENT = (
     "ask instructions, and the results map.")
 
 # 返回契约 / persona 来源 / 头部常量说明注释
-ASK_CONTRACT_COMMENT = "// Per-node ask return contract: a structured implementation result (exactly six fields)"
+ASK_CONTRACT_COMMENT = (
+    "// Per-node result contract: the worker's ask returns a WorkerResult"
+    " self-report (exactly six fields); the script synthesizes the"
+    " workflow-facing NodeResult on top of it (adds the gate conclusion"
+    " and the two failure statuses). The worker never reports gate.")
 PERSONA_SOURCE_COMMENT = (
     "// Text worker persona (single authoritative source: "
     "runtime/workflow/persona.py)")
@@ -122,8 +162,8 @@ ALL_IDS_COMMENT = "// Node ids in ascending order"
 GATE_FAILURES_COMMENT = "// Gates that still failed after their last attempt"
 FINAL_REPORT_COMMENT = "// == Final report =="
 
-# 阶段注释头 / 阶段内节点 id 连接符（v3 起阶段标签来自块 label /
-# objective，经 phase("<标签>") 进入生成源；注释头仍列块 id）
+# 阶段注释头 / 阶段内节点 id 连接符（阶段标签来自块 label / objective，
+# 经 phase("<标签>") 进入生成源；注释头仍列块 id）
 STAGE_HEADER_COMMENT_TEMPLATE = "// == Stage %d: %s =="
 STAGE_COMMENT_ID_SEPARATOR = ", "
 # 同名阶段去重后缀（宿主把同名 phase 视为同一个节点）
@@ -136,7 +176,22 @@ NODE_COMMENT_TEMPLATE = ("// Node %s (actor label node-%s; "
 # 门注释头（命令全文与允许尝试次数）
 GATE_COMMENT_TEMPLATE = "// Gate for node %s: %s (at most %d attempt(s))"
 
-# —— 门安全校验常量（P2-I §3.6） ——
+# 成员体的依赖成功门注释（说明阶段顺序保证 allResults[dep] 已含上游
+# 的最终 status 与 gate 结论——下游块读到的就是终态）
+DEPENDENCY_GATE_COMMENT = (
+    "// Dependency success gate: upstream stages finish before this"
+    " stage, so allResults already carries each dependency's final"
+    " status and gate conclusion; the block runs only when every"
+    ' in-batch dependency reported status "complete" and gate'
+    ' "passed" or "not_applicable".')
+
+# 成员体的兜底捕获注释（成员内部捕获一切异常，兄弟块不受影响）
+MEMBER_CATCH_COMMENT = (
+    "// Any other failure inside this member is caught here so sibling"
+    " members are unaffected; the block is recorded as failed with the"
+    " error message.")
+
+# —— 门安全校验常量 ——
 
 # gate[0] 命令名禁用字符（参数不受此限——参数经 _ts_string 进入数组
 # 字面量，不经过 shell）
@@ -181,7 +236,8 @@ def _ts_ident(prefix, node_id) -> str:
 
 
 def _task_context_errors(task_context) -> "list[str]":
-    """校验 task_context：必须是 dict 且必备键均为非空字符串。"""
+    """校验 task_context：必须是 dict 且必备键均为非空字符串；可选
+    restrictions 必须是非空字符串数组（可省略 / 空列表）。"""
     if not isinstance(task_context, dict):
         return ["task_context must be a JSON object, got %s"
                 % type(task_context).__name__]
@@ -190,7 +246,50 @@ def _task_context_errors(task_context) -> "list[str]":
         value = task_context.get(key)
         if not isinstance(value, str) or value == "":
             errors.append("task_context.%s must be a non-empty string" % key)
+    restrictions = task_context.get("restrictions")
+    if restrictions is not None:
+        if not isinstance(restrictions, list):
+            errors.append(
+                "task_context.restrictions must be an array of non-empty"
+                " strings, got %s" % type(restrictions).__name__)
+        else:
+            for index, item in enumerate(restrictions):
+                if not isinstance(item, str) or item == "":
+                    errors.append(
+                        "task_context.restrictions[%d] must be a"
+                        " non-empty string" % index)
     return errors
+
+
+def _max_gate_attempts_errors(value) -> "list[str]":
+    """校验 max_gate_attempts：None 或 1–5 的 int（bool 不算）。"""
+    if value is None:
+        return []
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or value < 1 or value > 5:
+        return ["max_gate_attempts must be None or an integer between"
+                " 1 and 5, got %s" % type(value).__name__]
+    return []
+
+
+def _validate_inputs(nodes, task_context, max_gate_attempts=None) -> None:
+    """编译前校验（节点形状 → 全图 → task_context → max_gate_attempts
+    → 门安全），错误聚合抛出。"""
+    errors = []
+    if not isinstance(nodes, list):
+        errors.append("nodes must be an array, got %s"
+                      % type(nodes).__name__)
+    else:
+        for node in nodes:
+            errors.extend(work_unit.validate_node(node))
+            errors.extend(_gate_command_errors(node))
+        errors.extend(dependency.graph_errors(nodes))
+    errors.extend(_task_context_errors(task_context))
+    errors.extend(_max_gate_attempts_errors(max_gate_attempts))
+    if errors:
+        raise WorkflowCompileError(
+            "compile_workflow: input validation failed (%d error(s)): %s"
+            % (len(errors), "; ".join(errors)))
 
 
 def _interpreter_name(command) -> str:
@@ -205,9 +304,9 @@ def _interpreter_name(command) -> str:
 
 
 def _gate_command_errors(node) -> "list[str]":
-    """编译期门安全校验（P2-I §3.6）：对声明了 gate 的块聚合检查
-    gate[0]。形状非法（非数组 / 空数组 / 首项非字符串）时返回空——
-    那些错误已由 validate_node 聚合报告，此处只补安全维度：
+    """编译期门安全校验：对声明了 gate 的块聚合检查 gate[0]。形状
+    非法（非数组 / 空数组 / 首项非字符串）时返回空——那些错误已由
+    validate_node 聚合报告，此处只补安全维度：
       - 不得含空白字符；
       - 不得含 GATE_FORBIDDEN_CHARS 中任何一个字符；
       - 不得是 shell 解释器（不区分大小写，按路径最后一段比较，
@@ -235,25 +334,6 @@ def _gate_command_errors(node) -> "list[str]":
         errors.append("node %r gate command %r must not be a shell "
                       "interpreter" % (node_id, command))
     return errors
-
-
-def _validate_inputs(nodes, task_context) -> None:
-    """编译前校验（节点形状 → 全图 → task_context → 门安全），错误
-    聚合抛出。"""
-    errors = []
-    if not isinstance(nodes, list):
-        errors.append("nodes must be an array, got %s"
-                      % type(nodes).__name__)
-    else:
-        for node in nodes:
-            errors.extend(work_unit.validate_node(node))
-            errors.extend(_gate_command_errors(node))
-        errors.extend(dependency.graph_errors(nodes))
-    errors.extend(_task_context_errors(task_context))
-    if errors:
-        raise WorkflowCompileError(
-            "compile_workflow: input validation failed (%d error(s)): %s"
-            % (len(errors), "; ".join(errors)))
 
 
 # —— 标签 / 阶段名 ——
@@ -287,21 +367,118 @@ def _stage_phase_names(stages, by_id) -> "list[str]":
 
 # —— 代码生成 ——
 
-def _emit_gate(node, task_context) -> "list[str]":
-    """生成一个块的确定性门循环（P2-I §3.4 逐字形态）。
+def _interface_lines(name, fields, status_union) -> "list[str]":
+    """TS interface 声明行：字段顺序即 fields 顺序；status / gate 用
+    联合常量，其余字段查 _FIELD_TYPES。"""
+    lines = ["interface %s {" % name]
+    for field in fields:
+        if field == "status":
+            lines.append("  status: %s;" % status_union)
+        elif field == "gate":
+            lines.append("  gate: %s;" % GATE_UNION)
+        else:
+            lines.append("  %s: %s;" % (field, _FIELD_TYPES[field]))
+    lines.append("}")
+    return lines
 
-    world.run 跑 gate（第一实参是字符串字面量），非零退出时把输出尾部
-    （stdout 尾 2000 字符 + stderr 尾 4000 字符）交回同一个 worker 有界
-    重试；超过次数上限把 "<id>: exit code <n>" 记入 gateFailures。
-    max_attempts 缺省为 GATE_DEFAULT_ATTEMPTS（validate_node 已保证
-    1 ≤ 值 ≤ 5）。
-    """
-    node_id = node["id"]
-    gate = node.get("gate") or []
+
+def _effective_gate_attempts(node, max_gate_attempts) -> int:
+    """每块的门尝试次数：块显式 max_attempts（缺失 / 非法取缺省值
+    GATE_DEFAULT_ATTEMPTS）与编译入口 max_gate_attempts 上限取较小
+    值——块显式值优先，但不超过这个上限。"""
     attempts = node.get("max_attempts")
     if isinstance(attempts, bool) or not isinstance(attempts, int) \
             or attempts < 1:
         attempts = GATE_DEFAULT_ATTEMPTS
+    if max_gate_attempts is not None and attempts > max_gate_attempts:
+        attempts = max_gate_attempts
+    return attempts
+
+
+def _node_deps(node) -> "list[str]":
+    """块的批内依赖 id 清单（depends_on 容错读取：缺失 / 非法 → 空）。"""
+    deps = node.get("depends_on")
+    if not isinstance(deps, list):
+        return []
+    return [dep for dep in deps if isinstance(dep, str) and dep != ""]
+
+
+def _skipped_result_line(ident, key, gaps_source) -> str:
+    """skipped_dependency 结果对象字面量行（gaps 来自依赖判定清单）。"""
+    return ('        const %s: NodeResult = { node_id: %s, status: '
+            '"skipped_dependency", gate: "not_applicable", gate_attempts:'
+            ' 0, changes: [], local_checks: [], reassessment: "", gaps:'
+            ' %s };' % (ident, key, gaps_source))
+
+
+def _failed_result_line(ident, key, indent) -> str:
+    """worker 通道失败的结果对象字面量行（ask 抛出 / 被拒 / 成员内
+    其余异常的统一兜底形状）。"""
+    return ('%sconst %s: NodeResult = { node_id: %s, status: "failed", '
+            'gate: "not_applicable", gate_attempts: 0, changes: [], '
+            'local_checks: [], reassessment: "", gaps: ["worker failed: "'
+            ' + String(error)] };' % (indent, ident, key))
+
+
+def _emit_dep_gate(node) -> "list[str]":
+    """生成一个块的依赖成功门（成员体内、agent 声明之前）：全部
+    depends_on 必须 status == "complete" 且 gate 为 "passed" |
+    "not_applicable"；任一不满足 → 写入 skipped_dependency 结果并
+    report 后 return——不创建 agent、不发 ask。gaps 逐条记每个不满足
+    的上游（"skipped: <dep> status=<…> gate=<…>"，运行时从 allResults
+    取值）。没有 depends_on 的块不生成这段判定。"""
+    node_id = node["id"]
+    key = _ts_string(node_id)
+    skipped_deps_ident = _ts_ident("skippedDeps", node_id)
+    skipped_ident = _ts_ident("skipped", node_id)
+    lines = []
+    lines.append("      " + DEPENDENCY_GATE_COMMENT)
+    lines.append("      const %s: string[] = [];" % skipped_deps_ident)
+    for dep in _node_deps(node):
+        dep_key = _ts_string(dep)
+        lines.append(
+            '      if (allResults[%s].status !== "complete" '
+            '|| (allResults[%s].gate !== "passed" '
+            '&& allResults[%s].gate !== "not_applicable")) {'
+            % (dep_key, dep_key, dep_key))
+        lines.append(
+            "        %s.push(%s + allResults[%s].status + %s"
+            " + allResults[%s].gate);"
+            % (skipped_deps_ident,
+               _ts_string("skipped: %s status=" % dep), dep_key,
+               _ts_string(" gate="), dep_key))
+        lines.append("      }")
+    lines.append("      if (%s.length > 0) {" % skipped_deps_ident)
+    lines.append(_skipped_result_line(skipped_ident, key,
+                                      skipped_deps_ident))
+    lines.append("        allResults[%s] = %s;" % (key, skipped_ident))
+    lines.append("        report(%s);" % skipped_ident)
+    lines.append("        return;")
+    lines.append("      }")
+    return lines
+
+
+def _emit_gate(node, task_context, max_gate_attempts) -> "list[str]":
+    """生成一个块的确定性门循环（成员体内、结果写入与 report 之后）。
+
+    world.run 跑 gate（第一实参是字符串字面量），包在 try / catch 里：
+      - 抛出（spawn 失败 / 超时）→ gate "error"、块 status "failed"、
+        "<id>: gate error: <消息>" 进 gateFailures，跳出（gate_attempts
+        保持写入时的 0——出错的这次尝试没有产出门结论）；
+      - 非零退出且未到上限 → 把输出尾部交回同一个 worker 重试（ask
+        返回 WorkerResult），用重试结果覆盖 allResults 的六个自述字段
+        （gate 两个字段等循环结束再定）并 report；
+      - 最后一次仍非零 → gate "failed"、块 status "failed"、
+        gate_attempts 记上限、"<id>: exit code <n>" 进 gateFailures；
+      - 通过 → gate "passed"、gate_attempts 记这一次的序号；status
+        保持 worker 的自述。
+    max_attempts 取 _effective_gate_attempts（validate_node 已保证块
+    显式值 1 ≤ 值 ≤ 5）。
+    """
+    node_id = node["id"]
+    gate = node.get("gate") or []
+    attempts = _effective_gate_attempts(node, max_gate_attempts)
+    key = _ts_string(node_id)
     worker_ident = _ts_ident("worker", node_id)
     gate_ident = _ts_ident("gate", node_id)
     attempt_ident = _ts_ident("attempt", node_id)
@@ -310,47 +487,129 @@ def _emit_gate(node, task_context) -> "list[str]":
     args = list(gate[1:])
     retry_ask = build_retry_ask(node, task_context)
     lines = []
-    lines.append(GATE_COMMENT_TEMPLATE
+    lines.append("      " + GATE_COMMENT_TEMPLATE
                  % (_comment_text(node_id),
                     _comment_text(" ".join(str(item) for item in gate)),
                     attempts))
-    lines.append("for (let %s = 1; %s <= %d; %s++) {"
+    lines.append("      for (let %s = 1; %s <= %d; %s++) {"
                  % (attempt_ident, attempt_ident, attempts, attempt_ident))
-    lines.append("  const %s = await world.run(%s, [%s], "
+    lines.append("        let %s;" % gate_ident)
+    lines.append("        try {")
+    lines.append("          %s = await world.run(%s, [%s], "
                  "{ output: { tail: 16384 } });"
                  % (gate_ident, _ts_string(command),
                     ", ".join(_ts_string(item) for item in args)))
-    lines.append("  if (%s.exitCode === 0) break;" % gate_ident)
-    lines.append("  if (%s === %d) { gateFailures.push(%s + %s.exitCode); "
-                 "break; }"
-                 % (attempt_ident, attempts,
-                    _ts_string("%s: exit code " % node_id), gate_ident))
-    lines.append("  log(%s + %s + %s);"
+    lines.append("        } catch (error) {")
+    lines.append('          allResults[%s].gate = "error";' % key)
+    lines.append('          allResults[%s].status = "failed";' % key)
+    lines.append('          gateFailures.push(%s + String(error));'
+                 % _ts_string("%s: gate error: " % node_id))
+    lines.append("          break;")
+    lines.append("        }")
+    lines.append('        if (%s.exitCode === 0) {'
+                 % gate_ident)
+    lines.append('          allResults[%s].gate = "passed";' % key)
+    lines.append("          allResults[%s].gate_attempts = %s;"
+                 % (key, attempt_ident))
+    lines.append("          break;")
+    lines.append("        }")
+    lines.append("        if (%s === %d) {" % (attempt_ident, attempts))
+    lines.append('          allResults[%s].gate = "failed";' % key)
+    lines.append('          allResults[%s].status = "failed";' % key)
+    lines.append("          allResults[%s].gate_attempts = %d;"
+                 % (key, attempts))
+    lines.append('          gateFailures.push(%s + %s.exitCode);'
+                 % (_ts_string("%s: exit code " % node_id), gate_ident))
+    lines.append("          break;")
+    lines.append("        }")
+    lines.append("        log(%s + %s + %s);"
                  % (_ts_string("Gate failed for node %s (attempt "
                                % node_id),
                     attempt_ident,
                     _ts_string(" of %d); handing the output back to the "
                                "same worker" % attempts)))
-    lines.append("  const %s = await %s.ask<NodeResult>(%s + "
+    lines.append("        const %s = await %s.ask<WorkerResult>(%s + "
                  "%s.stdout.slice(-2000) + %s + %s.stderr.slice(-4000) + "
                  "%s);"
                  % (retry_ident, worker_ident,
                     _ts_string(retry_ask["prefix"]), gate_ident,
                     _ts_string(retry_ask["separator"]), gate_ident,
                     _ts_string(retry_ask["suffix"])))
-    lines.append("  allResults[%s] = %s;"
-                 % (_ts_string(node_id), retry_ident))
-    lines.append("  report(%s);" % retry_ident)
-    lines.append("}")
+    lines.append("        allResults[%s].node_id = %s.node_id;"
+                 % (key, retry_ident))
+    lines.append("        allResults[%s].status = %s.status;"
+                 % (key, retry_ident))
+    lines.append("        allResults[%s].changes = %s.changes;"
+                 % (key, retry_ident))
+    lines.append("        allResults[%s].local_checks = %s.local_checks;"
+                 % (key, retry_ident))
+    lines.append("        allResults[%s].reassessment = %s.reassessment;"
+                 % (key, retry_ident))
+    lines.append("        allResults[%s].gaps = %s.gaps;"
+                 % (key, retry_ident))
+    lines.append("        report(allResults[%s]);" % key)
+    lines.append("      }")
+    return lines
+
+
+def _emit_node_member(node, task_context,
+                      max_gate_attempts) -> "list[str]":
+    """生成 Promise.all 的一个成员（异步箭头函数）：内部捕获一切异常
+    （兄弟块不受影响），成员步骤固定——
+      1. 依赖成功门（有 depends_on 的块）：不满足 → skipped_dependency
+         收场，不创建 agent、不发 ask；
+      2. agent 声明 + ask（try / catch：ask 抛出 / 被拒 → failed 结果
+         兜底并跳过门）+ 结果补 gate 字段写入 allResults 并 report；
+      3. 声明了门的块：门循环（world.run 的 try / catch）；
+      4. 成员兜底 catch：其余一切异常 → failed 结果兜底。
+    """
+    node_id = node["id"]
+    key = _ts_string(node_id)
+    worker_ident = _ts_ident("worker", node_id)
+    result_ident = _ts_ident("result", node_id)
+    failed_ident = _ts_ident("failed", node_id)
+    instruction = build_ask(node, task_context)
+    lines = []
+    lines.append("  (async (): Promise<void> => {")
+    lines.append("    try {")
+    if _node_deps(node):
+        lines.extend(_emit_dep_gate(node))
+    lines.append("      const %s = agent(%s, persona);"
+                 % (worker_ident, _ts_string("node-%s" % node_id)))
+    lines.append("      let %s: WorkerResult;" % result_ident)
+    lines.append("      try {")
+    lines.append("        %s = await %s.ask<WorkerResult>(%s);"
+                 % (result_ident, worker_ident, _ts_string(instruction)))
+    lines.append("      } catch (error) {")
+    lines.append(_failed_result_line(failed_ident, key, "        "))
+    lines.append("        allResults[%s] = %s;" % (key, failed_ident))
+    lines.append("        report(%s);" % failed_ident)
+    lines.append("        return;")
+    lines.append("      }")
+    lines.append("      allResults[%s] = { node_id: %s.node_id, status: "
+                 "%s.status, gate: \"not_applicable\", gate_attempts: 0, "
+                 "changes: %s.changes, local_checks: %s.local_checks, "
+                 "reassessment: %s.reassessment, gaps: %s.gaps };"
+                 % ((key, result_ident, result_ident, result_ident,
+                     result_ident, result_ident, result_ident)))
+    lines.append("      report(allResults[%s]);" % key)
+    gate = node.get("gate")
+    if isinstance(gate, list) and gate:
+        lines.extend(_emit_gate(node, task_context, max_gate_attempts))
+    lines.append("    } catch (error) {")
+    lines.append("      " + MEMBER_CATCH_COMMENT)
+    lines.append(_failed_result_line(failed_ident, key, "      "))
+    lines.append("      allResults[%s] = %s;" % (key, failed_ident))
+    lines.append("      report(%s);" % failed_ident)
+    lines.append("    }")
+    lines.append("  })(),")
     return lines
 
 
 def _emit_stage(stage_number, node_ids, by_id, task_context,
-                phase_name) -> "list[str]":
-    """生成一个阶段的代码（P2-I §3.4 逐字形态）：phase 标记 + 逐块
-    agent 声明 + await Promise.all（组内每块恰一个 ask，.then 内写入
-    结果映射并 report）+ 声明了 gate 的块的门循环（按 id 升序顺序
-    执行，位于该阶段的 Promise.all 之后）。
+                phase_name, max_gate_attempts) -> "list[str]":
+    """生成一个阶段的代码：phase 标记 + await Promise.all（组内每块
+    恰一个异步箭头函数成员，按块 id 升序排列）。
 
     节点 id / actor 标签进入本函数生成的 // 注释前一律经 _comment_text
     折叠空白；代码位（actor 名 / 结果映射键 / phase 名 / ask 文本）经
@@ -364,42 +623,36 @@ def _emit_stage(stage_number, node_ids, by_id, task_context,
                         _comment_text(nid) for nid in ordered)))
     lines.append("phase(%s);" % _ts_string(phase_name))
     lines.append("")
-    for node_id in ordered:
-        lines.append(NODE_COMMENT_TEMPLATE
-                     % (_comment_text(node_id), _comment_text(node_id)))
-        lines.append("const %s = agent(%s, persona);"
-                     % (_ts_ident("worker", node_id),
-                        _ts_string("node-%s" % node_id)))
-    lines.append("")
     lines.append("await Promise.all([")
     for node_id in ordered:
-        instruction = build_ask(by_id[node_id], task_context)
         lines.append("  " + NODE_COMMENT_TEMPLATE
                      % (_comment_text(node_id), _comment_text(node_id)))
-        lines.append("  %s.ask<NodeResult>(%s)"
-                     ".then((result: NodeResult): void => "
-                     "{ allResults[%s] = result; report(result); }),"
-                     % (_ts_ident("worker", node_id),
-                        _ts_string(instruction),
-                        _ts_string(node_id)))
+        lines.extend(_emit_node_member(by_id[node_id], task_context,
+                                       max_gate_attempts))
     lines.append("]);")
-    for node_id in ordered:
-        gate = by_id[node_id].get("gate")
-        if isinstance(gate, list) and gate:
-            lines.extend(_emit_gate(by_id[node_id], task_context))
     return lines
 
 
 def _emit_final_report(all_ids) -> "list[str]":
-    """生成终段（P2-I §3.5）：把各块结果汇总成用户可打开的单页
-    artifact.markdown 报告（首个实参是字面量 "report"），随后聚合
-    return { nodes, gate_failures }。"""
+    """生成终段（单页 artifact.markdown 报告 + 聚合 return）：每块在
+    状态标题下增加一行 gate 结论（passed 记通过序号 / failed / error /
+    not applicable）；skipped_dependency 的块经同一循环原样列出。"""
     lines = [FINAL_REPORT_COMMENT]
     lines.append('const reportLines: string[] = ["# " + goal, ""];')
     lines.append("for (const nodeId of allIds) {")
     lines.append("  const result: NodeResult = allResults[nodeId];")
     lines.append('  reportLines.push("## " + nodeId + " - " + '
                  "result.status);")
+    lines.append('  if (result.gate === "passed") {')
+    lines.append('    reportLines.push("gate: passed (attempt " + '
+                 "result.gate_attempts + \")\");")
+    lines.append('  } else if (result.gate === "failed") {')
+    lines.append('    reportLines.push("gate: failed");')
+    lines.append('  } else if (result.gate === "error") {')
+    lines.append('    reportLines.push("gate: error");')
+    lines.append("  } else {")
+    lines.append('    reportLines.push("gate: not applicable");')
+    lines.append("  }")
     lines.append('  reportLines.push("");')
     lines.append('  reportLines.push("changes: " + '
                  '(result.changes.length === 0 ? "none" : '
@@ -428,22 +681,27 @@ def _emit_final_report(all_ids) -> "list[str]":
     return lines
 
 
-def compile_workflow(nodes, task_context) -> str:
+def compile_workflow(nodes, task_context, *, max_gate_attempts=None) -> str:
     """把静态节点 DAG 编译为 TypeScript Workflow 源码（返回 str）。
 
-    - 管线与生成源契约见模块 docstring（P2-I §3 逐字契约）；
-    - nodes：静态节点 dict 的数组（runtime.work_unit 形状，含 v3.0
-      可选块字段 label / gate / max_attempts）；
+    - 管线与生成源契约见模块 docstring；
+    - nodes：静态节点 dict 的数组（runtime.work_unit 形状，含可选块
+      字段 label / gate / max_attempts）；
       task_context：至少含 task_ref / goal / repository 三个非空字符串
-      的 dict（多余键忽略，向前兼容）；
+      的 dict；可选 restrictions 必须是非空字符串数组（项目策略对
+      worker 的约束，逐条出现在每块 ask 文本末尾；多余键忽略，向前
+      兼容）；
+      max_gate_attempts：None 或 1–5 的 int（bool 不算）——每块门尝试
+      次数的上限；每块尝试次数 = min(块显式 max_attempts 或缺省 5，
+      max_gate_attempts)，块显式值优先，但不超过这个上限；
     - 确定性：同一输入两次调用返回逐字节相同的字符串；
-    - 错误：形状 / 图 / task_context / 门命令名非法 →
-      WorkflowCompileError（聚合英文消息）；ownership 歧义 / 非法 →
-      ownership.OwnershipConflictError 原样上抛；
+    - 错误：形状 / 图 / task_context / max_gate_attempts / 门命令名
+      非法 → WorkflowCompileError（聚合英文消息）；ownership 歧义 /
+      非法 → ownership.OwnershipConflictError 原样上抛；
     - 空 DAG 允许：生成零阶段脚本，return { nodes: [],
       gate_failures: gateFailures }。
     """
-    _validate_inputs(nodes, task_context)
+    _validate_inputs(nodes, task_context, max_gate_attempts)
     # 冲突即抛：ownership 歧义 / 非法模式在此原样上抛 OwnershipConflictError
     stages = ownership.plan_stages(nodes)
     by_id = {}
@@ -468,14 +726,11 @@ def compile_workflow(nodes, task_context) -> str:
     lines.append("// " + "=" * 60)
     lines.append("")
     lines.append(ASK_CONTRACT_COMMENT)
-    lines.append("interface NodeResult {")
-    lines.append("  node_id: string;")
-    lines.append("  status: %s;" % STATUS_UNION)
-    lines.append("  changes: string[];")
-    lines.append("  local_checks: string[];")
-    lines.append("  reassessment: string;")
-    lines.append("  gaps: string[];")
-    lines.append("}")
+    lines.extend(_interface_lines("WorkerResult", WORKER_RESULT_FIELDS,
+                                  WORKER_STATUS_UNION))
+    lines.append("")
+    lines.extend(_interface_lines("NodeResult", NODE_RESULT_FIELDS,
+                                  STATUS_UNION))
     lines.append("")
     lines.append(PERSONA_SOURCE_COMMENT)
     lines.append("const persona: string = %s;"
@@ -493,8 +748,9 @@ def compile_workflow(nodes, task_context) -> str:
     lines.append("const gateFailures: string[] = [];")
     for stage_number, node_ids in enumerate(stages, start=1):
         lines.append("")
-        lines.extend(_emit_stage(stage_number, node_ids, by_id, task_context,
-                                 phase_names[stage_number - 1]))
+        lines.extend(_emit_stage(stage_number, node_ids, by_id,
+                                 task_context, phase_names[stage_number - 1],
+                                 max_gate_attempts))
     if all_ids:
         lines.append("")
         lines.extend(_emit_final_report(all_ids))
