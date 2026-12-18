@@ -125,6 +125,14 @@ CLI_COMPILE_DEPENDENCY_UNSATISFIED = (
     " not_applicable. Either include %r in this batch as well, or"
     " let it deliver successfully first, then compile again.")
 
+# start / compile 共用的规格引用闸（节点 objective 里的
+# .glm-conductor/specs/... 引用必须指向真实存在的文件；消息恰两参，
+# 点名节点 id 与路径）
+CLI_SPEC_REFERENCE_MISSING = (
+    "block %r references the spec file %s, which does not exist;"
+    " write the spec file first, or fix the path in the objective so"
+    " it matches the actual file")
+
 CLI_USAGE_RESERVE = (
     "reserve requires <task_id> --batch <k>"
     " and accepts at most one of --release and --unknown besides"
@@ -920,14 +928,14 @@ STATE_SAVE_INVALID = "state is invalid and cannot be saved: %s"
 STATE_TX_NEW_TASK_ID_MISMATCH = (
     "state transaction: new state.task_id %r does not match the "
     "transaction target %r; refusing "
-    "to commit (P1-9: directory and content task ids must agree)")
+    "to commit because the directory and content task ids must agree")
 STATE_TX_MUTATE_RETURN_INVALID = (
     "update_task_state: mutate must return the complete state "
     "dict, got %s")
 STATE_SAVE_DIR_ID_MISMATCH = (
     "save_state: directory task_id %r does not match "
     "state.task_id %r "
-    "(P1-9: directory and content task ids must agree; to "
+    "(the directory and content task ids must agree; to "
     "migrate, rebuild the directory under the content ID "
     ")")
 STATE_LOAD_CORRUPT = "state.json is corrupt and cannot be parsed (%s): %s"

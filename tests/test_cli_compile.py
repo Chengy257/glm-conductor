@@ -436,6 +436,56 @@ class CrossBatchDependencyTest(CompileCase):
         loaded = state.load_state(self.repo, "t-stale")
         self.assertEqual([b["batch"] for b in loaded["batches"]], [1, 2])
 
+class CompileSpecReferenceGateTest(CompileCase):
+    """规格引用闸（compile 面）：批次文件里引用缺失 → 拒绝且批次未登记。"""
+
+    def test_compile_missing_spec_reference_rejected_without_registration(
+            self):
+        """objective 引用的规格文件不存在 → 退出码 2、点名节点与路径并
+        给出两条出路；批次未登记（state 的 batches 不变）、脚本文件未写出。"""
+        Path(self.repo, "dag.json").write_text(
+            json.dumps(TWO_NODE_DAG), encoding="utf-8")
+        self.run_cli("start", "t-gate", "goal", "--blocks", "dag.json",
+                     "--repo", self.repo)
+        Path(self.repo, "gated-ref.json").write_text(
+            json.dumps({"nodes": [
+                {"id": "impl-auth", "objective": "Implement auth per"
+                 " .glm-conductor/specs/t-gate/missing.md",
+                 "depends_on": [], "ownership": ["src/auth/**"]},
+            ]}), encoding="utf-8")
+        code, p = self.run_cli("compile", "gated-ref.json", "--task",
+                               "t-gate", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("impl-auth", p["error"])
+        self.assertIn("missing.md", p["error"])
+        self.assertIn("does not exist", p["error"])
+        self.assertIn("write the spec file first", p["error"])
+        loaded = state.load_state(self.repo, "t-gate")
+        self.assertEqual(loaded["batches"], [])
+        self.assertFalse(os.path.isfile(
+            os.path.join(self.repo, ".glm-conductor",
+                         "workflow-t-gate-1.ts")))
+
+    def test_compile_existing_spec_reference_passes(self):
+        """引用的规格文件存在 → 正常编译并登记批次。"""
+        spec_dir = Path(self.repo, ".glm-conductor", "specs", "t-gate2")
+        spec_dir.mkdir(parents=True)
+        Path(spec_dir, "impl-auth.md").write_text("spec\n", encoding="utf-8")
+        Path(self.repo, "dag.json").write_text(
+            json.dumps({"nodes": [
+                {"id": "impl-auth", "objective": "Implement auth per"
+                 " .glm-conductor/specs/t-gate2/impl-auth.md",
+                 "depends_on": [], "ownership": ["src/auth/**"]},
+            ]}), encoding="utf-8")
+        self.run_cli("start", "t-gate2", "goal", "--blocks", "dag.json",
+                     "--repo", self.repo)
+        code, p = self.run_cli("compile", "dag.json", "--task", "t-gate2",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["batch"], 1)
+        loaded = state.load_state(self.repo, "t-gate2")
+        self.assertEqual([b["batch"] for b in loaded["batches"]], [1])
+
 
 if __name__ == "__main__":
     unittest.main()

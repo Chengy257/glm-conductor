@@ -128,11 +128,13 @@ class TestHandoffTask(HandoffCase):
         for key in state.POLICY_KEYS:
             self.assertIn("- %s: " % key, md)
         self.assertIn("(default)", md)
-        # Models：逐角色 requested -> effective (来源)
+        # Models：逐角色 requested -> effective (来源)；未钉模型呈现为
+        # 「继承会话模型」（handoff 对象形态 / JSON 仍是 "unknown"）
         self.assertIn("- worker: requested ", md)
         self.assertIn("- scout: requested default -> effective", md)
-        self.assertIn("- reviewer: requested default -> effective unknown",
-                      md)
+        self.assertIn(
+            "- reviewer: requested default -> effective inherits"
+            " the session model (not pinned)", md)
         # Git 小节：基线 -> HEAD 计数行（新任务无提交）
         self.assertIn("- baseline -> current HEAD: 0 commit(s)", md)
         # Spec 小节：没给规格 → path / blob 均为 none，且带迁移说明

@@ -395,8 +395,8 @@ class TestStart(CliCase):
         self.assertEqual(gates_index[0],
                          model_indexes[-1] + 1)
         self.assertIn(
-            "models: reviewer requested default -> effective unknown"
-            " (default)", card)
+            "models: reviewer requested default -> effective inherits"
+            " the session model (not pinned) (default)", card)
         self.assertIn("models: scout requested default -> effective", card)
 
     def test_start_task_card_trusted_workspace(self):
@@ -449,6 +449,50 @@ class TestStart(CliCase):
             "start", "t-1", "goal", "--blocks", "no-such.json",
             "--repo", self.repo)
         self.assertEqual(code, 2)
+
+    def test_start_spec_reference_missing_rejected_before_any_write(self):
+        # 规格引用闸：objective 引用的 .glm-conductor/specs/... 不存在 →
+        # 退出码 2，消息点名节点 id 与路径并给出两条出路；任何写盘之前
+        # 拒绝（任务账本目录不创建、worktree 不建）
+        blocks = self.write_json("src/a/blocks-missing-ref.json", {"nodes": [
+            {"id": "impl-a", "objective": "Implement per"
+             " .glm-conductor/specs/t-9/impl-a.md, word for word",
+             "depends_on": [], "ownership": ["src/a/**"]},
+        ]})
+        code, p = self.run_cli(
+            "start", "t-ref1", "goal", "--blocks", blocks, "--repo",
+            self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("impl-a", p["error"])
+        self.assertIn(".glm-conductor/specs/t-9/impl-a.md", p["error"])
+        self.assertIn("does not exist", p["error"])
+        self.assertIn("write the spec file first", p["error"])
+        self.assertFalse(os.path.exists(
+            os.path.join(self.repo, ".glm-conductor", "tasks", "t-ref1")))
+
+    def test_start_spec_reference_existing_file_passes(self):
+        # 规格文件存在 → 放行（任务正常创建）
+        self.write_text(".glm-conductor/specs/t-ref2/impl-a.md",
+                        "impl-a spec\n")
+        blocks = self.write_json("src/a/blocks-ok-ref.json", {"nodes": [
+            {"id": "impl-a", "objective": "Implement per"
+             " .glm-conductor/specs/t-ref2/impl-a.md",
+             "depends_on": [], "ownership": ["src/a/**"]},
+        ]})
+        code, p = self.run_cli(
+            "start", "t-ref2", "goal", "--blocks", blocks, "--repo",
+            self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(state.load_state(self.repo, "t-ref2")["status"],
+                         "active")
+
+    def test_start_no_spec_reference_passes(self):
+        # objective 不含 .glm-conductor/specs/... 引用 → 不受影响
+        blocks = self.blocks_file()
+        code, p = self.run_cli(
+            "start", "t-ref3", "goal", "--blocks", blocks, "--repo",
+            self.repo)
+        self.assertEqual(code, 0, p)
 
     def test_start_missing_blocks_flag(self):
         code, p = self.run_cli("start", "t-1", "goal", "--repo", self.repo)
@@ -575,8 +619,8 @@ class TestStart(CliCase):
         self.assertIn("models: scout requested account:team-x/model-x",
                       card)
         self.assertIn(
-            "models: reviewer requested default -> effective unknown"
-            " (default)", card)
+            "models: reviewer requested default -> effective inherits"
+            " the session model (not pinned) (default)", card)
         self.assertIn("conflict: role scout: requested model"
                       " account:team-x/model-x", card)
         self.assertIn("spec: spec.md", card)
@@ -1583,7 +1627,10 @@ class TestFinish(CliCase):
         self.assertEqual(sorted(p.keys()), ["error"])
         self.assertIn("in flight", p["error"])
 
-    def test_finish_armed_outputs_stop_instruction(self):
+    def test_finish_clears_armed_wake_and_outputs_none(self):
+        # 收尾清账本里的计时状态（FX-A 第 2 项）：finish 后
+        # resume.wake_state 为 "none"，wake 指令相应为 none——计时器
+        # 已被主会话停掉，账本不再宣称 armed；carrier_id 保留作历史
         blocks = self.owned_blocks_file()
         self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--no-review", "--repo", self.repo)
@@ -1604,10 +1651,12 @@ class TestFinish(CliCase):
                      "--wake-at", EXPECTED_WAKE_AT, "--repo", self.repo)
         code, p = self.run_cli("finish", "t-1", "complete",
                                "--repo", self.repo)
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 0, p)
         self.assertEqual(p["status"], "completed")
-        self.assertEqual(p["wake"],
-                         {"action": "stop", "carrier_id": "bg-task-77"})
+        self.assertEqual(p["wake"], {"action": "none"})
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["resume"]["wake_state"], "none")
+        self.assertEqual(loaded["resume"]["carrier_id"], "bg-task-77")
 
     def test_finish_note_flag_unknown(self):
         # --note 已退役：按未知旗标拒绝
@@ -1722,6 +1771,76 @@ class TestStatus(CliCase):
         loaded = state.load_state(self.repo, "t-1")
         self.assertEqual(p["batches"], loaded["batches"])
         self.assertIn("reservation none", p["report"])
+
+    def test_status_report_completed_run_has_no_stop_segment(self):
+        # 已完成的 run：report 批次行只有 run <id> state completed，
+        # 不再打印误导的 stop 段
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-stop1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-stop1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-stop1", "--batch", "1",
+                     "--repo", self.repo)
+        self.run_cli("launch", "t-stop1", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        rb = self.write_json("src/a/rb-stop1.json", {
+            "impl-a": {"status": "complete", "gate": "passed"},
+            "impl-b": {"status": "complete", "gate": "passed"}})
+        self.run_cli("result", "t-stop1", "--batch", "1", "--run", "run-1",
+                     "--state", "completed", "--source", "workflow_reported",
+                     "--blocks", rb, "--repo", self.repo)
+        code, p = self.run_cli("status", "t-stop1", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        batch_lines = [line for line in p["report"].split("\n")
+                       if "#1 " in line]
+        self.assertEqual(len(batch_lines), 1)
+        self.assertIn("run run-1 state completed", batch_lines[0])
+        self.assertNotIn("stop", batch_lines[0])
+
+    def test_status_report_stopped_run_keeps_stop_segment(self):
+        # run 终止于 stopped：批次行尾追加 stop <reason>（stop_reason
+        # 缺失时才渲染成 unknown——record_result 本就要求 stopped 带
+        # 理由，此分支只防异常账面）
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-stop2", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-stop2",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-stop2", "--batch", "1",
+                     "--repo", self.repo)
+        self.run_cli("launch", "t-stop2", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        rb = self.write_json("src/a/rb-stop2.json", {
+            "impl-a": {"status": "partial", "gate": "failed"},
+            "impl-b": {"status": "partial", "gate": "failed"}})
+        self.run_cli("result", "t-stop2", "--batch", "1", "--run", "run-1",
+                     "--state", "stopped", "--stop-reason", "user",
+                     "--source", "host_observed", "--blocks", rb,
+                     "--repo", self.repo)
+        code, p = self.run_cli("status", "t-stop2", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        batch_lines = [line for line in p["report"].split("\n")
+                       if "#1 " in line]
+        self.assertEqual(len(batch_lines), 1)
+        self.assertIn("run run-1 state stopped stop user", batch_lines[0])
+
+    def test_batch_report_line_stop_segment_rules(self):
+        # 直调呈现助手：仅 stopped 追加 stop 段；stopped 且 stop_reason
+        # 缺失 → stop unknown；其余状态不输出 stop 段
+        base = {"batch": 1, "kind": "implement", "reservation": "none",
+                "submit": "not_submitted"}
+        run = lambda state_value, stop=None: dict(
+            base, run={"run_id": "r1", "state": state_value,
+                       "stop_reason": stop})
+        completed = cli._batch_report_line(run("completed"))
+        self.assertIn("state completed", completed)
+        self.assertNotIn("stop", completed)
+        self.assertIn("stop user",
+                      cli._batch_report_line(run("stopped", "user")))
+        self.assertIn("stop unknown",
+                      cli._batch_report_line(run("stopped", None)))
+        self.assertNotIn("stop", cli._batch_report_line(run("running")))
 
     def test_status_needs_migration_readonly(self):
         # pre-3.2 旧账本：退出码 0 的只读呈现
@@ -2204,11 +2323,64 @@ class TestConfig(CliCase):
         code, p = self.run_cli("config", "get", "worker_model",
                                "--repo", self.repo)
         self.assertEqual(code, 0)
+        self.assertEqual(sorted(p.keys()),
+                         ["exists", "key", "path", "scope", "source",
+                          "value"])
         self.assertEqual(p["value"], config.DEFAULTS["worker_model"])
+        # 无项目配置文件：exists 为假；两级都没写 → source == "default"
+        self.assertIs(p["exists"], False)
+        self.assertEqual(p["source"], "default")
         code, p = self.run_cli("config", "get", "bogus_key",
                                "--repo", self.repo)
         self.assertEqual(code, 2)
         self.assertIn("not editable", p["error"])
+
+    def test_config_get_source_user_only_value(self):
+        # 只有用户级值（无项目文件）→ source == "user"、exists 为假；
+        # --user 作用于用户级文件（存在 → exists 为真）且 source 仍取
+        # 生效值的真实来源
+        self.run_cli("config", "set", "max_resumes", "5", "--user",
+                     "--repo", self.repo)
+        code, p = self.run_cli("config", "get", "max_resumes",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["scope"], "project")
+        self.assertIs(p["exists"], False)
+        self.assertEqual(p["source"], "user")
+        self.assertEqual(p["value"], 5)
+        code, p = self.run_cli("config", "get", "max_resumes", "--user",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["scope"], "user")
+        self.assertIs(p["exists"], True)
+        self.assertEqual(p["source"], "user")
+
+    def test_config_get_source_project_override(self):
+        # 项目文件覆盖 → source == "project"、exists 为真；--user 给出
+        # 时 path 仍指用户级文件（不存在 → exists 为假），但 source
+        # 如实报告生效值来自 project
+        self.run_cli("config", "set", "max_resumes", "7", "--repo",
+                     self.repo)
+        code, p = self.run_cli("config", "get", "max_resumes",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertIs(p["exists"], True)
+        self.assertEqual(p["source"], "project")
+        self.assertEqual(p["value"], 7)
+        code, p = self.run_cli("config", "get", "max_resumes", "--user",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["scope"], "user")
+        self.assertIs(p["exists"], False)
+        self.assertEqual(p["source"], "project")
+
+    def test_config_get_source_default_when_neither_level_sets(self):
+        # 两级都没写 → source == "default"、exists 为假（两个文件都不存在）
+        code, p = self.run_cli("config", "get", "auto_resume",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertIs(p["exists"], False)
+        self.assertEqual(p["source"], "default")
 
     def test_config_set_number_and_string(self):
         code, p = self.run_cli("config", "set", "wake_grace_minutes",

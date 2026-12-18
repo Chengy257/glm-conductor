@@ -58,6 +58,7 @@ import copy
 import json
 import os
 import pathlib
+import re
 import sys
 from datetime import datetime, timezone
 
@@ -256,6 +257,40 @@ def _load_block_nodes(path, graph_check=True):
         raise ValueError(
             messages.CLI_BLOCKS_FILE_INVALID % "; ".join(errors))
     return nodes
+
+
+# 规格引用闸（item 5）：节点 objective 里 .glm-conductor/specs/...
+# 引用的识别正则——空白与引号 / 逗号 / 分号 / 括号等定界符不算路径
+# 的一部分
+_SPEC_REFERENCE_RE = re.compile(r"\.glm-conductor/specs/[^\s\"'`,;)\]]+")
+
+
+def _ensure_spec_references(nodes, repo):
+    """规格引用闸（start / compile 共用）：节点 objective 里的每个
+    .glm-conductor/specs/... 引用必须指向真实存在的文件。
+
+    逐节点用 _SPEC_REFERENCE_RE 找出全部引用；绝对路径原样，相对路径
+    相对 repo 解析（正斜杠形式）。任一路径不存在 →
+    ValueError(messages.CLI_SPEC_REFERENCE_MISSING % (node_id, path))
+    （请求被拒绝，退出码 2），消息点名节点 id 与路径，并提示先写规格
+    文件或把 objective 里的路径改成与实际文件一致。objective 不含这
+    类引用的节点不受影响。"""
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        objective = node.get("objective")
+        if not isinstance(objective, str):
+            continue
+        for match in _SPEC_REFERENCE_RE.finditer(objective):
+            raw = match.group(0)
+            if os.path.isabs(raw):
+                resolved = raw
+            else:
+                resolved = str(pathlib.Path(repo) / raw)
+            if not os.path.isfile(resolved):
+                raise ValueError(
+                    messages.CLI_SPEC_REFERENCE_MISSING
+                    % (node.get("id"), pathlib.Path(resolved).as_posix()))
 
 
 def _parse_max_resumes(raw):
@@ -521,13 +556,18 @@ def _worktree_text(worktree):
 
 
 def _batch_report_line(batch):
-    """status report 的单批次行（号 / 类型 / 预约 / 提交 / run 事实）。"""
+    """status report 的单批次行（号 / 类型 / 预约 / 提交 / run 事实）。
+
+    stop 段只在 run 终止于 stopped 时出现（此时 stop_reason 缺失才
+    渲染成 unknown）；其余状态打印 stop 段对一次正常完成的运行是
+    误导，一概不输出。"""
     run = batch.get("run")
     run = run if isinstance(run, dict) else None
     if run is not None:
-        run_text = ("run %s state %s stop %s"
-                    % (_show(run.get("run_id")), _show(run.get("state")),
-                       _show(run.get("stop_reason"))))
+        run_text = ("run %s state %s"
+                    % (_show(run.get("run_id")), _show(run.get("state"))))
+        if run.get("state") == "stopped":
+            run_text += " stop %s" % _show(run.get("stop_reason"))
     else:
         run_text = "run none"
     return ("  #%s %s reservation %s submit %s %s"
@@ -666,8 +706,9 @@ def _cmd_start(args):
     面（结果对象 + task_card）。
 
     流程：配置 → 角色观察（宿主覆盖 / 工作区级 agent 文件 / 插件
-    frontmatter）→ --models 清单对账 → 读块文件 → 规格闸与对象号 →
-    可选 worktree → 建任务 → 规划唤醒 → 任务卡。"""
+    frontmatter）→ --models 清单对账 → 读块文件 → 规格引用闸（任何
+    写盘之前）→ 规格闸与对象号 → 可选 worktree → 建任务 → 规划唤醒 →
+    任务卡。"""
     positions, flags, _multi = _parse_args(
         "start", args,
         value_flags=("--blocks", "--assure", "--model", "--models",
@@ -720,6 +761,11 @@ def _cmd_start(args):
     nodes = _load_block_nodes(blocks_path)
     if not nodes:
         raise ValueError(messages.CLI_USAGE_START_BLOCKS_EMPTY)
+
+    # 4a) 规格引用闸（任何写盘之前）：objective 里的
+    #     .glm-conductor/specs/... 引用必须指向真实存在的文件——
+    #     真实运行里主会话把路径写错时入口就拒绝，worker 不再自己去找
+    _ensure_spec_references(nodes, repo)
 
     # 5) 规格闸：spec_required 为真必须给 --spec；给了则文件必须可读
     #    且对象号用 git hash-object（不带 -w，只读）记录
@@ -842,6 +888,15 @@ def _resolve_spec(repo, spec_raw, effective_root):
     return pathlib.Path(rel).as_posix(), spec_blob
 
 
+def _effective_model_text(value):
+    """生效模型值的呈现形态：恰为 "unknown"（或缺失）时读作「继承会
+    话模型、未钉」，其它值原样；JSON 里的 roles.effective 不变。"""
+    shown = value if value else "unknown"
+    if shown == "unknown":
+        return "inherits the session model (not pinned)"
+    return shown
+
+
 def _task_card(task_id, goal, policy, roles, nodes, wake, trust,
                conflicts=(), spec=None, worktree=None):
     """start 输出的 markdown 任务卡：目标、范围（块数与块 id）、验证
@@ -882,7 +937,7 @@ def _task_card(task_id, goal, policy, roles, nodes, wake, trust,
         lines.append("models: %s requested %s -> effective %s (%s)" % (
             slot,
             requested if requested is not None else "default",
-            effective.get(slot) or "unknown",
+            _effective_model_text(effective.get(slot)),
             role_sources.get(slot) or "unknown"))
     for note in conflicts or ():
         lines.append("conflict: %s" % note)
@@ -1011,6 +1066,11 @@ def _cmd_compile(args):
     batch = _load_block_nodes(blocks_path, graph_check=False)
     if not batch:
         raise ValueError(messages.CLI_COMPILE_BLOCKS_EMPTY)
+
+    # 1a) 规格引用闸（record_batch 之前，核对的是本批文件里的节点）：
+    #     objective 里的 .glm-conductor/specs/... 引用必须指向真实
+    #     存在的文件
+    _ensure_spec_references(batch, repo)
 
     # 2) 任务必须存在
     st = state.load_state(repo, task_id)
@@ -1968,7 +2028,9 @@ def _cmd_config(args):
                 % (key, ", ".join(config.EDITABLE_KEYS)))
         cfg_result = config.load_config_with_sources(repo)
         _emit({"scope": scope, "path": str(path), "key": key,
-               "value": cfg_result["config"].get(key)})
+               "value": cfg_result["config"].get(key),
+               "exists": os.path.isfile(str(path)),
+               "source": cfg_result["sources"].get(key, "default")})
         return 0
 
     if subcommand == "set":

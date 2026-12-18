@@ -1615,6 +1615,32 @@ class TestFinish(GitTaskCase):
         with self.assertRaises(ValueError):
             task.complete(self.repo, "ghost")
 
+    def test_finish_clears_armed_wake_state_all_terminals(self):
+        # 收尾清计时状态（施加终态的同一状态事务）：completed / failed /
+        # cancelled 三种收尾前 wake_state == "armed"，收尾后为 "none"，
+        # carrier_id / wake_at / armed_at 保留作历史；同终态重放走零变更
+        # 放行，不重复改
+        for finisher, terminal in ((task.complete, "completed"),
+                                   (task.fail, "failed"),
+                                   (task.cancel, "cancelled")):
+            task_id = "t-fin-%s" % terminal
+            self.start(task_id=task_id, resume={"mode": "auto", "max": 2})
+            task.arm_wake(self.repo, task_id,
+                          "carrier-bg-%s" % terminal, "w")
+            st = finisher(self.repo, task_id)
+            self.assertEqual(st["status"], terminal)
+            block = st["resume"]
+            self.assertEqual(block["wake_state"], "none")
+            self.assertEqual(block["carrier_id"],
+                             "carrier-bg-%s" % terminal)
+            self.assertEqual(block["wake_at"], "w")
+            self.assertTrue(block["armed_at"])
+        # 同终态重放：零变更放行（历史字段原样保留、盘面字节不变）
+        before = self.state_bytes("t-fin-completed")
+        again = task.complete(self.repo, "t-fin-completed")
+        self.assertEqual(again["resume"]["wake_state"], "none")
+        self.assertEqual(self.state_bytes("t-fin-completed"), before)
+
 
 class TestWakeAndStatus(GitTaskCase):
 

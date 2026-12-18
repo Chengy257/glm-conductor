@@ -164,6 +164,15 @@ def build_handoff(st, observed, spec_ref, commits) -> dict:
 
 # —— 渲染（Markdown 形态；与对象形态同信息） ——
 
+def _effective_model_text(value):
+    """生效模型值的呈现形态：恰为 "unknown"（或缺失）时读作「继承会
+    话模型、未钉」，其它值原样；handoff 对象形态（JSON）不变。"""
+    shown = value if value else "unknown"
+    if shown == "unknown":
+        return "inherits the session model (not pinned)"
+    return shown
+
+
 def render_handoff_markdown(data):
     """从 build_handoff 的对象渲染任务级 handoff Markdown。
 
@@ -228,7 +237,7 @@ def render_handoff_markdown(data):
         lines.append("- %s: requested %s -> effective %s (%s)" % (
             slot,
             requested if requested is not None else "default",
-            effective.get(slot) or "unknown",
+            _effective_model_text(effective.get(slot)),
             role_sources.get(slot) or "unknown"))
     for note in _list_of(data.get("conflicts")):
         lines.append("- conflict: %s" % note)

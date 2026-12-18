@@ -1607,6 +1607,11 @@ def _finish(repo_root, task_id, terminal_status, outcome, *,
     - 事件统一为 task_finished，payload {"outcome", "from"}（from =
       收尾前状态，恒取锁内新鲜盘面的收尾前状态）；事件仅在状态事务
       提交成功后追加；
+    - 施加终态的同一状态事务里，resume.wake_state 非 "none" 一并清为
+      "none"（计时器已被主会话停掉，账本不再宣称 armed / fired）；
+      carrier_id / wake_at / armed_at 原样保留作历史（state 的 resume
+      校验本就允许 wake_state == "none" 而非空 carrier_id，无需放宽）；
+      同终态重放走零变更放行，不重复改；
     - 事件与守卫释放在确认盘上仍为同终态后进行（防御闸）；
     - runtime.writer_guard.release 幂等；守卫属其它任务时 release 拒
       绝且不误删——终态事实不因此回滚。
@@ -1619,8 +1624,9 @@ def _finish(repo_root, task_id, terminal_status, outcome, *,
     event_from = {"value": None}
 
     def _mutate(current):
-        # 锁内新鲜盘面权威判定重放：同终态 → 零变更放行；否则在途闸
-        # 与迁移门复核后施加终态（update_task_state 的转换门二次把关）
+        # 锁内新鲜盘面权威判定重放：同终态 → 零变更放行（不重复改）；
+        # 否则在途闸与迁移门复核后施加终态（update_task_state 的转换
+        # 门二次把关）
         if require_idle:
             _ensure_no_in_flight(current, task_id, outcome)
         event_from["value"] = current.get("status")
@@ -1628,6 +1634,13 @@ def _finish(repo_root, task_id, terminal_status, outcome, *,
             return current
         _ensure_transition_allowed(current, terminal_status, outcome)
         current["status"] = terminal_status
+        # 计时状态一并清掉（wake_state 非 "none" → "none"）：计时器已
+        # 被主会话停掉，账本不再宣称 armed / fired；carrier_id /
+        # wake_at / armed_at 保留作历史，不改
+        resume_block = current.get("resume")
+        if isinstance(resume_block, dict) \
+                and resume_block.get("wake_state") != "none":
+            resume_block["wake_state"] = "none"
         if outcome == "cancelled":
             cancel_block = current.get("cancel")
             now = _utc_now()
