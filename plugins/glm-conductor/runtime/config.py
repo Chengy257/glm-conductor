@@ -409,6 +409,16 @@ def load_config_with_sources(repo_root, *, environ=None) -> dict:
     user_mode = user_data.get("auto_approve_workflow") if user_data else None
     project_mode = (project_data.get("auto_approve_workflow")
                     if project_data else None)
+    # 非法档位先于取值序比较抛 ConfigError：两层取值非 None 且不在
+    # 四值之内（含布尔）→ 点名来源文件路径、键名与实际取值——合同
+    # 2.4 取值非法一律 ConfigError，不能让 AUTO_APPROVE_MODES.index
+    # 抛裸 ValueError 让 CLI 误当运行时故障。
+    for source_path, mode in ((user_path, user_mode),
+                              (project_path, project_mode)):
+        if mode is not None and mode not in AUTO_APPROVE_MODES:
+            raise ConfigError(
+                "auto_approve_workflow in %s must be one of %s; got %s"
+                % (source_path, ", ".join(AUTO_APPROVE_MODES), mode))
     ceiling = (user_mode if user_mode is not None
                else DEFAULTS["auto_approve_workflow"])
     if user_mode is not None or project_mode is not None:

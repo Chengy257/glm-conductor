@@ -593,6 +593,38 @@ class MergeSourceTests(unittest.TestCase):
             self.assertEqual(loaded["sources"]["auto_approve_workflow"],
                              "user")
 
+    def test_auto_approve_invalid_user_value_raises_config_error(self):
+        # 用户级档位取值非法 → ConfigError（不能只断言 ValueError 父类），
+        # 消息点名用户配置文件路径、键名与实际取值
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(home) / "config.json",
+                        {"auto_approve_workflow": "yes"})
+            path_str = str(Path(home) / "config.json")
+            with self.assertRaises(config.ConfigError) as ctx:
+                config.load_config_with_sources(
+                    repo, environ={"GLM_CONDUCTOR_HOME": home})
+            message = str(ctx.exception)
+            self.assertIn("auto_approve_workflow", message)
+            self.assertIn(path_str, message)
+            self.assertIn("yes", message)
+
+    def test_auto_approve_invalid_project_value_raises_config_error(self):
+        # 项目级档位取值非法 → ConfigError（修复前 .index 抛裸 ValueError），
+        # 消息点名项目配置文件路径、键名与实际取值
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(repo) / ".glm-conductor" / "config.json",
+                        {"auto_approve_workflow": "yes"})
+            path_str = str(Path(repo) / ".glm-conductor" / "config.json")
+            with self.assertRaises(config.ConfigError) as ctx:
+                config.load_config_with_sources(
+                    repo, environ={"GLM_CONDUCTOR_HOME": home})
+            message = str(ctx.exception)
+            self.assertIn("auto_approve_workflow", message)
+            self.assertIn(path_str, message)
+            self.assertIn("yes", message)
+
     def test_trusted_workspaces_only_from_user_file(self):
         with tempfile.TemporaryDirectory() as home, \
                 tempfile.TemporaryDirectory() as repo:
