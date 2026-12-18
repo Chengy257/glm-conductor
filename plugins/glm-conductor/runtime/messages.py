@@ -45,7 +45,7 @@ CLI_USAGE = (
     " [--evidence run|static_only|not_run] [--repo <path>]\n"
     "  review <task_id> <reviewer> <pending|ship|fix-first|rethink>"
     " [--findings <s>] [--dispatch <agent id>] [--extra-round]"
-    " [--repo <path>]\n"
+    " [--interrupted] [--repo <path>]\n"
     "  finish <task_id> <complete|fail|cancel> [--repo <path>]"
     " (complete succeeds only when every completion check passes)\n"
     "  status [<task_id>] [--json] [--repo <path>]\n"
@@ -124,10 +124,12 @@ CLI_USAGE_REVIEW = (
     "review requires <task_id> <reviewer> <pending|ship|fix-first|"
     "rethink>"
     " and accepts only --findings <s>, --dispatch <agent id>,"
-    " --extra-round, and --repo <path> as optional arguments."
+    " --extra-round, --interrupted, and --repo <path> as optional"
+    " arguments."
     " verdict \"pending\" takes no --findings; --dispatch is only"
     " valid with \"pending\"; --extra-round is only valid with"
-    " \"fix-first\" or \"rethink\".")
+    " \"fix-first\" or \"rethink\"; --interrupted is only valid"
+    " with \"pending\".")
 CLI_REVIEW_PENDING_FINDINGS = (
     "review: verdict \"pending\" takes no --findings; record them"
     " later with the final verdict (ship / fix-first / rethink).")
@@ -137,6 +139,9 @@ CLI_REVIEW_DISPATCH_ONLY_PENDING = (
 CLI_REVIEW_EXTRA_ROUND_NOT_ALLOWED = (
     "review: --extra-round is only valid with verdict \"fix-first\""
     " or \"rethink\" (got %r).")
+CLI_REVIEW_INTERRUPTED_ONLY_PENDING = (
+    "review: --interrupted is only valid with verdict \"pending\""
+    " (got %r).")
 CLI_USAGE_FINISH = (
     "finish requires <task_id> <complete|fail|cancel>"
     " and accepts only --repo <path> as an optional argument."
@@ -169,11 +174,17 @@ CLI_WAKE_RESUME_TERMINAL = (
     " a terminal task cannot resume.")
 
 CLI_USAGE_CONFIG = (
-    "config requires get|set|list as its first argument"
+    "config requires get|set|list|trust as its first argument"
     " (get takes <key>, set takes <key> <value>, list takes"
-    " none); --user targets the user-level config file,"
+    " none, trust takes on|off|list and only --repo <path>);"
+    " --user targets the user-level config file,"
     " otherwise the project file"
     " <repo>/.glm-conductor/config.json.")
+CLI_USAGE_CONFIG_TRUST = (
+    "config trust requires on|off|list as its second argument"
+    " and accepts only --repo <path> as an optional argument"
+    " (--user is not valid with trust; trust always operates on"
+    " the user-level config file).")
 CLI_USAGE_CONFIG_GET = "config get requires exactly one <key>."
 CLI_USAGE_CONFIG_SET = (
     "config set requires exactly two arguments: <key> <value>.")
@@ -406,6 +417,25 @@ TASK_VALIDATION_OUT_OF_SCOPE = (
     "ownership scopes (%s); a passed validation requires every "
     "change inside the declared scopes; record \"failed\", extend "
     "the scopes, or revert the changes")
+# 验收更严条件（passed 才检查；failed 照常可记）
+TASK_VALIDATION_RESULT_MISSING = (
+    "record_validation: batch %d's run %r completed without any "
+    "block results; register them first with `result <task_id> "
+    "--batch %d --run %s --blocks <file>` before validating")
+TASK_VALIDATION_BLOCKS_NOT_PASSED = (
+    "record_validation: not every block succeeded; a passed "
+    "validation requires every block to report status=complete"
+    " with gate passed or not_applicable:%s; hand the failing"
+    " blocks to a fix workflow and re-validate")
+TASK_VALIDATION_EVIDENCE_NOT_RUN = (
+    "record_validation: evidence \"not_run\" cannot back a passed "
+    "validation; run the checks for real and record with evidence"
+    " \"run\", or record \"failed\"")
+TASK_VALIDATION_STATIC_NOT_ALLOWED = (
+    "record_validation: evidence \"static_only\" is only allowed"
+    " when policy.allow_real_execution is false or none of the"
+    " covered blocks declares a gate; these covered blocks declare"
+    " gates that must really execute: %s")
 
 # —— 终审顺序闸与修复轮上限（v3.2 按事实排序闸） ——
 
@@ -427,11 +457,22 @@ TASK_REVIEW_MAX_FIX_ROUNDS_INVALID = (
 TASK_REVIEW_FIX_ROUND_CAP = (
     "record_review: the fix-round cap is reached (fix_rounds=%d "
     ">= max_fix_rounds=%d); return to the analysis phase instead "
-    "of recording another fix-first verdict")
+    "of recording another fix-first or rethink verdict")
 # 预检命中上限（常态路径）：不记录评审，任务停泊 waiting_user 后拒绝
 TASK_REVIEW_FIX_ROUND_CAP_PARKED = (
-    "record_review: fix round cap (%d) reached; the task is parked "
-    "in waiting_user for the user")
+    "record_review: fix round cap (%d) reached; the fix-round "
+    "budget is exhausted and the task is parked in waiting_user "
+    "for the user; after the user explicitly agrees to one more "
+    "round, record the verdict with `review <task_id> <reviewer> "
+    "<verdict> --extra-round`")
+# extra_round 只对 fix-first / rethink 有意义；interrupted 只对 pending
+# 有意义
+TASK_REVIEW_EXTRA_ROUND_VERDICT_INVALID = (
+    "record_review: extra_round=True is only valid with verdict "
+    "\"fix-first\" or \"rethink\" (got %r)")
+TASK_REVIEW_INTERRUPTED_VERDICT_INVALID = (
+    "record_review: interrupted=True is only valid with verdict "
+    "\"pending\" (got %r)")
 TASK_REVIEW_STALE_AFTER_LAUNCH = (
     "record_review: batches with runs are missing from the "
     "validation record or still in flight (batches: %s); task %s "

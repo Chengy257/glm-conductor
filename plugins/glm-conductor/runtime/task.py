@@ -162,6 +162,54 @@ def in_flight_batches(st) -> list:
         if run is not None and run.get("state") not in state.TERMINAL_RUN_STATES:
             result.append(batch)
     return result
+def block_results(st) -> list:
+    """每块一项 {id, status, gate}（单一出处；completion / CLI 共用）。
+
+    取包含该块的最大批次号的 run.blocks 条目（批次按号升序回放，后
+    到者覆盖先到者）；没有任何 run 上报过该块时 status / gate 为
+    None。块 id 集合 = 静态 blocks 声明 ∪ 有上报的 id，按块 id 升序。
+    非 dict 状态 / 缺键形状异常一律容错跳过。
+    """
+    batches = []
+    raw_batches = st.get("batches") if isinstance(st, dict) else None
+    if isinstance(raw_batches, list):
+        batches = [item for item in raw_batches if isinstance(item, dict)]
+
+    def _number(batch):
+        value = batch.get("batch")
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        return 0
+
+    batches.sort(key=_number)
+    reported = {}
+    for batch in batches:
+        run = batch.get("run")
+        blocks = run.get("blocks") if isinstance(run, dict) else None
+        if not isinstance(blocks, dict):
+            continue
+        for block_id, entry in blocks.items():
+            if isinstance(entry, dict):
+                reported[block_id] = entry
+    ids = []
+    nodes = st.get("blocks") if isinstance(st, dict) else None
+    if isinstance(nodes, list):
+        for node in nodes:
+            if isinstance(node, dict):
+                node_id = node.get("id")
+                if isinstance(node_id, str) and node_id:
+                    ids.append(node_id)
+    results = []
+    for block_id in sorted(set(ids) | set(reported)):
+        entry = reported.get(block_id)
+        results.append({
+            "id": block_id,
+            "status": entry.get("status") if entry else None,
+            "gate": entry.get("gate") if entry else None,
+        })
+    return results
+
+
 # —— 相关路径派生（完成守卫与验收 scope 检查共用的同一派生） ——
 
 def ownership_scopes(task_state) -> "list[str]":
@@ -355,7 +403,8 @@ def record_batch(repo_root, task_id, blocks, script, kind="implement",
         number = max(numbers) + 1 if numbers else 1
         merged = merge_blocks(current.get("blocks") or [], blocks)
         for existing_batch in batches:
-            if isinstance(existing_batch, dict)                     and existing_batch.get("script") == script:
+            if isinstance(existing_batch, dict) \
+                    and existing_batch.get("script") == script:
                 raise ValueError(
                     messages.TASK_BATCH_SCRIPT_REUSED
                     % (script, existing_batch.get("batch")))
@@ -821,6 +870,65 @@ def _validation_check_error(checks):
     return None
 
 
+def _validation_missing_results(st) -> "list[tuple[int, str]]":
+    """已完成但没登记任何块结果的 run 清单（(批号, run_id) 列表）。
+
+    只要求 state == "completed" 的 run 报告块结果（failed / stopped
+    的 run 不要求——它的块要么在后续批次里重新交付，要么仍然缺结
+    果，由「块全部成功」一条把门）。
+    """
+    missing = []
+    for batch in st.get("batches") or []:
+        if not isinstance(batch, dict):
+            continue
+        run = _run_of(batch)
+        if run is None:
+            continue
+        blocks = run.get("blocks")
+        if run.get("state") == "completed" and not isinstance(blocks, dict):
+            blocks = None
+        if run.get("state") == "completed" and not blocks:
+            missing.append((batch.get("batch"),
+                            run.get("run_id")))
+    return missing
+
+
+def _validation_failing_blocks(results) -> list:
+    """block_results 结果里未通过验收口径的块清单（<id>: status=<…>
+    gate=<…> 文本行）。"""
+    lines = []
+    for item in results:
+        if item.get("status") == "complete" \
+                and item.get("gate") in ("passed", "not_applicable"):
+            continue
+        lines.append("- %s: status=%s gate=%s"
+                     % (item.get("id"), item.get("status"),
+                        item.get("gate")))
+    return lines
+
+
+def _validation_gate_block_ids(st) -> "list[str]":
+    """被覆盖批次里声明了 gate 的块 id 清单（static_only 证据把门用）。
+
+    被覆盖批次 = validation 记录将覆盖的批次（本任务全部带 run 的批
+    次）；声明了 gate = 静态 blocks 节点带非空 gate 命令数组。
+    """
+    covered = set()
+    for batch in st.get("batches") or []:
+        if isinstance(batch, dict) and _run_of(batch) is not None:
+            for block_id in (batch.get("blocks") or []):
+                if isinstance(block_id, str):
+                    covered.add(block_id)
+    declared = []
+    for node in st.get("blocks") or []:
+        if not isinstance(node, dict):
+            continue
+        node_id = node.get("id")
+        if node_id in covered and node.get("gate"):
+            declared.append(node_id)
+    return sorted(declared)
+
+
 def record_validation(repo_root, task_id, status, checks=None,
                       evidence="run", summary=None) -> dict:
     """记录任务级验收（passed / failed），返回更新后的状态 dict。
@@ -835,6 +943,18 @@ def record_validation(repo_root, task_id, status, checks=None,
       repository.dirty_at_start)；passed 且 out_of_scope 非空 →
       TASK_VALIDATION_OUT_OF_SCOPE（逐条列出路径）；failed 不受范围
       检查阻挡；
+    - status == "passed" 的更严条件（在既有闸之后、写入之前追加；
+      failed 不受限）：
+        1. 结果齐全：每个 state == "completed" 的 run 都登记过块结
+           果（run.blocks 非空）→ 否则 TASK_VALIDATION_RESULT_MISSING
+           （点名批次号与 run_id）；failed / stopped 的 run 不要求；
+        2. 块全部成功：block_results 每块 status == "complete" 且
+           gate ∈ (passed, not_applicable) → 否则
+           TASK_VALIDATION_BLOCKS_NOT_PASSED（逐块点名）；
+        3. 证据口径：not_run 不能配 passed →
+           TASK_VALIDATION_EVIDENCE_NOT_RUN；static_only 只在
+           policy.allow_real_execution 为假或被覆盖批次里所有块都没
+           有 gate 时允许 → 否则 TASK_VALIDATION_STATIC_NOT_ALLOWED。
     - 锁内写入恰七键 validation 块与顶层 delivery（最近一次记录的
       交付身份）；journal validation_recorded（payload：status /
       batches / evidence）。
@@ -876,6 +996,35 @@ def record_validation(repo_root, task_id, status, checks=None,
         raise ValueError(
             messages.TASK_VALIDATION_OUT_OF_SCOPE
             % (len(report["out_of_scope"]), paths))
+    if status == "passed":
+        # 结果齐全：completed 的 run 必须登记过块结果（failed /
+        # stopped 的 run 不要求）
+        missing = _validation_missing_results(st)
+        if missing:
+            number, run_id = missing[0]
+            raise ValueError(
+                messages.TASK_VALIDATION_RESULT_MISSING
+                % (number, run_id, number, run_id))
+        # 块全部成功：每块 status == complete 且 gate ∈ (passed,
+        # not_applicable)
+        failing = _validation_failing_blocks(block_results(st))
+        if failing:
+            raise ValueError(
+                messages.TASK_VALIDATION_BLOCKS_NOT_PASSED
+                % "\n".join(failing))
+        # 证据口径：not_run 不能配 passed；static_only 只在真实执行
+        # 被禁或被覆盖批次里所有块都没有 gate 时允许
+        if evidence == "not_run":
+            raise ValueError(messages.TASK_VALIDATION_EVIDENCE_NOT_RUN)
+        if evidence == "static_only":
+            policy = st.get("policy") \
+                if isinstance(st.get("policy"), dict) else {}
+            gate_blocks = _validation_gate_block_ids(st)
+            if policy.get("allow_real_execution") is not False \
+                    and gate_blocks:
+                raise ValueError(
+                    messages.TASK_VALIDATION_STATIC_NOT_ALLOWED
+                    % ", ".join(gate_blocks))
     validation = {
         "status": status,
         "delivery": observed,
@@ -967,22 +1116,39 @@ def _ensure_review_fact_gates(st, task_id) -> None:
 
 
 def record_review(repo_root, task_id, reviewer, verdict, findings=None,
-                  max_fix_rounds=2, dispatch_agent=None) -> dict:
+                  max_fix_rounds=2, dispatch_agent=None,
+                  extra_round=False, interrupted=False) -> dict:
     """记录任务级终审裁决（pending / ship / fix-first / rethink），
     返回更新后的状态。
 
     - 形状闸同 v3.1（reviewer 非空 str；verdict ∈ REVIEW_VERDICTS；
       findings 非 None 须为非空 str；pending 不允许 findings；
       max_fix_rounds 非负 int（bool 不算）；dispatch_agent 为 str 或
-      None）；
+      None）；extra_round 只对 fix-first / rethink 有意义（其它裁决
+      给出 → ValueError）；interrupted 只对 pending 有意义（其它裁
+      决给出 → ValueError）；
+    - 重复登记幂等：已有终审记录、verdict 相同、且 review.delivery
+      与 validation.delivery 相同（中间没有新的验收）→ 直接返回当前
+      状态（不改 fix_rounds、不追加事件）；唯一例外：pending 且
+      interrupted=True 而现有 dispatch.state 不是 "interrupted"——
+      把进行中的终审改记为被中断，照常写入；已是 "interrupted" 再
+      登记则幂等；
     - 顺序闸按事实（_ensure_review_fact_gates）；不再比较时间戳；
-    - 修复轮上限同 v3.1：fix-first 且 fix_rounds + 1 > max_fix_rounds
-      → 停泊 waiting_user 后抛 TASK_REVIEW_FIX_ROUND_CAP_PARKED；
+    - 修复轮上限：fix-first / rethink 都计入（fix_rounds 加一，不再
+      归零）；fix_rounds + 1 > max_fix_rounds 且 extra_round 为假 →
+      不记录本次裁决，先把任务停泊进 waiting_user，再抛
+      TASK_REVIEW_FIX_ROUND_CAP_PARKED；extra_round=True 跳过上限检
+      查照常记录，任务因上限停泊在 waiting_user 时同一事务里转回
+      active；
+    - interrupted=True（verdict == "pending"）：记录块的
+      dispatch.state 写 "interrupted"（agent_id 取 dispatch_agent）——
+      终审待核实（review_verify）的唯一事实来源；
     - 记录块恰七键（reviewer / verdict / delivery=validation.delivery
       的深拷贝 / findings / round=裁决前 fix_rounds / dispatch /
       recorded_at）；顶层 delivery 不动——终审针对的就是验收时的那
-      份观测；fix-first 加一、rethink 归零、其余不变；
-    - journal review_recorded（payload：reviewer / verdict / round）。
+      份观测；ship 不改 fix_rounds；
+    - journal review_recorded（payload：reviewer / verdict / round；
+      extra_round 授权时附带 "extra_round": true）。
     """
     if not isinstance(reviewer, str) or reviewer == "":
         raise ValueError(
@@ -1006,20 +1172,49 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
         raise ValueError(
             messages.TASK_REVIEW_DISPATCH_AGENT_INVALID
             % (dispatch_agent,))
+    if extra_round and verdict not in ("fix-first", "rethink"):
+        raise ValueError(
+            messages.TASK_REVIEW_EXTRA_ROUND_VERDICT_INVALID % (verdict,))
+    if interrupted and verdict != "pending":
+        raise ValueError(
+            messages.TASK_REVIEW_INTERRUPTED_VERDICT_INVALID
+            % (verdict,))
     st = _load_task_state(repo_root, task_id)
     _ensure_not_terminal(st, "record_review")
     _ensure_review_fact_gates(st, task_id)
-    # 修复轮上限预检（锁外快速失败）：命中即不记录本次评审——先把活
-    # 动任务停泊进 waiting_user（一次状态事务；已是 waiting_user 不重
-    # 复迁移），再抛上限错误（R1 §8）
+    # 重复登记幂等（中间没有新验收的同一裁决）：不改 fix_rounds、不
+    # 落事件、直接返回当前状态。唯一例外：pending 且 interrupted=True
+    # 而现有 dispatch.state 尚不是 "interrupted"（把进行中的终审改记
+    # 为被中断）——照常写入；已是 "interrupted" 再登记则幂等。
+    existing = st.get("review")
+    if isinstance(existing, dict) and existing.get("verdict") == verdict:
+        validation = st.get("validation")
+        recorded_delivery = existing.get("delivery")
+        current_delivery = (validation.get("delivery")
+                            if isinstance(validation, dict) else None)
+        if isinstance(recorded_delivery, dict) \
+                and isinstance(current_delivery, dict) \
+                and delivery.compare(recorded_delivery, current_delivery):
+            dispatch_existing = existing.get("dispatch")
+            already_interrupted = (
+                isinstance(dispatch_existing, dict)
+                and dispatch_existing.get("state") == "interrupted")
+            if not (verdict == "pending" and interrupted
+                    and not already_interrupted):
+                return st
+    # 修复轮上限预检（锁外快速失败）：fix-first / rethink 命中且没有
+    # extra_round 授权 → 不记录本次评审——先把活动任务停泊进
+    # waiting_user（一次状态事务；已是 waiting_user 不重复迁移），再
+    # 抛上限错误（R1 §8）
     fix_rounds = st.get("fix_rounds")
     if isinstance(fix_rounds, bool) or not isinstance(fix_rounds, int):
         fix_rounds = 0
-    if verdict == "fix-first" and fix_rounds + 1 > max_fix_rounds:
+    if verdict in ("fix-first", "rethink") \
+            and fix_rounds + 1 > max_fix_rounds and not extra_round:
         _park_for_fix_round_cap(repo_root, task_id, st)
         raise ValueError(
             messages.TASK_REVIEW_FIX_ROUND_CAP_PARKED % (max_fix_rounds,))
-    recorded_round = {"value": None}
+    recorded = {"round": None, "extra_round": bool(extra_round)}
 
     def _mutate(current):
         # 锁内复核全部前置（事实闸 + 上限），随后写入恰七键记录块
@@ -1029,8 +1224,9 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
         if isinstance(current_fix_rounds, bool) \
                 or not isinstance(current_fix_rounds, int):
             current_fix_rounds = 0
-        if verdict == "fix-first" \
-                and current_fix_rounds + 1 > max_fix_rounds:
+        if verdict in ("fix-first", "rethink") \
+                and current_fix_rounds + 1 > max_fix_rounds \
+                and not extra_round:
             raise ValueError(
                 messages.TASK_REVIEW_FIX_ROUND_CAP
                 % (current_fix_rounds, max_fix_rounds))
@@ -1043,23 +1239,28 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
             "round": current_fix_rounds,
             "dispatch": {
                 "agent_id": dispatch_agent,
-                "state": ("dispatched" if verdict == "pending"
+                "state": ("interrupted" if verdict == "pending"
+                          and interrupted
+                          else "dispatched" if verdict == "pending"
                           else "none"),
             },
             "recorded_at": _utc_now(),
         }
-        if verdict == "fix-first":
+        if verdict in ("fix-first", "rethink"):
             current["fix_rounds"] = current_fix_rounds + 1
-        elif verdict == "rethink":
-            current["fix_rounds"] = 0
-        recorded_round["value"] = current_fix_rounds
+        recorded["round"] = current_fix_rounds
+        # extra_round 授权且任务因上限停泊在 waiting_user → 同一事务
+        # 里转回 active（waiting_user → active 迁移门放行）
+        if extra_round and current.get("status") == "waiting_user":
+            current["status"] = "active"
         return current
 
     new_state = state.update_task_state(repo_root, task_id, _mutate)
-    journal.append_event(
-        repo_root, task_id,
-        {"event": "review_recorded", "reviewer": reviewer,
-         "verdict": verdict, "round": recorded_round["value"]})
+    event = {"event": "review_recorded", "reviewer": reviewer,
+             "verdict": verdict, "round": recorded["round"]}
+    if recorded["extra_round"]:
+        event["extra_round"] = True
+    journal.append_event(repo_root, task_id, event)
     return new_state
 
 

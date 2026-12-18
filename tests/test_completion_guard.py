@@ -104,14 +104,23 @@ class CompletionGuardCase(support.GitRepoCase):
             final_review=final_review)
 
     def run_batch(self, task_id=None, nodes=("build",), run_id="run-1",
-                  run_state="completed"):
-        """compile → reserve → bind → report 一条龙，返回批号。"""
+                  run_state="completed", blocks=None):
+        """compile → reserve → bind → report 一条龙，返回批号。
+
+        blocks 缺省（None）且 run_state == "completed" 时自动上报每块
+        complete / passed（B8 合同：passed 验收要求 completed 的 run
+        都登记过块结果）。"""
         task_id = task_id or self.tid
         number = support.compile_batch(
             self.repo, task_id, [self.node(n) for n in nodes])
         support.reserve(self.repo, task_id, number)
         support.bind(self.repo, task_id, number, run_id)
-        support.report(self.repo, task_id, number, run_id, run_state)
+        reported = ({n: {"status": "complete", "gate": "passed"}
+                     for n in nodes}
+                    if (blocks is None and run_state == "completed")
+                    else blocks)
+        support.report(self.repo, task_id, number, run_id, run_state,
+                       blocks=reported)
         return number
 
     def validated_task(self, run_id="run-1"):
@@ -251,6 +260,25 @@ class TestValidationCheck(CompletionGuardCase):
             completion.VALIDATION_MISSING_REASON_TEMPLATE
             % (self.tid, "failed", self.tid), result["reason"])
 
+    def test_validation_blocks_not_passed_named(self):
+        """验收因块未成功被拦：块结果里确有未成功块 → 拦截并逐块点名
+        （detail blocks_not_passed + 理由给修复操作说明）。"""
+        self.make_task(final_review=False)
+        self.run_batch(run_id="run-1", run_state="completed",
+                       blocks={"build": {"status": "partial",
+                                         "gate": "failed"}})
+        support.validate(self.repo, self.tid, "failed")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "validation")
+        self.assertEqual(
+            result["detail"],
+            {"status": "failed",
+             "blocks_not_passed": [{"id": "build", "status": "partial",
+                                    "gate": "failed"}]})
+        self.assertIn("build: status=partial gate=failed", result["reason"])
+        self.assertIn("--kind fix", result["reason"])
+
     def test_stale_after_edit_blocks(self):
         """验收后 owned 文件编辑（交付身份变了）→ 阻断（过期分支理由）。"""
         self.make_task(final_review=False)
@@ -271,7 +299,9 @@ class TestValidationCheck(CompletionGuardCase):
         support.compile_batch(self.repo, self.tid, [node])
         support.reserve(self.repo, self.tid, 1)
         support.bind(self.repo, self.tid, 1, "run-1")
-        support.report(self.repo, self.tid, 1, "run-1", "completed")
+        support.report(self.repo, self.tid, 1, "run-1", "completed",
+                       blocks={"build": {"status": "complete",
+                                         "gate": "passed"}})
         support.validate(self.repo, self.tid, "passed")
         return target
 
@@ -392,6 +422,41 @@ class TestFinalReviewCheck(CompletionGuardCase):
         result = self.evaluate()
         self.assertEqual(result["decision"], "allow")
         self.assertEqual(self.load(self.tid)["status"], "completed")
+
+    def test_fix_first_extra_round_legal_path_completes(self):
+        """extra_round 之后的合法路径：fix-first ×2 → 上限停泊 →
+        extra_round 授权登记第三轮 → 修复 → 重新验收 → ship → 完成判
+        定 allow + completed。"""
+        self.make_task(final_review=True)
+        self.validated_task()
+        support.review(self.repo, self.tid, "fix-first")
+        self.write("src/build.py", b"fix 1\n")
+        self.run_batch(nodes=("build",), run_id="run-2",
+                       run_state="completed")
+        support.validate(self.repo, self.tid, "passed")
+        support.review(self.repo, self.tid, "fix-first")
+        self.write("src/build.py", b"fix 2\n")
+        self.run_batch(nodes=("build",), run_id="run-3",
+                       run_state="completed")
+        support.validate(self.repo, self.tid, "passed")
+        with self.assertRaises(ValueError) as cm:
+            support.review(self.repo, self.tid, "fix-first")
+        self.assertIn("fix round cap (2) reached", str(cm.exception))
+        self.assertEqual(self.load(self.tid)["status"], "waiting_user")
+        task.record_review(self.repo, self.tid, "glm-reviewer",
+                           "fix-first", extra_round=True)
+        st = self.load(self.tid)
+        self.assertEqual(st["status"], "active")
+        self.assertEqual(st["fix_rounds"], 3)
+        self.write("src/build.py", b"fix 3\n")
+        self.run_batch(nodes=("build",), run_id="run-4",
+                       run_state="completed")
+        support.validate(self.repo, self.tid, "passed")
+        support.review(self.repo, self.tid, "ship")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "allow")
+        self.assertEqual(self.load(self.tid)["status"], "completed")
+        self.assertIsNone(writer_guard.inspect(self.bound_root(self.tid)))
 
 
 # —— 5. 实施中放行（in-flight pass） ——
@@ -693,7 +758,9 @@ class TestTwoRootCompletion(support.TempRepoCase):
         support.compile_batch(self.ledger, self.tid, [bound_node])
         support.reserve(self.ledger, self.tid, 1)
         support.bind(self.ledger, self.tid, 1, "run-self")
-        support.report(self.ledger, self.tid, 1, "run-self", "completed")
+        support.report(self.ledger, self.tid, 1, "run-self", "completed",
+                       blocks={"build": {"status": "complete",
+                                         "gate": "passed"}})
         support.validate(self.ledger, self.tid, "passed")
         result = stop_gate.evaluate_completion(self.ledger, self.tid)
         self.assertEqual(

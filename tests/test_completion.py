@@ -81,15 +81,24 @@ class CompletionCase(support.GitRepoCase):
         return result
 
     def run_batch(self, task_id=None, nodes=("build",), number=None,
-                  run_id="run-1", run_state="completed"):
-        """正门走完 compile → reserve → bind → report 一条龙，返回批号。"""
+                  run_id="run-1", run_state="completed", blocks=None):
+        """正门走完 compile → reserve → bind → report 一条龙，返回批号。
+
+        blocks 缺省（None）且 run_state == "completed" 时自动上报每块
+        complete / passed（B8 合同：passed 验收要求 completed 的 run
+        都登记过块结果）。"""
         task_id = task_id or self.tid
         if number is None:
             number = support.compile_batch(
                 self.repo, task_id, [self.node(n) for n in nodes])
         support.reserve(self.repo, task_id, number)
         support.bind(self.repo, task_id, number, run_id)
-        support.report(self.repo, task_id, number, run_id, run_state)
+        reported = ({n: {"status": "complete", "gate": "passed"}
+                     for n in nodes}
+                    if (blocks is None and run_state == "completed")
+                    else blocks)
+        support.report(self.repo, task_id, number, run_id, run_state,
+                       blocks=reported)
         return number
 
     def validated_task(self, run_id="run-1"):
@@ -448,6 +457,27 @@ class TestValidationBranch(CompletionCase):
         self.assertEqual(result["detail"], {"uncovered_batches": [number]})
         self.assertIn("validate %s passed" % self.tid, result["reason"])
 
+    def test_validation_blocks_not_passed_named(self):
+        """验收因块未成功被拦：块结果里确有未成功块 → detail 逐块点名
+        （blocks_not_passed），理由给修复工作流 → 重验收的操作说明。"""
+        self.make_task(final_review=False)
+        self.run_batch(run_id="run-1", run_state="completed",
+                       blocks={"build": {"status": "failed",
+                                         "gate": "error"}})
+        support.validate(self.repo, self.tid, "failed")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "validation")
+        self.assertEqual(
+            result["detail"],
+            {"status": "failed",
+             "blocks_not_passed": [{"id": "build", "status": "failed",
+                                    "gate": "error"}]})
+        self.assertIn("build: status=failed gate=error", result["reason"])
+        self.assertIn("--kind fix", result["reason"])
+        self.assertIn("validate %s passed" % self.tid, result["reason"])
+        self.assertEqual(self.load(self.tid)["status"], "active")
+
     def test_validation_stale_blocks(self):
         """验收后 owned 文件再变（交付身份变了）→ block validation
         {stale: true}。"""
@@ -593,6 +623,42 @@ class TestAllowBranch(CompletionCase):
         """final_review=False → 验收通过即完成（无评审也 allow）。"""
         self.make_task(final_review=False)
         self.validated_task()
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "allow")
+        self.assertEqual(self.load(self.tid)["status"], "completed")
+        self.assertIsNone(writer_guard.inspect(self.bound_root(self.tid)))
+
+    def test_fix_first_extra_round_legal_path_completes(self):
+        """extra_round 之后的合法路径：fix-first ×2 → 上限停泊 → 用户
+        extra_round 授权登记第三轮 → 修复 → 重新验收 → ship 终审 →
+        完成判定 allow + completed。"""
+        self.make_task(final_review=True)
+        self.validated_task()
+        support.review(self.repo, self.tid, "fix-first")
+        self.write("src/build.py", b"fix 1\n")
+        self.run_batch(nodes=("build",), run_id="run-2",
+                       run_state="completed")
+        support.validate(self.repo, self.tid, "passed")
+        support.review(self.repo, self.tid, "fix-first")
+        self.write("src/build.py", b"fix 2\n")
+        self.run_batch(nodes=("build",), run_id="run-3", run_state="completed")
+        support.validate(self.repo, self.tid, "passed")
+        # 上限命中：不记录、停泊 waiting_user
+        with self.assertRaises(ValueError) as cm:
+            support.review(self.repo, self.tid, "fix-first")
+        self.assertIn("fix round cap (2) reached", str(cm.exception))
+        self.assertEqual(self.load(self.tid)["status"], "waiting_user")
+        # 用户明确授权追加一轮（extra_round）：记录第三轮并转回 active
+        task.record_review(self.repo, self.tid, "glm-reviewer",
+                           "fix-first", extra_round=True)
+        st = self.load(self.tid)
+        self.assertEqual(st["status"], "active")
+        self.assertEqual(st["fix_rounds"], 3)
+        # 修复 → 重新验收 → ship 终审 → 完成判定放行
+        self.write("src/build.py", b"fix 3\n")
+        self.run_batch(nodes=("build",), run_id="run-4", run_state="completed")
+        support.validate(self.repo, self.tid, "passed")
+        support.review(self.repo, self.tid, "ship")
         result = self.evaluate()
         self.assertEqual(result["decision"], "allow")
         self.assertEqual(self.load(self.tid)["status"], "completed")

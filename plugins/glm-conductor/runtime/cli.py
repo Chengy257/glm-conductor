@@ -436,48 +436,11 @@ def _ledger_needs_migration(st):
     return schema != state.SCHEMA_VERSION
 
 
-def block_results(st):
-    """每块一项 {id, status, gate}，取包含该块的最大批次号的
-    run.blocks；没有任何 run 上报过该块时 status / gate 为 None。
-    按块 id 升序。"""
-    batches = []
-    raw_batches = st.get("batches") if isinstance(st, dict) else None
-    if isinstance(raw_batches, list):
-        batches = [item for item in raw_batches if isinstance(item, dict)]
-
-    def _number(batch):
-        value = batch.get("batch")
-        if isinstance(value, int) and not isinstance(value, bool):
-            return value
-        return 0
-
-    batches.sort(key=_number)
-    reported = {}
-    for batch in batches:
-        run = batch.get("run")
-        blocks = run.get("blocks") if isinstance(run, dict) else None
-        if not isinstance(blocks, dict):
-            continue
-        for block_id, entry in blocks.items():
-            if isinstance(entry, dict):
-                reported[block_id] = entry
-    ids = []
-    nodes = st.get("blocks") if isinstance(st, dict) else None
-    if isinstance(nodes, list):
-        for node in nodes:
-            if isinstance(node, dict):
-                node_id = node.get("id")
-                if isinstance(node_id, str) and node_id:
-                    ids.append(node_id)
-    results = []
-    for block_id in sorted(set(ids) | set(reported)):
-        entry = reported.get(block_id)
-        results.append({
-            "id": block_id,
-            "status": entry.get("status") if entry else None,
-            "gate": entry.get("gate") if entry else None,
-        })
-    return results
+def task_block_results(st):
+    """task.block_results 的取值入口（块结果的单一出处在任务层；函数
+    体 import 接线 runtime.task，与 recovery_next_action 同款风格）。"""
+    from runtime import task
+    return task.block_results(st)
 
 
 def blockers(st):
@@ -509,7 +472,7 @@ def blockers(st):
         if batch.get("reservation") == "reserved" and run is None:
             phrases.append("batch %s is reserved but not submitted"
                            % number)
-    for item in block_results(st):
+    for item in task_block_results(st):
         if item["status"] in _BLOCKING_BLOCK_STATUSES:
             phrases.append("block %s reported %s"
                            % (item["id"], item["status"]))
@@ -731,7 +694,7 @@ def _render_handoff(st, observed):
                                           or "unknown"))
     lines.append("")
     lines.append("## Blocks")
-    for item in block_results(st):
+    for item in task_block_results(st):
         if item.get("status") is None:
             lines.append("- %s: not run" % item["id"])
         else:
@@ -827,7 +790,7 @@ def _handoff_object(st, observed):
         else {},
         "roles": st.get("roles") if isinstance(st.get("roles"), dict)
         else {},
-        "blocks": block_results(st),
+        "blocks": task_block_results(st),
         "batches": st.get("batches")
         if isinstance(st.get("batches"), list) else [],
         "validation": _compact_validation(validation),
@@ -1324,18 +1287,20 @@ def _cmd_validate(args):
 
 def _cmd_review(args):
     """review <task_id> <reviewer> <pending|ship|fix-first|rethink>
-    [--findings <s>] [--dispatch <agent id>] [--extra-round]：任务级
-    终审记录（修复轮上限取任务冻结的 policy.max_fix_rounds，不再读当
-    前配置）。
+    [--findings <s>] [--dispatch <agent id>] [--extra-round]
+    [--interrupted]：任务级终审记录（修复轮上限取任务冻结的
+    policy.max_fix_rounds，不再读当前配置）。
 
-    --dispatch 只在 pending 时转交；--extra-round 是用户明确授权追加
-    一轮修复（对 fix-first / rethink 有效：本次上限按冻结值 + 1 收
-    口）。修复轮上限停泊把 active 任务迁入 waiting_user——停泊且计时
-    中的载体在挂时错误输出附带停计时器的 stop 指令。"""
+    --dispatch 只在 pending 时转交；--extra-round / --interrupted
+    原样转交 task.record_review 的关键字参数（--extra-round 是用户
+    明确授权追加一轮修复，对 fix-first / rethink 有效；--interrupted
+    只与 pending 搭配，把进行中的终审改记为被中断）。修复轮上限停泊
+    与转回 active 都发生在 record_review 内——CLI 只读停泊前后的状态
+    来决定是否输出停计时器的 stop 指令。"""
     positions, flags, _multi = _parse_args(
         "review", args,
         value_flags=("--findings", "--dispatch", "--repo"),
-        boolean_flags=("--extra-round",),
+        boolean_flags=("--extra-round", "--interrupted"),
         usage=messages.CLI_USAGE_REVIEW)
     if len(positions) != 3:
         raise _UsageError(messages.CLI_USAGE_REVIEW)
@@ -1344,9 +1309,10 @@ def _cmd_review(args):
     findings = flags.get("--findings")
     dispatch_agent = flags.get("--dispatch")
     extra_round = bool(flags.get("--extra-round"))
+    interrupted = bool(flags.get("--interrupted"))
     # verdict "pending"（终审进行中登记）不允许 --findings（发现归最
     # 终裁决）；--dispatch 只在 pending 允许；--extra-round 只对
-    # fix-first / rethink 有效
+    # fix-first / rethink 有效；--interrupted 只与 pending 搭配
     if verdict == "pending" and findings is not None:
         raise ValueError(messages.CLI_REVIEW_PENDING_FINDINGS)
     if dispatch_agent is not None and verdict != "pending":
@@ -1355,16 +1321,16 @@ def _cmd_review(args):
     if extra_round and verdict not in ("fix-first", "rethink"):
         raise ValueError(
             messages.CLI_REVIEW_EXTRA_ROUND_NOT_ALLOWED % verdict)
+    if interrupted and verdict != "pending":
+        raise ValueError(
+            messages.CLI_REVIEW_INTERRUPTED_ONLY_PENDING % verdict)
 
-    # 修复轮上限取任务冻结的 policy.max_fix_rounds；--extra-round 追
-    # 加一轮（上限按冻结值 + 1 收口，一次授权恰多一轮）
+    # 修复轮上限取任务冻结的 policy.max_fix_rounds（--extra-round 不
+    # 再改上限：授权语义在 record_review 内收口）
     st_pre = state.load_state(repo, task_id)
     policy = (st_pre.get("policy") if isinstance(st_pre, dict)
               and isinstance(st_pre.get("policy"), dict) else {})
     max_fix_rounds = policy.get("max_fix_rounds")
-    if extra_round and isinstance(max_fix_rounds, int) \
-            and not isinstance(max_fix_rounds, bool):
-        max_fix_rounds = max_fix_rounds + 1
 
     # 上限停泊前的载体快照：wake_state == "armed" 时读取 carrier_id。
     # record_review 的上限停泊把 active 任务迁入 waiting_user——停泊
@@ -1382,7 +1348,9 @@ def _cmd_review(args):
         st = task.record_review(repo, task_id, reviewer, verdict,
                                 findings=findings,
                                 max_fix_rounds=max_fix_rounds,
-                                dispatch_agent=dispatch_agent)
+                                dispatch_agent=dispatch_agent,
+                                extra_round=extra_round,
+                                interrupted=interrupted)
     except ValueError as exc:
         # 停泊命中（active → waiting_user）且计时中的载体在挂 →
         # 错误输出附带 stop 指令（无计时中的载体不带 wake 键）
@@ -1536,7 +1504,7 @@ def _cmd_status(args):
             "policy": st.get("policy"),
             "roles": st.get("roles"),
             "repository": _compact_repository(repository),
-            "blocks": block_results(st),
+            "blocks": task_block_results(st),
             "batches": st.get("batches") if isinstance(
                 st.get("batches"), list) else [],
             "validation": _compact_validation(st.get("validation")),
@@ -1802,15 +1770,106 @@ def _write_config_file(path, payload):
     os.replace(str(tmp), str(path))
 
 
+def _trusted_entries_of(path):
+    """用户级文件里的 trusted_workspaces 原文清单（缺失 / 文件不存在
+    → 空清单；键存在但非 list → None——交由合并校验拒绝）。"""
+    content = _read_config_file_object(path)
+    if content is None:
+        return []
+    entries = content.get("trusted_workspaces")
+    if entries is None:
+        return []
+    if not isinstance(entries, list):
+        return None
+    return list(entries)
+
+
+def _write_trusted_workspaces(path, file_payload, trusted):
+    """config set 的两步写盘（读原对象 → 校验合并后的配置 → 原子写）：
+    只替换 trusted_workspaces 键，其余键原样保留；文件不存在时创建
+    只含该键的对象。合并后校验非空 → ValueError（退出码 2，零写盘）。"""
+    merged = copy.deepcopy(config.DEFAULTS)
+    merged.update(file_payload)
+    merged["trusted_workspaces"] = list(trusted)
+    problems = config.validate_config(merged)
+    if problems:
+        raise ValueError(
+            messages.CLI_CONFIG_SET_INVALID % "; ".join(problems))
+    payload = dict(file_payload)
+    payload["trusted_workspaces"] = list(trusted)
+    _write_config_file(path, payload)
+
+
+def _cmd_config_trust(action, repo):
+    """config trust on|off|list [--repo <path>]：信任清单只读写用户级
+    配置文件（config.user_config_path()；--user 在这里没有意义）。
+
+    - on：把 config.canonical_workspace(--repo 的值，缺省当前目录)
+      加入 trusted_workspaces；已在清单里（按 is_trusted 的规范相等
+      口径）→ 不写盘；
+    - off：删除与该工作区规范相等的全部条目（无条目可删 → 不写盘）；
+    - list：逐条给原文 / 规范形式 / 是否存在。
+    """
+    user_path = config.user_config_path()
+    workspace = config.canonical_workspace(repo)
+    current = _trusted_entries_of(user_path)
+    if current is None:
+        # 键存在但形状非法：先过合并校验，如实拒绝（零写盘）
+        content = _read_config_file_object(user_path) or {}
+        merged = copy.deepcopy(config.DEFAULTS)
+        merged.update(content)
+        problems = config.validate_config(merged)
+        raise ValueError(
+            messages.CLI_CONFIG_SET_INVALID % "; ".join(problems))
+    if action == "list":
+        entries = []
+        for raw in current:
+            entries.append({
+                "path": raw,
+                "canonical": config.canonical_workspace(raw),
+                "exists": os.path.exists(raw),
+            })
+        _emit({"scope": "user", "path": str(user_path),
+               "trusted_workspaces": list(current),
+               "workspaces": entries})
+        return 0
+    if action == "on":
+        already = config.is_trusted(
+            {"trusted_workspaces": current}, workspace)
+        if not already:
+            _write_trusted_workspaces(
+                user_path, _read_config_file_object(user_path) or {},
+                list(current) + [workspace])
+            current = list(current) + [workspace]
+        _emit({"scope": "user", "path": str(user_path),
+               "workspace": workspace, "trusted": True,
+               "already": already,
+               "trusted_workspaces": list(current)})
+        return 0
+    # off：删除与该工作区规范相等的全部条目（无条目可删 → 不写盘）
+    kept = [entry for entry in current
+            if not isinstance(entry, str)
+            or config.canonical_workspace(entry) != workspace]
+    removed = len(current) - len(kept)
+    if removed:
+        _write_trusted_workspaces(
+            user_path, _read_config_file_object(user_path) or {}, kept)
+        current = kept
+    _emit({"scope": "user", "path": str(user_path),
+           "workspace": workspace, "trusted": False,
+           "removed": removed, "trusted_workspaces": list(current)})
+    return 0
+
+
 def _cmd_config(args):
-    """config <get|set|list> [参数] [--user]：读写配置文件，让主会话
-    能用一条命令按用户的话改默认值。--user 作用于用户级配置文件，
+    """config <get|set|list|trust> [参数] [--user]：读写配置文件，让主
+    会话能用一条命令按用户的话改默认值。--user 作用于用户级配置文件，
     否则作用于项目级 <repo>/.glm-conductor/config.json。
 
     USER_ONLY_KEYS（trusted_workspaces）只认用户级文件：项目级 set
     该键 → ValueError（消息说明该键只能在用户级设置，指向 --user 与
-    `config trust`）。config trust 子命令归配置块，落地前按未知子命
-    令拒绝。"""
+    `config trust`）。config trust 只操作用户级文件（--user 给出即用
+    法错误），on / off 经 _write_trusted_workspaces 落盘。"""
     positions, flags, _multi = _parse_args(
         "config", args,
         value_flags=("--repo",),
@@ -1820,6 +1879,15 @@ def _cmd_config(args):
         raise _UsageError(messages.CLI_USAGE_CONFIG)
     subcommand = positions[0]
     repo = _resolve_repo(flags.get("--repo"))
+    if subcommand == "trust":
+        # 信任清单只操作用户级文件：--user 给出即用法错误；第二参数
+        # 必须是 on | off | list
+        if flags.get("--user"):
+            raise _UsageError(messages.CLI_USAGE_CONFIG_TRUST)
+        if len(positions) != 2 or positions[1] not in ("on", "off",
+                                                       "list"):
+            raise _UsageError(messages.CLI_USAGE_CONFIG_TRUST)
+        return _cmd_config_trust(positions[1], repo)
     if flags.get("--user"):
         path = config.user_config_path()
         scope = "user"

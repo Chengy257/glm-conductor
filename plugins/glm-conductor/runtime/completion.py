@@ -214,6 +214,17 @@ VALIDATION_MISSING_REASON_TEMPLATE = (
     "Complete the implementation workflow, then record a passed "
     "result (`validate %s passed`), and request completion again.")
 
+# 查 7 失败理由：验收未通过且块结果里确有未成功块（逐块点名
+# status / gate，理由模板补上对应的操作说明——修复工作流 → 重验收）
+VALIDATION_BLOCKS_NOT_PASSED_REASON_TEMPLATE = (
+    "Completion blocked: task %s has no passed validation record "
+    "and these blocks did not succeed:\n"
+    "%s\n"
+    "Hand the failing blocks to a fix workflow (`compile <blocks>"
+    " --task %s --kind fix`), let it run and report, then "
+    "re-validate (`validate %s passed`) and request completion "
+    "again.")
+
 # 查 7 失败理由：验收未覆盖新批次（点名批次）
 VALIDATION_UNCOVERED_REASON_TEMPLATE = (
     "Completion blocked: the validation record does not cover every "
@@ -408,6 +419,32 @@ def _ownership_reason(task_id, out_of_scope, block_ids) -> str:
 def _validation_missing_reason(task_id, status) -> str:
     """查 7 失败理由（未通过分支）：点名当前 validation.status。"""
     return VALIDATION_MISSING_REASON_TEMPLATE % (task_id, status, task_id)
+
+
+def _blocks_not_passed(results) -> "list[dict]":
+    """已上报且未达验收口径的块清单（status=None = 从未上报，不算未
+    成功——没有事实就不点名，交给缺失模板）。"""
+    failing = []
+    for item in results:
+        if item.get("status") is None:
+            continue
+        if item.get("status") != "complete" \
+                or item.get("gate") not in ("passed", "not_applicable"):
+            failing.append({"id": item.get("id"),
+                            "status": item.get("status"),
+                            "gate": item.get("gate")})
+    return failing
+
+
+def _validation_blocks_reason(task_id, failing) -> str:
+    """查 7 失败理由（块未成功分支）：逐块点名 status / gate，理由给
+    修复工作流 → 重验收的操作路径。"""
+    lines = [
+        "- %s: status=%s gate=%s" % (item["id"], item["status"],
+                                     item["gate"])
+        for item in failing]
+    return VALIDATION_BLOCKS_NOT_PASSED_REASON_TEMPLATE % (
+        task_id, "\n".join(lines), task_id, task_id)
 
 
 def _no_run_reason(task_id) -> str:
@@ -617,6 +654,15 @@ def evaluate(repo_root, task_id) -> dict:
     # 7. validation：通过、覆盖全批、交付未变
     validation = _section(st.get("validation"))
     if validation.get("status") != "passed":
+        # 块未成功分支（判定序不变：仍属同一查 7 的未通过拦截）：块
+        # 结果里确有未成功块时逐块点名并给修复操作说明
+        failing = _blocks_not_passed(task.block_results(st))
+        if failing:
+            return _block(
+                "validation",
+                {"status": validation.get("status"),
+                 "blocks_not_passed": failing},
+                _validation_blocks_reason(task_id, failing))
         return _block(
             "validation", {"status": validation.get("status")},
             _validation_missing_reason(task_id, validation.get("status")))

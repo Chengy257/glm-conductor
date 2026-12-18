@@ -210,17 +210,26 @@ class GitTaskCase(TempRepoCase):
             depends_on_batches=deps)
 
     def run_batch(self, task_id="t-main", nodes=("b1",), number=None,
-                  run_id="run-1", run_state="completed", **result_kwargs):
-        """正门走完 reserve → bind_run → record_result 一条龙。"""
+                  run_id="run-1", run_state="completed", blocks=None,
+                  **result_kwargs):
+        """正门走完 reserve → bind_run → record_result 一条龙。
+
+        blocks 缺省（None）且 run_state == "completed" 时自动上报每块
+        complete / passed（新合同：passed 验收要求 completed 的 run 都
+        登记过块结果）；显式给出 None 以外的值即原样转交。"""
+        auto = ({node: {"status": "complete", "gate": "passed"}
+                 for node in nodes}
+                if (blocks is None and run_state == "completed") else blocks)
         self.make_batch(task_id, nodes=nodes, number=number)
         st = task.reserve(self.repo, task_id, number or 1)
         task.bind_run(self.repo, task_id, number or 1, run_id)
         task.record_result(self.repo, task_id, number or 1, run_id,
-                           run_state, **result_kwargs)
+                           run_state, blocks=auto, **result_kwargs)
         return st
 
     def validated_task(self, task_id="t-main"):
-        """正门构造「一批已绑定 run 并验收通过」的任务。"""
+        """正门构造「一批已绑定 run 并验收通过」的任务（completed 的
+        run 自动上报 complete / passed 的块结果）。"""
         self.run_batch(task_id, run_id="run-1", run_state="completed")
         return task.record_validation(self.repo, task_id, "passed")
 
@@ -793,7 +802,9 @@ class TestRecordResult(GitTaskCase):
         st = task.record_result(self.repo, "t-main", 1, "run-1", "running",
                                 blocks=replaced)
         self.assertEqual(st["batches"][0]["run"]["blocks"], replaced)
-        task.record_result(self.repo, "t-main", 1, "run-1", "completed")
+        task.record_result(self.repo, "t-main", 1, "run-1", "completed",
+                           blocks={"b1": {"status": "complete",
+                                          "gate": "passed"}})
         task.record_validation(self.repo, "t-main", "passed")
 
 
@@ -953,6 +964,127 @@ class TestRecordValidation(GitTaskCase):
                                        checks=bad_checks)
         self.assertEqual(self.state_bytes("t-main"), before)
 
+    def test_validation_completed_run_without_results_rejected(self):
+        """passed 新闸一：completed 的 run 没登记块结果 → 拒绝（点名批
+        号与 run_id）；failed 的 run 不要求块结果。"""
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        task.bind_run(self.repo, "t-main", 1, "run-1")
+        task.record_result(self.repo, "t-main", 1, "run-1", "completed")
+        with self.assertRaises(ValueError) as cm:
+            task.record_validation(self.repo, "t-main", "passed")
+        self.assertIn("batch 1's run 'run-1' completed without",
+                      str(cm.exception))
+        self.assertIn("--blocks", str(cm.exception))
+        # errored 的 run 不要求块结果（非 completed 状态的验收照常可记）
+        task.record_result(self.repo, "t-main", 1, "run-1", "errored")
+        st = task.record_validation(self.repo, "t-main", "failed")
+        self.assertEqual(st["validation"]["status"], "failed")
+
+    def test_validation_blocks_not_passed_rejected(self):
+        """passed 新闸二：块结果里有未成功块 → 拒绝并逐块点名；从未上
+        报的块写 status=None gate=None。"""
+        self.start()
+        self.make_batch(nodes=("b1", "b2"))
+        task.reserve(self.repo, "t-main", 1)
+        task.bind_run(self.repo, "t-main", 1, "run-1")
+        task.record_result(
+            self.repo, "t-main", 1, "run-1", "completed",
+            blocks={"b1": {"status": "complete", "gate": "passed"},
+                    "b2": {"status": "partial", "gate": "failed"}})
+        with self.assertRaises(ValueError) as cm:
+            task.record_validation(self.repo, "t-main", "passed")
+        self.assertIn("b2: status=partial gate=failed", str(cm.exception))
+        # 从未上报的块（b3 在后续批次声明）→ status=None gate=None 点名
+        self.make_batch(nodes=("b3",), number=2)
+        task.reserve(self.repo, "t-main", 2)
+        task.bind_run(self.repo, "t-main", 2, "run-2")
+        task.record_result(
+            self.repo, "t-main", 2, "run-2", "completed",
+            blocks={"b3": {"status": "failed", "gate": "error"}})
+        with self.assertRaises(ValueError) as cm2:
+            task.record_validation(self.repo, "t-main", "passed")
+        self.assertIn("b2: status=partial gate=failed", str(cm2.exception))
+        self.assertIn("b3: status=failed gate=error", str(cm2.exception))
+
+    def test_validation_not_run_evidence_rejected(self):
+        """passed 新闸三 a：evidence=not_run 不能配 passed。"""
+        self.start()
+        self.run_batch(run_id="run-1", run_state="completed")
+        with self.assertRaises(ValueError) as cm:
+            task.record_validation(self.repo, "t-main", "passed",
+                                   evidence="not_run")
+        self.assertIn("not_run", str(cm.exception))
+
+    def test_validation_static_only_gated(self):
+        """passed 新闸三 b：static_only 只在 allow_real_execution 为假
+        或被覆盖批次里所有块都没有 gate 时允许。"""
+        # 块声明了 gate → static_only 拒绝（点名声明 gate 的块）
+        node = self.node("b1")
+        node["gate"] = ["python3", "-m", "unittest"]
+        self.start()
+        task.record_batch(self.repo, "t-main", [node],
+                          self.script_for("t-main", 1))
+        task.reserve(self.repo, "t-main", 1)
+        task.bind_run(self.repo, "t-main", 1, "run-1")
+        task.record_result(
+            self.repo, "t-main", 1, "run-1", "completed",
+            blocks={"b1": {"status": "complete", "gate": "passed"}})
+        with self.assertRaises(ValueError) as cm:
+            task.record_validation(self.repo, "t-main", "passed",
+                                   evidence="static_only")
+        self.assertIn("static_only", str(cm.exception))
+        self.assertIn("b1", str(cm.exception))
+        # 收尾 t-main 释放写者守卫（同一仓库只能有一个任务持预约）
+        task.cancel(self.repo, "t-main")
+        # 块没有 gate → static_only 放行
+        self.start(task_id="t-nogate")
+        self.make_batch(task_id="t-nogate", nodes=("b1",))
+        task.reserve(self.repo, "t-nogate", 1)
+        task.bind_run(self.repo, "t-nogate", 1, "run-1")
+        task.record_result(
+            self.repo, "t-nogate", 1, "run-1", "completed",
+            blocks={"b1": {"status": "complete", "gate": "passed"}})
+        st = task.record_validation(self.repo, "t-nogate", "passed",
+                                    evidence="static_only")
+        self.assertEqual(st["validation"]["evidence"], "static_only")
+        # 收尾 t-nogate 释放写者守卫
+        task.cancel(self.repo, "t-nogate")
+        # allow_real_execution=False → 即使有 gate 也放行
+        self.start(task_id="t-noreal",
+                   policy=valid_policy(allow_real_execution=False))
+        self.make_batch(task_id="t-noreal", nodes=("b1",))
+        task.reserve(self.repo, "t-noreal", 1)
+        task.bind_run(self.repo, "t-noreal", 1, "run-1")
+        task.record_result(
+            self.repo, "t-noreal", 1, "run-1", "completed",
+            blocks={"b1": {"status": "complete", "gate": "passed"}})
+        st = task.record_validation(self.repo, "t-noreal", "passed",
+                                    evidence="static_only")
+        self.assertEqual(st["validation"]["evidence"], "static_only")
+
+    def test_validation_skipped_dependency_then_fix_passes(self):
+        """块在早期批次 skipped_dependency、在后续修复批次 complete →
+        block_results 取最大批次的条目 → passed 可通过。"""
+        self.start()
+        self.make_batch(nodes=("b1", "b2"))
+        task.reserve(self.repo, "t-main", 1)
+        task.bind_run(self.repo, "t-main", 1, "run-1")
+        task.record_result(
+            self.repo, "t-main", 1, "run-1", "completed",
+            blocks={"b1": {"status": "complete", "gate": "passed"},
+                    "b2": {"status": "skipped_dependency",
+                           "gate": "not_applicable"}})
+        self.make_batch(nodes=("b2",), number=2, kind="fix")
+        task.reserve(self.repo, "t-main", 2)
+        task.bind_run(self.repo, "t-main", 2, "run-2")
+        task.record_result(
+            self.repo, "t-main", 2, "run-2", "completed",
+            blocks={"b2": {"status": "complete", "gate": "passed"}})
+        st = task.record_validation(self.repo, "t-main", "passed")
+        self.assertEqual(st["validation"]["status"], "passed")
+
     def test_validation_terminal_and_missing(self):
         self.start(task_id="t-term")
         self.run_batch(task_id="t-term", run_id="run-1",
@@ -996,7 +1128,9 @@ class TestRecordReview(GitTaskCase):
                       str(cm.exception))
         self.assertIn("2", str(cm.exception))
         # 记到终态后仍拒绝：带 run 但不在 validation.batches 里
-        task.record_result(self.repo, "t-main", 2, "run-2", "completed")
+        task.record_result(
+            self.repo, "t-main", 2, "run-2", "completed",
+            blocks={"b2": {"status": "complete", "gate": "passed"}})
         with self.assertRaises(ValueError) as cm2:
             task.record_review(self.repo, "t-main", "glm-reviewer", "ship")
         self.assertIn("missing from the validation record or still in",
@@ -1021,13 +1155,16 @@ class TestRecordReview(GitTaskCase):
         s3 = task.record_review(self.repo, "t-main", "glm-reviewer",
                                 "fix-first", max_fix_rounds=2)
         self.assertEqual(s3["fix_rounds"], 2)
-        # 上限命中：不记录评审，任务停泊 waiting_user
+        # 交付又变（修复改了 owned 文件）、重新验收 → 上限命中：不记录
+        # 评审，任务停泊 waiting_user（交付变了才不算重复登记）
+        self.write("src/b1.py", b"fixed content\n")
         task.record_validation(self.repo, "t-main", "passed")
         with self.assertRaises(ValueError) as cm:
             task.record_review(self.repo, "t-main", "glm-reviewer",
                                "fix-first", max_fix_rounds=2)
         self.assertIn("fix round cap (2) reached", str(cm.exception))
         self.assertIn("parked in waiting_user", str(cm.exception))
+        self.assertIn("--extra-round", str(cm.exception))
         st = state.load_state(self.repo, "t-main")
         self.assertEqual(st["status"], "waiting_user")
         self.assertEqual(st["fix_rounds"], 2)
@@ -1075,13 +1212,133 @@ class TestRecordReview(GitTaskCase):
         task.record_validation(self.repo, "t-main", "passed")
         s2 = task.record_review(self.repo, "t-main", "glm-reviewer",
                                 "rethink")
-        self.assertEqual(s2["fix_rounds"], 0)
+        # rethink 与 fix-first 同样加一（重做也消耗预算，不再归零）
+        self.assertEqual(s2["fix_rounds"], 2)
         self.assertEqual(s2["review"]["round"], 1)
         review_events = journal.tail_events(self.repo, "t-main",
                                             event="review_recorded")
         self.assertEqual([e["round"] for e in review_events], [0, 1])
         self.assertEqual(review_events[0]["reviewer"], "glm-reviewer")
         self.assertEqual(review_events[0]["verdict"], "fix-first")
+
+    def test_review_repeat_same_verdict_idempotent(self):
+        """重复登记幂等：同一裁决 + 中间没有新验收（交付一致）→ 直接返
+        回当前状态（fix_rounds 不动、recorded_at 不动、零新事件）；对
+        四个裁决都成立。"""
+        for verdict in ("pending", "ship", "fix-first", "rethink"):
+            task_id = "t-idem-" + verdict.replace("-", "")
+            self.start(task_id=task_id)
+            self.validated_task(task_id)
+            first = task.record_review(self.repo, task_id, "glm-reviewer",
+                                       verdict, max_fix_rounds=2)
+            rounds = [event.get("event")
+                      for event in journal.read_events(self.repo, task_id)]
+            self.assertEqual(rounds.count("review_recorded"), 1)
+            again = task.record_review(self.repo, task_id, "glm-reviewer",
+                                       verdict, max_fix_rounds=2)
+            # 状态零改动：fix_rounds / review 块原样
+            self.assertEqual(again["fix_rounds"], first["fix_rounds"])
+            self.assertEqual(again["review"], first["review"])
+            rounds = [event.get("event")
+                      for event in journal.read_events(self.repo, task_id)]
+            self.assertEqual(rounds.count("review_recorded"), 1)
+            self.assertEqual(rounds.count("waiting_user"), 0)
+            # 复原夹具（写者守卫随终态释放）
+            task.complete(self.repo, task_id)
+
+    def test_review_same_verdict_after_new_validation_not_duplicate(self):
+        """中间有过新验收（交付真的变了）的同裁决不算重复：照常加一并
+        记录。"""
+        self.start()
+        self.validated_task()
+        first = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                   "fix-first", max_fix_rounds=3)
+        self.assertEqual(first["fix_rounds"], 1)
+        # 修复改动 owned 文件 → 重新验收（新交付）→ 同裁决再登记不算重复
+        self.write("src/b1.py", b"fix applied\n")
+        task.record_validation(self.repo, "t-main", "passed")
+        second = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                    "fix-first", max_fix_rounds=3)
+        self.assertEqual(second["fix_rounds"], 2)
+        self.assertEqual(second["review"]["round"], 1)
+        events = journal.tail_events(self.repo, "t-main",
+                                     event="review_recorded")
+        self.assertEqual(len(events), 2)
+
+    def test_review_rethink_cap_parks(self):
+        """上限对 rethink 同样停泊（fix_rounds + 1 > max 且无授权）。"""
+        self.start()
+        self.validated_task()
+        with self.assertRaises(ValueError) as cm:
+            task.record_review(self.repo, "t-main", "glm-reviewer",
+                               "rethink", max_fix_rounds=0)
+        self.assertIn("fix round cap (0) reached", str(cm.exception))
+        self.assertIn("parked in waiting_user", str(cm.exception))
+        st = state.load_state(self.repo, "t-main")
+        self.assertEqual(st["status"], "waiting_user")
+        self.assertIsNone(st["review"])
+        self.assertEqual(st["fix_rounds"], 0)
+
+    def test_review_extra_round_unpark_payload_and_verdict_gate(self):
+        """extra_round：跳过上限照常加一并记录；停泊中的任务同一事务
+        转回 active；journal payload 带 extra_round: true；对其它裁决
+        给出 ValueError。"""
+        self.start()
+        self.validated_task()
+        task.record_review(self.repo, "t-main", "glm-reviewer",
+                           "fix-first", max_fix_rounds=2)
+        self.write("src/b1.py", b"fix 1\n")
+        task.record_validation(self.repo, "t-main", "passed")
+        task.record_review(self.repo, "t-main", "glm-reviewer",
+                           "fix-first", max_fix_rounds=2)
+        self.write("src/b1.py", b"fix 2\n")
+        task.record_validation(self.repo, "t-main", "passed")
+        with self.assertRaises(ValueError):
+            task.record_review(self.repo, "t-main", "glm-reviewer",
+                               "fix-first", max_fix_rounds=2)
+        self.assertEqual(
+            state.load_state(self.repo, "t-main")["status"],
+            "waiting_user")
+        # 用户明确授权追加一轮：照常记录 + 转回 active + payload 标记
+        st = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                "fix-first", max_fix_rounds=2,
+                                extra_round=True)
+        self.assertEqual(st["status"], "active")
+        self.assertEqual(st["fix_rounds"], 3)
+        self.assertEqual(st["review"]["round"], 2)
+        event = journal.tail_events(self.repo, "t-main",
+                                    event="review_recorded")[-1]
+        self.assertIs(event.get("extra_round"), True)
+        # extra_round 对 ship 给出被拒
+        with self.assertRaises(ValueError) as cm2:
+            task.record_review(self.repo, "t-main", "glm-reviewer",
+                               "ship", extra_round=True)
+        self.assertIn("extra_round", str(cm2.exception))
+
+    def test_review_pending_interrupted_records_dispatch_state(self):
+        """interrupted=True（仅 pending）：dispatch.state 记 interrupted
+        （agent_id 保留传入值）；重复登记 interrupted 幂等；非 pending
+        给出 interrupted → ValueError。"""
+        self.start()
+        self.validated_task()
+        st = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                "pending", dispatch_agent="agent-7",
+                                interrupted=True)
+        self.assertEqual(st["review"]["dispatch"],
+                         {"agent_id": "agent-7",
+                          "state": "interrupted"})
+        self.assertEqual(self.journal_names().count("review_recorded"), 1)
+        # 已是 interrupted 再登记一次 → 幂等（不落新事件）
+        again = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                   "pending", dispatch_agent="agent-7",
+                                   interrupted=True)
+        self.assertEqual(again["review"], st["review"])
+        self.assertEqual(self.journal_names().count("review_recorded"), 1)
+        # 非 pending 给出 interrupted → ValueError
+        with self.assertRaises(ValueError) as cm:
+            task.record_review(self.repo, "t-main", "glm-reviewer",
+                               "ship", interrupted=True)
+        self.assertIn("interrupted", str(cm.exception))
 
     def test_review_shape_gates(self):
         self.start()
@@ -1338,6 +1595,31 @@ class TestDerivedHelpers(unittest.TestCase):
         self.assertEqual(
             [b["batch"] for b in task.in_flight_batches(st)], [1, 3])
         self.assertEqual(task.in_flight_batches({}), [])
+
+    def test_block_results(self):
+        """block_results：取包含该块的最大批次号的 run.blocks（后到覆
+        盖先到）；从未上报 → status / gate 为 None；按块 id 升序。"""
+        st = {
+            "blocks": [{"id": "b2"}, {"id": "b1"}],
+            "batches": [
+                {"batch": 1, "run": {"blocks": {
+                    "b1": {"status": "complete", "gate": "passed"},
+                    "b2": {"status": "partial", "gate": "failed"}}}},
+                {"batch": 2, "run": {"blocks": {
+                    "b2": {"status": "complete",
+                           "gate": "not_applicable"}}}},
+            ],
+        }
+        self.assertEqual(task.block_results(st), [
+            {"id": "b1", "status": "complete", "gate": "passed"},
+            {"id": "b2", "status": "complete", "gate": "not_applicable"},
+        ])
+        # 从未上报的块 → None / None；声明序不影响输出序（升序）
+        st_none = {"blocks": [{"id": "b1"}], "batches": []}
+        self.assertEqual(task.block_results(st_none),
+                         [{"id": "b1", "status": None, "gate": None}])
+        self.assertEqual(task.block_results({}), [])
+        self.assertEqual(task.block_results(None), [])
 
     def test_ownership_scopes(self):
         st = {"blocks": [

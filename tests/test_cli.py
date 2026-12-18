@@ -166,9 +166,14 @@ class CliCase(support.GitRepoCase):
         code, p = self.run_cli("launch", task_id, run_id, "--batch",
                                str(batch), "--repo", self.repo)
         assert code == 0, p
+        # completed 的 run 必须登记块结果（B8 合同：passed 验收要求）
+        result_blocks = self.write_json(
+            src + "/result-blocks.json",
+            {node_id: {"status": "complete", "gate": "passed"}})
         code, p = self.run_cli("result", task_id, "--batch", str(batch),
                                "--run", run_id, "--state", "completed",
                                "--source", "host_observed",
+                               "--blocks", result_blocks,
                                "--repo", self.repo)
         assert code == 0, p
         code, p = self.run_cli("validate", task_id, "passed",
@@ -821,6 +826,10 @@ class TestValidate(CliCase):
                      "--repo", self.repo)
         self.run_cli("result", "t-1", "--batch", "1", "--run", "run-1",
                      "--state", "completed", "--source", "host_observed",
+                     "--blocks", self.write_json("src/a/rblocks.json", {
+                         "impl-a": {"status": "complete", "gate": "passed"},
+                         "impl-b": {"status": "complete",
+                                    "gate": "not_applicable"}}),
                      "--repo", self.repo)
         code, p = self.run_cli(
             "validate", "t-1", "passed", "--summary", "verified locally",
@@ -858,12 +867,39 @@ class TestValidate(CliCase):
                      "--repo", self.repo)
         self.run_cli("result", "t-1", "--batch", "1", "--run", "run-1",
                      "--state", "completed", "--source", "host_observed",
+                     "--blocks", self.write_json("src/a/rblocks.json", {
+                         "impl-a": {"status": "complete", "gate": "passed"},
+                         "impl-b": {"status": "complete",
+                                    "gate": "not_applicable"}}),
                      "--repo", self.repo)
         code, p = self.run_cli(
             "validate", "t-1", "passed", "--evidence", "static_only",
             "--repo", self.repo)
         self.assertEqual(code, 0, p)
         self.assertEqual(p["validation"]["evidence"], "static_only")
+        # 块声明了 gate 时 static_only 不被允许（逐块点名）；先收尾 t-1
+        # 释放写者守卫（同一仓库只能有一个任务持预约）
+        self.run_cli("finish", "t-1", "cancel", "--repo", self.repo)
+        self.run_cli("start", "t-2", "goal", "--blocks",
+                     self.gated_blocks(), "--repo", self.repo)
+        self.run_cli("compile", self.gated_blocks(), "--task", "t-2",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-2", "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", "t-2", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        self.run_cli("result", "t-2", "--batch", "1", "--run", "run-1",
+                     "--state", "completed", "--source", "host_observed",
+                     "--blocks", self.write_json("src/a/rblocks-2.json", {
+                         "impl-a": {"status": "complete", "gate": "passed"},
+                         "impl-b": {"status": "complete",
+                                    "gate": "not_applicable"}}),
+                     "--repo", self.repo)
+        code, p = self.run_cli(
+            "validate", "t-2", "passed", "--evidence", "static_only",
+            "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("static_only", p["error"])
+        self.assertIn("impl-a", p["error"])
 
     def test_validate_empty_command_rejected(self):
         blocks = self.blocks_file()
@@ -970,18 +1006,32 @@ class TestReview(CliCase):
         self.assertEqual(code, 2)
         self.assertIn("--extra-round", p["error"])
 
+    def _advance_fix_round(self, task_id, step):
+        """修复轮推进基座：改 owned 文件（交付真的变了）+ 重新验收。
+        交付不变的同裁决重复登记是幂等的——推进修复轮必须交付变化。"""
+        (Path(self.repo) / "src" / "a" / (
+            "fix-%d.txt" % step)).write_bytes(b"fix\n")
+        code, p = self.run_cli("validate", task_id, "passed",
+                               "--repo", self.repo)
+        assert code == 0, p
+
     def test_review_fix_round_cap_parks(self):
-        # 缺省冻结上限 2：两次 fix-first 后第三次停泊 waiting_user
+        # 缺省冻结上限 2：两次 fix-first（中间各一轮修复 + 重新验收）
+        # 后第三次停泊 waiting_user
         self.setup_full("t-1")
+        self._advance_fix_round("t-1", 1)
         self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
                      "--repo", self.repo)
+        self._advance_fix_round("t-1", 2)
         self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
                      "--repo", self.repo)
+        self._advance_fix_round("t-1", 3)
         code, p = self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
                                "--repo", self.repo)
         self.assertEqual(code, 2)
         self.assertIn("fix round cap (2) reached", p["error"])
         self.assertIn("parked in waiting_user", p["error"])
+        self.assertIn("--extra-round", p["error"])
         loaded = state.load_state(self.repo, "t-1")
         self.assertEqual(loaded["status"], "waiting_user")
         self.assertEqual(loaded["fix_rounds"], 2)
@@ -990,10 +1040,13 @@ class TestReview(CliCase):
     def test_review_cap_park_reports_stop_for_armed_timer(self):
         # 停泊且计时中的载体在挂 → 错误输出附带停计时器的 stop 指令
         self.setup_full("t-1")
+        self._advance_fix_round("t-1", 1)
         self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
                      "--repo", self.repo)
+        self._advance_fix_round("t-1", 2)
         self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
                      "--repo", self.repo)
+        self._advance_fix_round("t-1", 3)
         self.run_cli("wake", "t-1", "--armed", "bg-task-77",
                      "--wake-at", EXPECTED_WAKE_AT, "--repo", self.repo)
         code, p = self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
@@ -1008,12 +1061,16 @@ class TestReview(CliCase):
         self.assertEqual(loaded["resume"]["carrier_id"], "bg-task-77")
 
     def test_review_extra_round_grants_one_more_round(self):
-        # 用户明确授权追加一轮：上限按冻结值 + 1 收口，verdict 落账
+        # 用户明确授权追加一轮：停泊后 --extra-round 照常登记（授权在
+        # record_review 内收口：跳过上限、转回 active、payload 标记）
         self.setup_full("t-1")
+        self._advance_fix_round("t-1", 1)
         self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
                      "--repo", self.repo)
+        self._advance_fix_round("t-1", 2)
         self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
                      "--repo", self.repo)
+        self._advance_fix_round("t-1", 3)
         code, p = self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
                                "--repo", self.repo)
         self.assertEqual(code, 2)  # 上限命中停泊
@@ -1022,25 +1079,51 @@ class TestReview(CliCase):
         self.assertEqual(code, 0, p)
         self.assertEqual(p["fix_rounds"], 3)
         loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["status"], "active")
         self.assertEqual(loaded["fix_rounds"], 3)
         self.assertEqual(loaded["review"]["verdict"], "fix-first")
 
     def test_review_extra_round_not_reusable_indefinitely(self):
         # 一次授权恰多一轮：新一轮命中上限时需要再次显式授权
         self.setup_full("t-1")
+        self._advance_fix_round("t-1", 1)
         self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
                      "--repo", self.repo)
+        self._advance_fix_round("t-1", 2)
         self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
                      "--repo", self.repo)
+        self._advance_fix_round("t-1", 3)
         self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
-                     "--repo", self.repo)
+                     "--repo", self.repo)  # 停泊
         self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
                      "--extra-round", "--repo", self.repo)  # 3（授权多一轮）
+        self._advance_fix_round("t-1", 4)
         code, p = self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
                                "--repo", self.repo)
         self.assertEqual(code, 2)
         # 停泊消息报的是冻结上限（2），不是当前轮数
         self.assertIn("fix round cap (2) reached", p["error"])
+
+    def test_review_interrupted_records_dispatch_state(self):
+        # --interrupted 只与 pending 搭配：pending 被中断登记
+        # dispatch.state=interrupted；非 pending 给出 → 用法错误
+        self.setup_full("t-1")
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "ship",
+                               "--interrupted", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("--interrupted", p["error"])
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "pending",
+                               "--dispatch", "agent-9", "--interrupted",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["review"]["dispatch"],
+                         {"agent_id": "agent-9", "state": "interrupted"})
+        # 已是 interrupted 再登记一次 → 幂等成功
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "pending",
+                               "--dispatch", "agent-9", "--interrupted",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["review"]["dispatch"]["state"], "interrupted")
 
     def test_review_invalid_verdict(self):
         self.setup_full("t-1")
@@ -1074,7 +1157,12 @@ class TestFinish(CliCase):
                      "--repo", self.repo)
         self.run_cli("result", "t-complete", "--batch", "1",
                      "--run", "run-1", "--state", "completed",
-                     "--source", "host_observed", "--repo", self.repo)
+                     "--source", "host_observed",
+                     "--blocks", self.write_json("src/a/rblocks.json", {
+                         "impl-a": {"status": "complete", "gate": "passed"},
+                         "impl-b": {"status": "complete",
+                                    "gate": "not_applicable"}}),
+                     "--repo", self.repo)
         self.run_cli("validate", "t-complete", "passed",
                      "--repo", self.repo)
         code, p = self.run_cli("finish", "t-complete", "complete",
@@ -1192,6 +1280,10 @@ class TestFinish(CliCase):
                      "--repo", self.repo)
         self.run_cli("result", "t-1", "--batch", "1", "--run", "run-1",
                      "--state", "completed", "--source", "host_observed",
+                     "--blocks", self.write_json("src/a/rblocks.json", {
+                         "impl-a": {"status": "complete", "gate": "passed"},
+                         "impl-b": {"status": "complete",
+                                    "gate": "not_applicable"}}),
                      "--repo", self.repo)
         self.run_cli("validate", "t-1", "passed", "--repo", self.repo)
         self.run_cli("wake", "t-1", "--armed", "bg-task-77",
@@ -1890,8 +1982,105 @@ class TestConfig(CliCase):
     def test_config_unknown_subcommand(self):
         code, p = self.run_cli("config", "tail", "--repo", self.repo)
         self.assertEqual(code, 2)
-        code, p = self.run_cli("config", "trust", "on", "--repo", self.repo)
+        code, p = self.run_cli("config", "trust", "--repo", self.repo)
         self.assertEqual(code, 2)
+        code, p = self.run_cli("config", "trust", "bogus", "--repo",
+                               self.repo)
+        self.assertEqual(code, 2)
+
+    def test_config_trust_on_off_list_roundtrip(self):
+        home = os.environ[config.ENV_HOME]
+        # on：把规范根加入用户级清单；输出键集合恰六键
+        code, p = self.run_cli("config", "trust", "on", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(sorted(p.keys()),
+                         ["already", "path", "scope", "trusted",
+                          "trusted_workspaces", "workspace"])
+        self.assertEqual(p["scope"], "user")
+        self.assertEqual(p["path"], str(config.user_config_path()))
+        self.assertIs(p["trusted"], True)
+        self.assertIs(p["already"], False)
+        self.assertEqual(p["trusted_workspaces"],
+                         [config.canonical_workspace(self.repo)])
+        # 用户级文件已创建，项目级文件不被创建（只动用户级文件）
+        self.assertTrue(os.path.isfile(os.path.join(home, "config.json")))
+        self.assertFalse(os.path.isfile(
+            os.path.join(self.repo, ".glm-conductor", "config.json")))
+        # 重复 on：已在清单 → 不写盘（文件字节不变）、already: true
+        before = Path(home, "config.json").read_bytes()
+        code, p = self.run_cli("config", "trust", "on", "--repo",
+                               self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertIs(p["already"], True)
+        self.assertEqual(p["trusted_workspaces"],
+                         [config.canonical_workspace(self.repo)])
+        self.assertEqual(Path(home, "config.json").read_bytes(), before)
+        # list：输出键集合恰四键；逐条给原文 / 规范 / 是否存在
+        code, p = self.run_cli("config", "trust", "list", "--repo",
+                               self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(sorted(p.keys()),
+                         ["path", "scope", "trusted_workspaces",
+                          "workspaces"])
+        self.assertEqual(p["scope"], "user")
+        self.assertEqual(p["trusted_workspaces"],
+                         [config.canonical_workspace(self.repo)])
+        self.assertEqual(p["workspaces"], [{
+            "path": config.canonical_workspace(self.repo),
+            "canonical": config.canonical_workspace(self.repo),
+            "exists": True,
+        }])
+        # off：删除与该工作区规范相等的条目 → 删到空
+        code, p = self.run_cli("config", "trust", "off", "--repo",
+                               self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(sorted(p.keys()),
+                         ["path", "removed", "scope", "trusted",
+                          "trusted_workspaces", "workspace"])
+        self.assertIs(p["trusted"], False)
+        self.assertEqual(p["removed"], 1)
+        self.assertEqual(p["trusted_workspaces"], [])
+        # 删到空后再 off：零条目可删 → 不写盘（removed 0）
+        before = Path(home, "config.json").read_bytes()
+        code, p = self.run_cli("config", "trust", "off", "--repo",
+                               self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["removed"], 0)
+        self.assertEqual(Path(home, "config.json").read_bytes(), before)
+        # get 侧可见信任清单（用户级键）
+        code, p = self.run_cli("config", "get", "trusted_workspaces",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertEqual(p["value"], [])
+
+    def test_config_trust_user_flag_and_multi_entries(self):
+        home = os.environ[config.ENV_HOME]
+        # --user 给出即用法错误（trust 恒操作用户级文件）
+        for extra in (["--user"], ["--user", "on"], ["on", "--user"]):
+            code, p = self.run_cli("config", "trust", *extra, "on",
+                                   "--repo", self.repo)
+            self.assertEqual(code, 2, p)
+            self.assertIn("trust", p["error"])
+        # 清单已有别的条目 → on 保留既有条目；off 只删本工作区条目
+        with open(os.path.join(home, "config.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump({"trusted_workspaces": ["C:/elsewhere/repo"]},
+                      handle)
+        code, p = self.run_cli("config", "trust", "on", "--repo",
+                               self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertIs(p["already"], False)
+        self.assertEqual(p["trusted_workspaces"],
+                         ["C:/elsewhere/repo",
+                          config.canonical_workspace(self.repo)])
+        # 项目级配置文件不被创建
+        self.assertFalse(os.path.isfile(
+            os.path.join(self.repo, ".glm-conductor", "config.json")))
+        code, p = self.run_cli("config", "trust", "off", "--repo",
+                               self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["removed"], 1)
+        self.assertEqual(p["trusted_workspaces"], ["C:/elsewhere/repo"])
 
     def test_config_set_peak_keys(self):
         code, p = self.run_cli("config", "set", "skip_peak_hours",
