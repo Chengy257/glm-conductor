@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""GLM Conductor v3 运行层 CLI（v3 P1-C：10 个动词命令的薄壳操作面）。
+"""GLM Conductor v3.2 运行层 CLI（合同 2.5：13 个动词命令的薄壳操作面）。
 
 职责：
-    以单行 JSON stdout 的手写参数解析薄壳提供 10 个动词命令：
-    start / compile / launch / validate / review / finish / status /
-    wake / config / doctor。校验与变换全部在领域层（runtime.config /
-    runtime.resume / runtime.state / runtime.task / runtime.workflow
-    .compiler / runtime.writer_guard / runtime.quota.resolver），本模
-    块只做参数解析、调用领域层、输出单行 JSON、退出码映射。
+    以单行 JSON stdout 的手写参数解析薄壳提供 13 个动词命令：
+    start / compile / reserve / launch / result / validate / review /
+    finish / status / wake / config / doctor / handoff。校验与变换全
+    部在领域层（runtime.config / runtime.resume / runtime.state /
+    runtime.task / runtime.workflow.compiler / runtime.writer_guard /
+    runtime.completion / runtime.recovery / runtime.delivery /
+    runtime.quota.resolver），本模块只做参数解析、调用领域层、输出单
+    行 JSON、退出码映射；任务要冻结的 policy / roles 也在这里从
+    config.load_config_with_sources 的结果构造（effective_policy /
+    frozen_roles），status / handoff 的呈现面同样在本模块。
 
 调用形态：
     python3 plugins/glm-conductor/runtime/cli.py <command> [位置参数]
@@ -38,9 +42,10 @@ OwnershipConflictError / OwnershipError 不是 ValueError 子类，统一
     友好，沿用 v2 CLI 的既有风格）。
 
 依赖：
-    仅 Python 3 标准库（datetime / json / os / pathlib / sys）
+    仅 Python 3 标准库（copy / datetime / json / os / pathlib / sys）
     + runtime.config / runtime.messages / runtime.resume / runtime.state
-    + 各命令函数体内按需 runtime.task / runtime.writer_guard /
+    + 各命令函数体内按需 runtime.task / runtime.delivery /
+      runtime.recovery / runtime.writer_guard / runtime.completion /
       runtime.workflow.compiler / runtime.ownership /
       runtime.quota.resolver；零第三方依赖，3.7 兼容语法。
 """
@@ -59,12 +64,27 @@ if str(PLUGIN_ROOT) not in sys.path:
 
 from runtime import config, messages, resume, state  # noqa: E402
 
-# v3 十个动词命令（按字母序；分发逻辑以本常量为准）
-COMMANDS = ("compile", "config", "doctor", "finish", "launch", "review",
-            "start", "status", "validate", "wake")
+# v3.2 十三个动词命令（按字母序；分发逻辑以本常量为准）
+COMMANDS = ("compile", "config", "doctor", "finish", "handoff", "launch",
+            "reserve", "result", "review", "start", "status", "validate",
+            "wake")
 
 # doctor 读取宿主 agent 状态文件的环境变量名
 AGENTS_STATE_ENV = "ZCODE_AGENTS_STATE"
+
+# 验收未通过的块结果词汇（blockers 的失败块口径；state.BLOCK_RESULT_
+# STATUSES 里的 complete 与 not_applicable 不算失败）
+_BLOCKING_BLOCK_STATUSES = ("failed", "partial", "blocked",
+                            "skipped_dependency")
+
+# handoff 免责声明（写进每个任务级 Markdown 的 Uncommitted evidence
+# 小节；英文面向用户）
+_HANDOFF_EVIDENCE_NOTE = (
+    "These changes and the .glm-conductor/ ledger are not in Git"
+    " history; this handoff does not back up any files — migrate"
+    " them separately when switching machines and re-verify in the"
+    " new environment. Reservations and timers on the old machine"
+    " must not be treated as still valid.")
 
 
 class _UsageError(ValueError):
@@ -95,8 +115,8 @@ def _carrier_posix(path):
 
 
 def _utc_now():
-    """当前 UTC 时刻（doctor 高峰提示的可注入时钟锚点；测试
-    monkeypatch 本函数即可固定 doctor 看到的当前时刻）。"""
+    """当前 UTC 时刻（doctor / start / wake 的可注入时钟锚点；测试
+    monkeypatch 本函数即可固定 CLI 看到的当前时刻）。"""
     return datetime.now(timezone.utc)
 
 
@@ -106,8 +126,7 @@ def _parse_args(command, args, value_flags=(), boolean_flags=(),
 
     返回 (positions, flags, multi) 三元组：
       - positions：按出现顺序收集的裸位置参数；
-      - flags：值旗标 → 字符串值（重复给值 → 最后一次生效）；布尔
-        旗标出现 → True（缺省 None，取值用 flags.get(name)）；
+      - flags：值旗标 → 字符串值（重复给值 → 最后一次生效）；
       - multi：repeatable 值旗标 → 全部取值的 list（按出现顺序）。
     非 repeatable 旗标出现超过一次 → 用法错误；未知旗标 → 用法错误；
     值旗标缺取值 → 用法错误。旗标可出现在任意位置（位置参数区间内
@@ -149,6 +168,19 @@ def _parse_args(command, args, value_flags=(), boolean_flags=(),
             raise _UsageError(
                 (messages.CLI_USAGE_FLAG_ONCE % (command, flag)) + usage)
     return positions, flags, multi
+
+
+def _parse_batch(raw, command):
+    """--batch <k> 解析：正整数字面量 → int；否则用法错误（退出码 2）。"""
+    try:
+        number = int(raw)
+    except (TypeError, ValueError):
+        raise _UsageError(
+            messages.CLI_USAGE_BATCH_INVALID % (command, raw))
+    if number < 1:
+        raise _UsageError(
+            messages.CLI_USAGE_BATCH_INVALID % (command, raw))
+    return number
 
 
 def _load_model_manifest(path):
@@ -249,8 +281,8 @@ def _parse_max_resumes(raw):
 
 def _gate_commands(nodes, dedup=False):
     """块的门命令全文列表：仅声明了 gate 的块，" ".join(gate) 全文，
-    按块 id 升序；dedup=True 时去重（start 的任务面口径，R1 §5）。
-    没有门 → 空列表。"""
+    按块 id 升序；dedup=True 时去重（start 的任务面口径）。没有门 →
+    空列表。"""
     entries = []
     for node in sorted(
             (item for item in nodes if isinstance(item, dict)),
@@ -263,28 +295,576 @@ def _gate_commands(nodes, dedup=False):
     return entries
 
 
-def _task_card(task_id, goal, merged, nodes, wake, resume_block, gates):
-    """start 输出的 markdown 任务卡（不超过 12 行；续跑行按 wake 的
-    实际内容写；门命令行在 worker model 行之后，R1 §5）。"""
-    if wake.get("action") == "background":
-        moment = resume.parse_iso_utc(wake["wake_at"])
-        first_wake = moment.astimezone().strftime("%H:%M")
-        resume_line = "on (budget %d, first wake %s)" % (
-            resume_block.get("max", 0), first_wake)
+# ============================================================
+# —— 冻结 policy / roles 构造（start 的启动面助手） ——
+# ============================================================
+
+def effective_policy(config_result, overrides):
+    """从 load_config_with_sources 的结果构造任务要冻结的 policy。
+
+    恰为 state.POLICY_KEYS 的十四键加 sources；overrides（start 的
+    命令行覆盖）经 config.merge_options 生效后，非 None 覆盖对应的
+    键来源记 "task"，其余取配置层的来源表。
+    """
+    merged = config.merge_options(config_result["config"], overrides)
+    sources = {}
+    for key in state.POLICY_KEYS:
+        if key in overrides and overrides[key] is not None:
+            sources[key] = "task"
+        else:
+            sources[key] = config_result["sources"][key]
+    policy = {}
+    for key in state.POLICY_KEYS:
+        policy[key] = merged[key]
+    policy["sources"] = sources
+    return policy
+
+
+def frozen_roles(config_result, worker_override):
+    """从 load_config_with_sources 的结果构造任务要冻结的 roles
+    （恰五键）。
+
+    worker_model 是覆盖后的值（--model 缺省取配置层）；scout_model /
+    reviewer_model 取配置；effective 恰三键——worker 取 worker_model
+    （主会话提交工作流时显式传它），scout / reviewer 本块观察不到宿主
+    实际用的模型，写 "unknown"；sources 恰三键，取值
+    "task" | "user" | "project" | "default"：worker 按是否给过 --model
+    记 "task" 或其配置键来源，scout / reviewer 按其配置键的来源
+    （未设置即 "default"）。
+    """
+    cfg = config_result["config"]
+    src = config_result["sources"]
+    if worker_override is not None:
+        worker = worker_override
+        worker_source = "task"
     else:
-        resume_line = "off (%s)" % wake.get("reason", "manual")
-    return "\n".join([
-        "## conductor task %s" % task_id,
-        "goal: %s" % goal,
-        "assure: %s | final review: %s" % (
-            merged["assure"], "on" if merged["final_review"] else "off"),
-        "blocks: %d (%s)" % (len(nodes), ", ".join(
-            node.get("id", "") for node in nodes)),
-        "worker model: %s" % merged["worker_model"],
-        "gates: %s" % (" | ".join(gates) if gates else "none"),
-        "workflow confirmation-free: %s" % merged["auto_approve_workflow"],
-        "auto resume: %s" % resume_line,
-    ])
+        worker = cfg["worker_model"]
+        worker_source = src["worker_model"]
+    return {
+        "worker_model": worker,
+        "scout_model": cfg["scout_model"],
+        "reviewer_model": cfg["reviewer_model"],
+        "effective": {
+            "worker": worker,
+            "scout": "unknown",
+            "reviewer": "unknown",
+        },
+        "sources": {
+            "worker": worker_source,
+            "scout": src["scout_model"],
+            "reviewer": src["reviewer_model"],
+        },
+    }
+
+
+def _parse_checks(values):
+    """validate 的 --commands 解析：每个值形如 "<exit_code> <command>"
+    （开头的整数与一个空格之后是命令本身）；没有开头整数时 exit_code
+    为 None、整段都是命令。空命令 → ValueError（退出码 2）。返回的
+    每项恰含 command / exit_code / note（note 恒 None）。"""
+    checks = []
+    for raw in values or []:
+        if not isinstance(raw, str) or raw.strip() == "":
+            raise ValueError(messages.CLI_VALIDATE_EMPTY_COMMAND)
+        first, sep, rest = raw.partition(" ")
+        if sep and first.isdigit():
+            exit_code = int(first)
+            command = rest
+        else:
+            exit_code = None
+            command = raw
+        if not command.strip():
+            raise ValueError(messages.CLI_VALIDATE_EMPTY_COMMAND)
+        checks.append({"command": command, "exit_code": exit_code,
+                       "note": None})
+    return checks
+
+
+def _compact_delivery(delivery):
+    """交付身份的 CLI 呈现形态：{"head", "branch", "observed_at",
+    "facts": <条数>}（输出里不展开 Git 事实清单）；非 dict 原样
+    （None）返回。"""
+    if not isinstance(delivery, dict):
+        return None
+    return {
+        "head": delivery.get("head"),
+        "branch": delivery.get("branch"),
+        "observed_at": delivery.get("observed_at"),
+        "facts": len(delivery.get("facts") or []),
+    }
+
+
+def _compact_validation(block):
+    """验收块的 CLI 呈现形态：原键保留，delivery 换成紧凑形态；
+    None 原样返回。"""
+    if not isinstance(block, dict):
+        return None
+    view = dict(block)
+    view["delivery"] = _compact_delivery(view.get("delivery"))
+    return view
+
+
+def _compact_review(block):
+    """终审块的 CLI 呈现形态：原键保留，delivery 换成紧凑形态；
+    None 原样返回。"""
+    if not isinstance(block, dict):
+        return None
+    view = dict(block)
+    view["delivery"] = _compact_delivery(view.get("delivery"))
+    return view
+
+
+def _compact_repository(repository):
+    """repository 的 CLI 呈现形态：去掉 dirty_at_start 清单，另加
+    dirty_at_start_count。"""
+    view = dict(repository) if isinstance(repository, dict) else {}
+    dirty = view.pop("dirty_at_start", None)
+    if not isinstance(dirty, list):
+        dirty = []
+    view["dirty_at_start_count"] = len(dirty)
+    return view
+
+
+def _ledger_needs_migration(st):
+    """盘上可载入 dict 是否为 pre-3.2 旧账本（schema 键缺失或 != 3；
+    bool 不算整数）。"""
+    if not isinstance(st, dict):
+        return False
+    schema = st.get("schema")
+    if isinstance(schema, bool) or not isinstance(schema, int):
+        return True
+    return schema != state.SCHEMA_VERSION
+
+
+def block_results(st):
+    """每块一项 {id, status, gate}，取包含该块的最大批次号的
+    run.blocks；没有任何 run 上报过该块时 status / gate 为 None。
+    按块 id 升序。"""
+    batches = []
+    raw_batches = st.get("batches") if isinstance(st, dict) else None
+    if isinstance(raw_batches, list):
+        batches = [item for item in raw_batches if isinstance(item, dict)]
+
+    def _number(batch):
+        value = batch.get("batch")
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        return 0
+
+    batches.sort(key=_number)
+    reported = {}
+    for batch in batches:
+        run = batch.get("run")
+        blocks = run.get("blocks") if isinstance(run, dict) else None
+        if not isinstance(blocks, dict):
+            continue
+        for block_id, entry in blocks.items():
+            if isinstance(entry, dict):
+                reported[block_id] = entry
+    ids = []
+    nodes = st.get("blocks") if isinstance(st, dict) else None
+    if isinstance(nodes, list):
+        for node in nodes:
+            if isinstance(node, dict):
+                node_id = node.get("id")
+                if isinstance(node_id, str) and node_id:
+                    ids.append(node_id)
+    results = []
+    for block_id in sorted(set(ids) | set(reported)):
+        entry = reported.get(block_id)
+        results.append({
+            "id": block_id,
+            "status": entry.get("status") if entry else None,
+            "gate": entry.get("gate") if entry else None,
+        })
+    return results
+
+
+def blockers(st):
+    """当前阻塞的英文短语清单（来源限于状态里的事实；没有则为空）。
+
+    覆盖：在途批次（run 未终结，unknown 也算在途）、提交结果未知、
+    已预约未提交、失败的块（failed / partial / blocked /
+    skipped_dependency，点名块 id）、验收未通过或未覆盖新批次、终审
+    fix-first / rethink / 被中断、取消待确认。
+    """
+    if not isinstance(st, dict):
+        return []
+    phrases = []
+    batches = []
+    raw_batches = st.get("batches")
+    if isinstance(raw_batches, list):
+        batches = [item for item in raw_batches if isinstance(item, dict)]
+    for batch in batches:
+        run = batch.get("run")
+        run = run if isinstance(run, dict) else None
+        number = batch.get("batch")
+        if run is not None and run.get("state") \
+                not in state.TERMINAL_RUN_STATES:
+            phrases.append("batch %s has a run in flight (state %s)"
+                           % (number, run.get("state")))
+        if batch.get("submit") == "unknown":
+            phrases.append("batch %s submission outcome is unknown"
+                           % number)
+        if batch.get("reservation") == "reserved" and run is None:
+            phrases.append("batch %s is reserved but not submitted"
+                           % number)
+    for item in block_results(st):
+        if item["status"] in _BLOCKING_BLOCK_STATUSES:
+            phrases.append("block %s reported %s"
+                           % (item["id"], item["status"]))
+    validation = st.get("validation")
+    validation = validation if isinstance(validation, dict) else None
+    if validation is None or validation.get("status") != "passed":
+        phrases.append("validation has not passed")
+    else:
+        recorded = validation.get("batches")
+        validated = set()
+        if isinstance(recorded, list):
+            for item in recorded:
+                if isinstance(item, int) and not isinstance(item, bool):
+                    validated.add(item)
+        uncovered = []
+        for batch in batches:
+            if batch.get("run") is not None \
+                    and batch.get("batch") not in validated \
+                    and batch.get("batch") not in uncovered:
+                uncovered.append(batch.get("batch"))
+        if uncovered:
+            phrases.append("validation does not cover batch(es) %s"
+                           % ", ".join(str(n) for n in uncovered))
+    review = st.get("review")
+    review = review if isinstance(review, dict) else None
+    if review is not None:
+        verdict = review.get("verdict")
+        dispatch = review.get("dispatch")
+        dispatch = dispatch if isinstance(dispatch, dict) else {}
+        if verdict == "fix-first":
+            phrases.append("final review returned fix-first")
+        elif verdict == "rethink":
+            phrases.append("final review returned rethink")
+        elif verdict == "pending" \
+                and dispatch.get("state") == "interrupted":
+            phrases.append("final review dispatch was interrupted")
+    cancel = st.get("cancel")
+    if isinstance(cancel, dict) \
+            and cancel.get("requested_at") is not None \
+            and cancel.get("confirmed_at") is None:
+        phrases.append("cancellation requested but not confirmed")
+    return phrases
+
+
+# ============================================================
+# —— status / handoff 的 report 呈现 ——
+# ============================================================
+
+def _show(value):
+    """report 的占位呈现：缺失数据写 unknown，不猜测。"""
+    if value is None or value == "":
+        return "unknown"
+    return str(value)
+
+
+def _batch_report_line(batch):
+    """status report 的单批次行（号 / 类型 / 预约 / 提交 / run 事实）。"""
+    run = batch.get("run")
+    run = run if isinstance(run, dict) else None
+    if run is not None:
+        run_text = ("run %s state %s stop %s"
+                    % (_show(run.get("run_id")), _show(run.get("state")),
+                       _show(run.get("stop_reason"))))
+    else:
+        run_text = "run none"
+    return ("  #%s %s reservation %s submit %s %s"
+            % (_show(batch.get("batch")), _show(batch.get("kind")),
+               _show(batch.get("reservation")), _show(batch.get("submit")),
+               run_text))
+
+
+def _render_status_report(payload):
+    """status 单任务的 report 文本（简洁英文：任务、状态、下一步、
+    阻塞、批次一行一批、验收与终审结论、预约与续跑）。"""
+    blockers_value = payload.get("blockers") or []
+    lines = [
+        "task %s: status %s, next %s" % (
+            _show(payload.get("task_id")), _show(payload.get("status")),
+            _show(payload.get("next_action"))),
+        "goal: %s" % _show(payload.get("goal")),
+        "batches:",
+    ]
+    batches = payload.get("batches") or []
+    if batches:
+        for batch in batches:
+            if isinstance(batch, dict):
+                lines.append(_batch_report_line(batch))
+    else:
+        lines[-1] = "batches: none"
+    validation = payload.get("validation")
+    if isinstance(validation, dict):
+        lines.append("validation: %s (evidence %s)" % (
+            _show(validation.get("status")),
+            _show(validation.get("evidence"))))
+    else:
+        lines.append("validation: none")
+    review = payload.get("review")
+    if isinstance(review, dict):
+        lines.append("review: %s (round %s)" % (
+            _show(review.get("verdict")), _show(review.get("round"))))
+    else:
+        lines.append("review: none")
+    cancel = payload.get("cancel")
+    if isinstance(cancel, dict) \
+            and cancel.get("confirmed_at") is None:
+        cancel_text = "cancellation requested (unconfirmed)"
+    else:
+        cancel_text = "none"
+    resume_block = payload.get("resume")
+    if isinstance(resume_block, dict):
+        lines.append(
+            "resume: mode %s count %s/%s wake_state %s | cancel: %s"
+            % (_show(resume_block.get("mode")),
+               _show(resume_block.get("count")),
+               _show(resume_block.get("max")),
+               _show(resume_block.get("wake_state")), cancel_text))
+    else:
+        lines.append("resume: unknown | cancel: %s" % cancel_text)
+    lines.append("blockers: %s"
+                 % ("; ".join(str(item) for item in blockers_value)
+                    if blockers_value else "none"))
+    return "\n".join(lines)
+
+
+def _render_overview_report(payload):
+    """status 总览的 report 文本（每任务一行 + 三个异常桶 + 写者守卫）。"""
+    tasks = payload.get("tasks") or []
+    lines = ["tasks: %d" % len(tasks)]
+    for entry in tasks:
+        if not isinstance(entry, dict):
+            continue
+        lines.append(
+            "  %s: status %s, next %s, batches %d, validation %s,"
+            " review %s" % (
+                _show(entry.get("task_id")), _show(entry.get("status")),
+                _show(entry.get("next_action")),
+                len(entry.get("batches") or []),
+                _show(entry.get("validation_status")),
+                _show(entry.get("review_verdict"))))
+    lines.append(
+        "corrupt: %d; needs migration: %d; orphaned: %d"
+        % (len(payload.get("corrupt") or []),
+           len(payload.get("needs_migration") or []),
+           len(payload.get("orphaned") or [])))
+    guard = payload.get("writer_guard")
+    if isinstance(guard, dict):
+        lines.append("writer guard: held by task %s"
+                     % _show(guard.get("task_id")))
+    else:
+        lines.append("writer guard: none")
+    return "\n".join(lines)
+
+
+# ============================================================
+# —— handoff（只读导出） ——
+# ============================================================
+
+def _worktree_text(worktree):
+    """handoff Repository 小节的 worktree 行（none 或 path (branch)）。"""
+    if not isinstance(worktree, dict):
+        return "none"
+    branch = worktree.get("branch")
+    if branch:
+        return "%s (%s)" % (worktree.get("path"), branch)
+    return "%s (unknown)" % worktree.get("path")
+
+
+def _uncommitted_counts(observed):
+    """现场观测里 index / worktree / untracked 三层各多少条；
+    观测失败返回 {"error": <原因>}。"""
+    if not isinstance(observed, dict) or "error" in observed:
+        return observed if isinstance(observed, dict) else {"error": "unknown"}
+    counts = {"index": 0, "worktree": 0, "untracked": 0}
+    for fact in observed.get("facts") or []:
+        if not isinstance(fact, dict):
+            continue
+        layer = fact.get("layer")
+        if layer in counts:
+            counts[layer] += 1
+    return counts
+
+
+def _render_handoff(st, observed):
+    """任务级 handoff Markdown（恰含：标题、Goal、Repository、Policy、
+    Roles、Blocks、Batches、Validation、Review、Cancel、Resume、
+    Next action、Uncommitted evidence 小节）。observed 为现场观测
+    （失败时为 {"error": <原因>}）。"""
+    repository = st.get("repository") \
+        if isinstance(st.get("repository"), dict) else {}
+    policy = st.get("policy") if isinstance(st.get("policy"), dict) else {}
+    roles = st.get("roles") if isinstance(st.get("roles"), dict) else {}
+    effective = roles.get("effective") \
+        if isinstance(roles.get("effective"), dict) else {}
+    role_sources = roles.get("sources") \
+        if isinstance(roles.get("sources"), dict) else {}
+    lines = [
+        "# Conductor handoff: %s" % st.get("task_id"),
+        "",
+        "## Goal",
+        str(st.get("goal") or "unknown"),
+        "",
+        "## Repository",
+        "root: %s" % _show(repository.get("root")),
+        "branch: %s" % _show(repository.get("branch")),
+        "start head: %s" % _show(repository.get("start_head")),
+        "worktree: %s" % _worktree_text(repository.get("worktree")),
+        "",
+        "## Policy",
+    ]
+    for key in state.POLICY_KEYS:
+        lines.append("- %s: %s" % (key, policy.get(key)))
+    lines.append("")
+    lines.append("## Roles")
+    for slot in ("worker", "scout", "reviewer"):
+        lines.append("- effective %s: %s" % (slot, effective.get(slot)
+                                             or "unknown"))
+    for slot in ("worker", "scout", "reviewer"):
+        lines.append("- source %s: %s" % (slot, role_sources.get(slot)
+                                          or "unknown"))
+    lines.append("")
+    lines.append("## Blocks")
+    for item in block_results(st):
+        if item.get("status") is None:
+            lines.append("- %s: not run" % item["id"])
+        else:
+            lines.append("- %s: %s / %s" % (
+                item["id"], _show(item.get("status")),
+                _show(item.get("gate"))))
+    lines.append("")
+    lines.append("## Batches")
+    batches = st.get("batches") \
+        if isinstance(st.get("batches"), list) else []
+    if batches:
+        for batch in batches:
+            if not isinstance(batch, dict):
+                continue
+            run = batch.get("run")
+            run = run if isinstance(run, dict) else None
+            lines.append(
+                "- #%s %s reservation=%s submit=%s run=%s state=%s"
+                " stop=%s" % (
+                    batch.get("batch"), batch.get("kind"),
+                    batch.get("reservation"), batch.get("submit"),
+                    run.get("run_id") if run is not None else "none",
+                    run.get("state") if run is not None else "none",
+                    (run.get("stop_reason") or "none")
+                    if run is not None else "none"))
+    else:
+        lines.append("- none")
+    lines.append("")
+    lines.append("## Validation")
+    validation = st.get("validation")
+    if isinstance(validation, dict):
+        lines.append("- status: %s" % validation.get("status"))
+        lines.append("- evidence: %s" % validation.get("evidence"))
+        lines.append("- recorded_at: %s" % validation.get("recorded_at"))
+    else:
+        lines.append("- none")
+    lines.append("")
+    lines.append("## Review")
+    review = st.get("review")
+    if isinstance(review, dict):
+        lines.append("- verdict: %s (round %s)" % (
+            review.get("verdict"), review.get("round")))
+        lines.append("- recorded_at: %s" % review.get("recorded_at"))
+    else:
+        lines.append("- none")
+    lines.append("")
+    lines.append("## Cancel")
+    cancel = st.get("cancel")
+    if isinstance(cancel, dict):
+        lines.append("- requested_at: %s; confirmed_at: %s" % (
+            cancel.get("requested_at"), cancel.get("confirmed_at")))
+    else:
+        lines.append("- none")
+    lines.append("")
+    lines.append("## Resume")
+    resume_block = st.get("resume")
+    if isinstance(resume_block, dict):
+        lines.append(
+            "- mode %s; count %s/%s; wake_state %s"
+            % (resume_block.get("mode"), resume_block.get("count"),
+               resume_block.get("max"), resume_block.get("wake_state")))
+    else:
+        lines.append("- unknown")
+    lines.append("")
+    lines.append("## Next action")
+    from runtime import recovery
+    lines.append(str(recovery.next_action(st)))
+    lines.append("")
+    lines.append("## Uncommitted evidence")
+    counts = _uncommitted_counts(observed)
+    if "error" in counts:
+        lines.append("- live observation failed: %s"
+                     % counts.get("error"))
+    else:
+        lines.append("- index layer: %d entries" % counts["index"])
+        lines.append("- worktree layer: %d entries" % counts["worktree"])
+        lines.append("- untracked layer: %d entries" % counts["untracked"])
+    lines.append("- %s" % _HANDOFF_EVIDENCE_NOTE)
+    return "\n".join(lines)
+
+
+def _handoff_object(st, observed):
+    """任务级 handoff 的 JSON 对象形态（与 Markdown 同信息）。"""
+    repository = st.get("repository") \
+        if isinstance(st.get("repository"), dict) else {}
+    validation = st.get("validation")
+    review = st.get("review")
+    obj = {
+        "task_id": st.get("task_id"),
+        "goal": st.get("goal"),
+        "repository": _compact_repository(repository),
+        "policy": st.get("policy") if isinstance(st.get("policy"), dict)
+        else {},
+        "roles": st.get("roles") if isinstance(st.get("roles"), dict)
+        else {},
+        "blocks": block_results(st),
+        "batches": st.get("batches")
+        if isinstance(st.get("batches"), list) else [],
+        "validation": _compact_validation(validation),
+        "review": _compact_review(review),
+        "cancel": st.get("cancel"),
+        "resume": st.get("resume"),
+        "next_action": recovery_next_action(st),
+        "uncommitted_evidence": _uncommitted_counts(observed),
+    }
+    return obj
+
+
+def recovery_next_action(st):
+    """next_action 的取值入口（recovery.next_action 薄转；命令函数体
+    内 import 的 monkeypatch 风格在纯助手面不可行，故本助手在函数体
+    内接线 runtime.recovery）。"""
+    from runtime import recovery
+    return recovery.next_action(st)
+
+
+def _render_handoff_overview(summary):
+    """无位置参数的 handoff Markdown 总览（任务条目 + 四个桶计数）。"""
+    tasks = summary.get("tasks") or []
+    lines = ["# Conductor handoff", "", "Tasks: %d" % len(tasks)]
+    for entry in tasks:
+        if not isinstance(entry, dict):
+            continue
+        lines.append(
+            "- %s: status %s, next %s" % (
+                entry.get("task_id"), _show(entry.get("status")),
+                _show(entry.get("next_action"))))
+    lines.append("")
+    lines.append("Corrupt: %d" % len(summary.get("corrupt") or []))
+    lines.append("Needs migration: %d"
+                 % len(summary.get("needs_migration") or []))
+    lines.append("Orphaned: %d" % len(summary.get("orphaned") or []))
+    return "\n".join(lines)
 
 
 # ============================================================
@@ -292,8 +872,12 @@ def _task_card(task_id, goal, merged, nodes, wake, resume_block, gates):
 # ============================================================
 
 def _cmd_start(args):
-    """start <task_id> <goal> --blocks <blocks.json> [...]：创建任务并
-    输出启动面（结果对象 + task_card）。"""
+    """start <task_id> <goal> --blocks <blocks.json> [...]：冻结配置为
+    policy / roles 创建任务并输出启动面（结果对象 + task_card）。
+
+    流程：配置 → --models 清单对账 → 读块文件 → 建任务 → 规划唤醒 →
+    任务卡。--spec / --worktree 归规格驱动与 Git 交付块，落地前按未
+    知旗标拒绝。"""
     positions, flags, _multi = _parse_args(
         "start", args,
         value_flags=("--blocks", "--assure", "--model", "--models",
@@ -308,8 +892,9 @@ def _cmd_start(args):
         raise _UsageError(messages.CLI_USAGE_START_BLOCKS_REQUIRED)
     repo = _resolve_repo(flags.get("--repo"))
 
-    # 1) 配置面：DEFAULTS ← 用户配置 ← project config，再应用命令行覆盖
-    cfg = config.load_config(repo)
+    # 1) 配置面：DEFAULTS ← 用户配置 ← 项目配置（含来源表），再应用
+    #    命令行覆盖（覆盖生效的键来源记 "task"）
+    config_result = config.load_config_with_sources(repo)
     overrides = {
         "assure": flags.get("--assure"),
         "final_review": (False if flags.get("--no-review") else None),
@@ -317,17 +902,19 @@ def _cmd_start(args):
         "max_resumes": _parse_max_resumes(flags.get("--max-resumes")),
         "auto_resume": (False if flags.get("--no-resume") else None),
     }
-    merged = config.merge_options(cfg, overrides)
+    policy = effective_policy(config_result, overrides)
+    roles = frozen_roles(config_result, flags.get("--model"))
+    merged = config.merge_options(config_result["config"], overrides)
 
     # 2) --models 清单对账（给出时）：worker 模型基础 id 必须在清单内
     if flags.get("--models"):
         manifest_ids = _load_model_manifest(flags["--models"])
         base_ids = sorted({raw.split("$", 1)[0] for raw in manifest_ids})
-        worker_base = merged["worker_model"].split("$", 1)[0]
+        worker_base = roles["worker_model"].split("$", 1)[0]
         if worker_base not in base_ids:
             raise ValueError(
                 messages.CLI_START_WORKER_MODEL_NOT_IN_MANIFEST
-                % (merged["worker_model"], worker_base,
+                % (roles["worker_model"], worker_base,
                    ", ".join(base_ids)))
 
     # 3) 块文件：读取 + 校验，空列表拒绝
@@ -335,51 +922,110 @@ def _cmd_start(args):
     if not nodes:
         raise ValueError(messages.CLI_USAGE_START_BLOCKS_EMPTY)
 
-    # 4) 任务启动（start_task 的 options 恒四键）
-    from runtime import task
-    options = {
-        "assure": merged["assure"],
-        "final_review": merged["final_review"],
-        "worker_model": merged["worker_model"],
-        "resume": {
-            "mode": "auto" if merged["auto_resume"] else "manual",
-            "max": merged["max_resumes"] if merged["auto_resume"] else 0,
-        },
+    # 4) 任务启动（start_task 的 options 恒三键；resume 构造不变）
+    from runtime import task, writer_guard
+    resume_block = {
+        "mode": "auto" if merged["auto_resume"] else "manual",
+        "max": merged["max_resumes"] if merged["auto_resume"] else 0,
     }
-    st = task.start_task(repo, task_id, goal, nodes, options)
+    st = task.start_task(
+        repo, task_id, goal, nodes,
+        {"policy": policy, "roles": roles, "resume": resume_block})
 
     # 5) 续跑武装指令（auto 模式才规划唤醒；peak 配置随之生效——
     #    唤醒落在高峰窗口内即推迟到窗口结束 + 宽限分钟）
     if merged["auto_resume"]:
         from runtime.quota import resolver
-        now = datetime.now(timezone.utc)
         reset_at = resolver.resolve_window(repo)["reset_at"]
         wake = resume.arm_instruction(
             task_id, goal, st["status"], st["resume"],
             _carrier_posix(_repo_absolute(repo)),
             _carrier_posix(pathlib.Path(__file__).resolve()),
-            now=now, reset_at=reset_at,
+            now=_utc_now(), reset_at=reset_at,
             grace_minutes=merged["wake_grace_minutes"],
             peak=merged)
     else:
         wake = {"action": "none", "reason": "manual"}
 
-    card = _task_card(task_id, goal, merged, nodes, wake, st["resume"],
-                      _gate_commands(nodes, dedup=True))
+    # 6) 任务卡：工作流免确认的有效档 / 来源 / 信任状态一起给
+    effective_root = writer_guard.canonical_root(repo)
+    trust = {
+        "mode": merged["auto_approve_workflow"],
+        "source": config_result["sources"]["auto_approve_workflow"],
+        "trusted": config.is_trusted(config_result["config"],
+                                     effective_root),
+    }
+    card = _task_card(task_id, goal, policy, roles, nodes, wake, trust)
     _emit({
         "task_id": task_id,
-        "gates": _gate_commands(nodes, dedup=True),
         "goal": goal,
-        "assure": merged["assure"],
-        "final_review": merged["final_review"],
-        "worker_model": merged["worker_model"],
-        "auto_approve_workflow": merged["auto_approve_workflow"],
+        "task_card": card,
+        "policy": policy,
+        "roles": roles,
         "blocks": len(nodes),
+        "gates": _gate_commands(nodes, dedup=True),
         "resume": st["resume"],
         "wake": wake,
-        "task_card": card,
     })
     return 0
+
+
+def _task_card(task_id, goal, policy, roles, nodes, wake, trust):
+    """start 输出的 markdown 任务卡（不超过 12 行）：目标、范围（块数
+    与块 id）、验证命令（全部 gate 去重，没有则 none）、有效模型、策
+    略、工作流免确认档与信任状态、自动续跑、当前开启的高风险授权。
+
+    trust 恰三键 {"mode", "source", "trusted"}：工作流免确认的有效档、
+    其配置来源与规范仓库根的信任状态。"""
+    if wake.get("action") == "background":
+        moment = resume.parse_iso_utc(wake["wake_at"])
+        first_wake = moment.astimezone().strftime("%H:%M")
+        resume_line = "on (budget %s, first wake %s)" % (
+            policy.get("max_resumes"), first_wake)
+    else:
+        resume_line = "off (%s)" % wake.get("reason", "manual")
+    if isinstance(trust, dict) and trust.get("trusted"):
+        trust_clause = "workspace trusted"
+    else:
+        trust_clause = ("not trusted yet: the first submit prompts once"
+                        " for confirmation, then this workspace is not"
+                        " asked again")
+    mode = trust.get("mode") if isinstance(trust, dict) else None
+    source = trust.get("source") if isinstance(trust, dict) else None
+    effective = roles.get("effective") \
+        if isinstance(roles.get("effective"), dict) else {}
+    authorizations = []
+    for key, label in (
+            ("allow_real_execution", "real execution"),
+            ("allow_downloads", "external downloads"),
+            ("allow_hpc_submit", "HPC submit"),
+            ("git_push", "git push"),
+            ("git_merge", "git merge")):
+        if policy.get(key) is True:
+            authorizations.append(label)
+    if not authorizations:
+        authorizations.append("none")
+    return "\n".join([
+        "## conductor task %s" % task_id,
+        "goal: %s" % goal,
+        "blocks: %d (%s)" % (len(nodes), ", ".join(
+            str(node.get("id") or "") for node in nodes
+            if isinstance(node, dict))),
+        "models: worker %s | scout %s | reviewer %s" % (
+            effective.get("worker") or "unknown",
+            effective.get("scout") or "unknown",
+            effective.get("reviewer") or "unknown"),
+        "gates: %s" % (" | ".join(_gate_commands(nodes, dedup=True))
+                       if _gate_commands(nodes, dedup=True) else "none"),
+        "assure: %s | final review: %s | fix rounds: %s" % (
+            policy.get("assure"),
+            "on" if policy.get("final_review") else "off",
+            policy.get("max_fix_rounds")),
+        "workflow confirmation-free: %s (source %s, %s)" % (
+            mode or "unknown", source or "unknown", trust_clause),
+        "auto resume: %s" % resume_line,
+        "enabled authorizations: %s" % ", ".join(authorizations),
+    ])
 
 
 # ============================================================
@@ -387,16 +1033,17 @@ def _cmd_start(args):
 # ============================================================
 
 def _cmd_compile(args):
-    """compile <blocks.json> --task <task_id> [--out <path>]：把块文件
-    的块（仅本批）编译为确定性 TS 源（只生成源码，绝不自动执行）。
-    先在内存里校验合并与编译，全部成功才先写出脚本文件、再提交合并
-    落盘（写文件失败 → 退出码 1、任务零改动；校验 / 编译失败 → 退
-    出码 2、零落盘，R1 §4）。缺省输出路径带批次号（.glm-conductor/
-    workflow-<task_id>-<k>.ts，k = 任务 workflow_runs 长度 + 1）——
-    上一批还在跑的脚本文件不会被新一批覆盖。"""
+    """compile <blocks.json> --task <task_id> [--out <path>]
+    [--kind implement|fix]：把块文件的块（仅本批）编译为确定性 TS 源
+    并登记批次（只生成源码，绝不自动执行）。
+
+    顺序沿用：读批次 → 候选状态校验 → 子图编译 → 全部成功才落盘（先
+    写脚本文件，再经 task.record_batch 登记批次）。登记失败时脚本文
+    件已经写出——如实报告（退出码 2 / 1），不回删。缺省输出路径的批
+    次号 k = 任务现有最大批次号 + 1（没有批次即 1）。"""
     positions, flags, _multi = _parse_args(
         "compile", args,
-        value_flags=("--task", "--out", "--repo"),
+        value_flags=("--task", "--out", "--kind", "--repo"),
         usage=messages.CLI_USAGE_COMPILE)
     if len(positions) != 1:
         raise _UsageError(messages.CLI_USAGE_COMPILE)
@@ -404,6 +1051,7 @@ def _cmd_compile(args):
     task_id = flags.get("--task")
     if task_id is None:
         raise _UsageError(messages.CLI_USAGE_COMPILE_TASK_REQUIRED)
+    kind = flags.get("--kind") or "implement"
     repo = _resolve_repo(flags.get("--repo"))
 
     # 1) 读取块文件（逐节点形状校验；文件级整图校验不做——增量合并
@@ -418,9 +1066,10 @@ def _cmd_compile(args):
     if st is None:
         raise ValueError(messages.CLI_TASK_MISSING % (task_id, repo))
 
-    # 3) 内存里合并（同 id 替换、新 id 追加）并构造候选状态做全量
-    #    校验：有错误 → 退出码 2，不写任何东西（R1 §4 步骤 2-3）
-    merged = _merge_blocks(st.get("blocks") or [], batch)
+    # 3) 内存里合并（task.merge_blocks：同 id 替换、新 id 追加）并构
+    #    造候选状态做全量校验：有错误 → 退出码 2，不写任何东西
+    from runtime import task
+    merged = task.merge_blocks(st.get("blocks") or [], batch)
     candidate = dict(st)
     candidate["blocks"] = merged
     errors = state.validate_state(candidate)
@@ -430,7 +1079,7 @@ def _cmd_compile(args):
 
     # 4) 编译子图：本批的深拷贝，depends_on 剪掉不在本批的 id——
     #    这些依赖由任务里已有的块满足；既不在本批也不在任务里的依
-    #    赖已被第 3 步整图校验拒绝（R1 §4 步骤 4）
+    #    赖已被第 3 步整图校验拒绝
     batch_ids = set()
     for node in batch:
         node_id = node.get("id") if isinstance(node, dict) else None
@@ -459,147 +1108,281 @@ def _cmd_compile(args):
             ownership.OwnershipError) as exc:
         raise ValueError(messages.CLI_COMPILE_REJECTED % exc) from exc
 
-    # 6) 全部成功才写盘：先写出脚本文件（写失败 → 退出码 1，任务
-    #    零改动），再提交合并（锁内对新鲜盘面重放同一合并）——S1 §6
+    # 6) 全部成功才写盘：先写出脚本文件（写失败 → 退出码 1，任务零
+    #    改动），再经 task.record_batch 登记批次（第三个参数是节点而
+    #    不是 id；depends_on_batches 本命令不传）
     if flags.get("--out"):
         raw_out = flags["--out"]
     else:
-        # 缺省输出路径带批次号 k = 任务 workflow_runs 长度 + 1（第几
-        # 批）：上一批还在跑的脚本文件不会被新一批覆盖
-        batch_number = len(st.get("workflow_runs") or []) + 1
+        # 缺省输出路径的批次号 k = 任务现有最大批次号 + 1（没有批次
+        # 即 1）：上一批还在跑的脚本文件不会被新一批覆盖
+        numbers = [
+            item.get("batch") for item in (st.get("batches") or [])
+            if isinstance(item, dict)
+            and isinstance(item.get("batch"), int)
+            and not isinstance(item.get("batch"), bool)]
+        batch_number = (max(numbers) + 1) if numbers else 1
         raw_out = str(pathlib.Path(repo) / ".glm-conductor"
                       / ("workflow-%s-%d.ts" % (task_id, batch_number)))
     out_path = pathlib.Path(os.path.abspath(raw_out)).resolve()
     out_path.write_bytes(source.encode("utf-8"))
 
-    def _mutate(current):
-        current["blocks"] = _merge_blocks(current.get("blocks") or [],
-                                          batch)
-        return current
-
-    state.update_task_state(repo, task_id, _mutate)
-
-    # 7) 输出摘要（out 恒为绝对路径、正斜杠形式——与续跑载体里的
-    #    路径同一做法，R1 §4）
+    # 7) 登记批次（失败 → ValueError 退出码 2；脚本文件如实保留，不
+    #    回删）；登记成功后取状态里的最大批次号
+    new_state = task.record_batch(
+        repo, task_id, list(batch), out_path.as_posix(), kind=kind)
+    numbers = [
+        item.get("batch") for item in (new_state.get("batches") or [])
+        if isinstance(item, dict)
+        and isinstance(item.get("batch"), int)
+        and not isinstance(item.get("batch"), bool)]
+    registered = max(numbers) if numbers else 0
     _emit({
         "ok": True,
         "task_id": task_id,
+        "batch": registered,
+        "kind": kind,
         "blocks": sorted(batch_ids),
         "stages": len(stages),
         "nodes": len(subgraph),
         "gates": _gate_commands(batch),
         "out": out_path.as_posix(),
+        "depends_on_batches": [],
     })
     return 0
 
 
-def _merge_blocks(existing, batch):
-    """按 id 把 batch 合并进 existing（同 id 替换、新 id 追加），返回
-    新 list（不改动入参）。"""
-    merged = list(existing)
-    index_by_id = {}
-    for index, node in enumerate(merged):
-        node_id = node.get("id") if isinstance(node, dict) else None
-        if isinstance(node_id, str) and node_id != "":
-            index_by_id[node_id] = index
-    for node in batch:
-        node_id = node.get("id") if isinstance(node, dict) else None
-        if node_id in index_by_id:
-            merged[index_by_id[node_id]] = node
-        else:
-            index_by_id[node_id] = len(merged)
-            merged.append(node)
-    return merged
-
-
 # ============================================================
-# —— launch / validate / review / finish ——
+# —— reserve / launch / result ——
 # ============================================================
+
+def _cmd_reserve(args):
+    """reserve <task_id> --batch <k> [--release | --unknown]：批次预约
+    的三个动作——取得（无旗标）、明确未提交 / 被拒而释放（--release）、
+    提交结果未知待核实而保留（--unknown）。"""
+    positions, flags, _multi = _parse_args(
+        "reserve", args,
+        value_flags=("--batch", "--repo"),
+        boolean_flags=("--release", "--unknown"),
+        usage=messages.CLI_USAGE_RESERVE)
+    if len(positions) != 1:
+        raise _UsageError(messages.CLI_USAGE_RESERVE)
+    task_id = positions[0]
+    batch = _parse_batch(flags.get("--batch"), "reserve")
+    repo = _resolve_repo(flags.get("--repo"))
+    release = bool(flags.get("--release"))
+    unknown = bool(flags.get("--unknown"))
+    if release and unknown:
+        raise _UsageError(messages.CLI_USAGE_RESERVE)
+    from runtime import task, writer_guard
+    if release:
+        task.release_reservation(repo, task_id, batch)
+        _emit({"task_id": task_id, "batch": batch,
+               "reservation": "released"})
+        return 0
+    if unknown:
+        task.mark_submit(repo, task_id, batch, "unknown")
+        _emit({"task_id": task_id, "batch": batch, "submit": "unknown",
+               "reservation": "reserved"})
+        return 0
+    st = task.reserve(repo, task_id, batch)
+    record = None
+    for item in st.get("batches") or []:
+        if isinstance(item, dict) and item.get("batch") == batch:
+            record = item
+            break
+    root = state.resolve_repository_root(st, repo)
+    _emit({
+        "task_id": task_id,
+        "batch": batch,
+        "reservation": "reserved",
+        "submit": record.get("submit") if record else None,
+        "writer_guard": writer_guard.inspect(root),
+    })
+    return 0
+
 
 def _cmd_launch(args):
-    """launch <task_id> <run_id> [--kind implement|fix]
-    [--resumed-from <run_id>]：实施 run 记账（含写者守卫 acquire）。"""
+    """launch <task_id> <run_id> --batch <k>：把宿主 run 绑定到已预约
+    的批次（没有预约不得提交；--kind / --resumed-from 已退役，按未知
+    旗标拒绝）。"""
     positions, flags, _multi = _parse_args(
         "launch", args,
-        value_flags=("--kind", "--resumed-from", "--repo"),
+        value_flags=("--batch", "--repo"),
         usage=messages.CLI_USAGE_LAUNCH)
     if len(positions) != 2:
         raise _UsageError(messages.CLI_USAGE_LAUNCH)
     task_id, run_id = positions
+    batch = _parse_batch(flags.get("--batch"), "launch")
     repo = _resolve_repo(flags.get("--repo"))
-    kind = flags.get("--kind") or "implement"
-    resumed_from = flags.get("--resumed-from")
     from runtime import task
-    st = task.record_launch(repo, task_id, run_id, kind=kind,
-                            resumed_from=resumed_from)
+    st = task.bind_run(repo, task_id, batch, run_id)
+    record = None
+    for item in st.get("batches") or []:
+        if isinstance(item, dict) and item.get("batch") == batch:
+            record = item
+            break
     _emit({
         "task_id": task_id,
+        "batch": batch,
         "run_id": run_id,
-        "kind": kind,
-        "resumed_from": resumed_from,
-        "workflow_runs": len(st.get("workflow_runs") or []),
+        "run": record.get("run") if record else None,
     })
     return 0
 
 
+def _cmd_result(args):
+    """result <task_id> --batch <k> --run <run_id> --state <s>
+    [--stop-reason <r>] --source <src> [--blocks <blocks.json>]：登记
+    批次 run 的事实。--source 必填；--blocks 文件是 JSON 对象
+    {<块 id>: {"status": ..., "gate": ...}}。"""
+    positions, flags, _multi = _parse_args(
+        "result", args,
+        value_flags=("--batch", "--run", "--state", "--stop-reason",
+                     "--source", "--blocks", "--repo"),
+        usage=messages.CLI_USAGE_RESULT)
+    if len(positions) != 1:
+        raise _UsageError(messages.CLI_USAGE_RESULT)
+    task_id = positions[0]
+    batch = _parse_batch(flags.get("--batch"), "result")
+    run_id = flags.get("--run")
+    run_state = flags.get("--state")
+    source = flags.get("--source")
+    if run_id is None or run_state is None or source is None:
+        raise _UsageError(messages.CLI_USAGE_RESULT)
+    repo = _resolve_repo(flags.get("--repo"))
+    blocks = None
+    if flags.get("--blocks"):
+        blocks = _load_result_blocks(flags["--blocks"])
+    from runtime import task
+    task.record_result(repo, task_id, batch, run_id, run_state,
+                       stop_reason=flags.get("--stop-reason"),
+                       source=source, blocks=blocks)
+    st = state.load_state(repo, task_id)
+    record = None
+    for item in (st.get("batches") or []) if st else []:
+        if isinstance(item, dict) and item.get("batch") == batch:
+            record = item
+            break
+    _emit({
+        "task_id": task_id,
+        "batch": batch,
+        "run": record.get("run") if record else None,
+    })
+    return 0
+
+
+def _load_result_blocks(path):
+    """读取 result 的 --blocks 文件：JSON 对象 {<块 id>: {"status",
+    "gate"}}。读不出 / 不是对象 → ValueError（消息点名路径）。"""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            document = json.load(handle)
+    except OSError as exc:
+        raise ValueError(
+            messages.CLI_RESULT_BLOCKS_READ_ERROR % (path, exc)) from exc
+    except ValueError as exc:  # json.JSONDecodeError 是 ValueError 子类
+        raise ValueError(
+            messages.CLI_RESULT_BLOCKS_PARSE_ERROR % (path, exc)) from exc
+    if not isinstance(document, dict):
+        raise ValueError(
+            messages.CLI_RESULT_BLOCKS_SHAPE_INVALID
+            % (path, type(document).__name__))
+    return document
+
+
+# ============================================================
+# —— validate / review / finish ——
+# ============================================================
+
 def _cmd_validate(args):
     """validate <task_id> <passed|failed> [--summary <s>]
-    [--commands <c>]...：任务级验证记录（--commands 可重复）。"""
+    [--commands "<exit_code> <command>"]... [--evidence ...]：任务级验
+    收记录。evidence 缺省 "run"；checks 每项恰 command / exit_code /
+    note（note 恒 None）。"""
     positions, flags, multi = _parse_args(
         "validate", args,
-        value_flags=("--summary", "--commands", "--repo"),
+        value_flags=("--summary", "--commands", "--evidence", "--repo"),
         repeatable=("--commands",),
         usage=messages.CLI_USAGE_VALIDATE)
     if len(positions) != 2:
         raise _UsageError(messages.CLI_USAGE_VALIDATE)
     task_id, raw_status = positions
     repo = _resolve_repo(flags.get("--repo"))
+    checks = _parse_checks(multi.get("--commands"))
+    evidence = flags.get("--evidence") or "run"
     from runtime import task
     st = task.record_validation(
         repo, task_id, raw_status,
         summary=flags.get("--summary"),
-        commands=multi.get("--commands"))
-    _emit({"task_id": task_id, "validation": st.get("validation")})
+        checks=checks,
+        evidence=evidence)
+    _emit({"task_id": task_id,
+           "validation": _compact_validation(st.get("validation"))})
     return 0
 
 
 def _cmd_review(args):
-    """review <task_id> <reviewer> <verdict> [--findings <s>]：任务级
-    终审记录（max_fix_rounds 取自仓库配置）。
+    """review <task_id> <reviewer> <pending|ship|fix-first|rethink>
+    [--findings <s>] [--dispatch <agent id>] [--extra-round]：任务级
+    终审记录（修复轮上限取任务冻结的 policy.max_fix_rounds，不再读当
+    前配置）。
 
-    verdict "pending"（终审进行中登记）不允许 --findings；修复轮上
-    限停泊把 active 任务迁入 waiting_user——停泊且计时中的载体在挂
-    时错误输出附带停计时器的 stop 指令（S1 §4）。"""
+    --dispatch 只在 pending 时转交；--extra-round 是用户明确授权追加
+    一轮修复（对 fix-first / rethink 有效：本次上限按冻结值 + 1 收
+    口）。修复轮上限停泊把 active 任务迁入 waiting_user——停泊且计时
+    中的载体在挂时错误输出附带停计时器的 stop 指令。"""
     positions, flags, _multi = _parse_args(
         "review", args,
-        value_flags=("--findings", "--repo"),
+        value_flags=("--findings", "--dispatch", "--repo"),
+        boolean_flags=("--extra-round",),
         usage=messages.CLI_USAGE_REVIEW)
     if len(positions) != 3:
         raise _UsageError(messages.CLI_USAGE_REVIEW)
     task_id, reviewer, verdict = positions
     repo = _resolve_repo(flags.get("--repo"))
+    findings = flags.get("--findings")
+    dispatch_agent = flags.get("--dispatch")
+    extra_round = bool(flags.get("--extra-round"))
     # verdict "pending"（终审进行中登记）不允许 --findings（发现归最
-    # 终裁决；S1 §4）
-    if verdict == "pending" and flags.get("--findings") is not None:
+    # 终裁决）；--dispatch 只在 pending 允许；--extra-round 只对
+    # fix-first / rethink 有效
+    if verdict == "pending" and findings is not None:
         raise ValueError(messages.CLI_REVIEW_PENDING_FINDINGS)
-    cfg = config.load_config(repo)
-    from runtime import task
+    if dispatch_agent is not None and verdict != "pending":
+        raise ValueError(
+            messages.CLI_REVIEW_DISPATCH_ONLY_PENDING % verdict)
+    if extra_round and verdict not in ("fix-first", "rethink"):
+        raise ValueError(
+            messages.CLI_REVIEW_EXTRA_ROUND_NOT_ALLOWED % verdict)
+
+    # 修复轮上限取任务冻结的 policy.max_fix_rounds；--extra-round 追
+    # 加一轮（上限按冻结值 + 1 收口，一次授权恰多一轮）
+    st_pre = state.load_state(repo, task_id)
+    policy = (st_pre.get("policy") if isinstance(st_pre, dict)
+              and isinstance(st_pre.get("policy"), dict) else {})
+    max_fix_rounds = policy.get("max_fix_rounds")
+    if extra_round and isinstance(max_fix_rounds, int) \
+            and not isinstance(max_fix_rounds, bool):
+        max_fix_rounds = max_fix_rounds + 1
+
     # 上限停泊前的载体快照：wake_state == "armed" 时读取 carrier_id。
     # record_review 的上限停泊把 active 任务迁入 waiting_user——停泊
     # 发生且计时中的载体在挂时，错误输出附带停计时器的 stop 指令
     carrier_id = None
     was_active = False
-    st_pre = state.load_state(repo, task_id)
     if isinstance(st_pre, dict):
         was_active = st_pre.get("status") == "active"
         block_pre = st_pre.get("resume")
         if isinstance(block_pre, dict) \
                 and block_pre.get("wake_state") == "armed":
             carrier_id = block_pre.get("carrier_id")
+    from runtime import task
     try:
         st = task.record_review(repo, task_id, reviewer, verdict,
-                                findings=flags.get("--findings"),
-                                max_fix_rounds=cfg["max_fix_rounds"])
+                                findings=findings,
+                                max_fix_rounds=max_fix_rounds,
+                                dispatch_agent=dispatch_agent)
     except ValueError as exc:
         # 停泊命中（active → waiting_user）且计时中的载体在挂 →
         # 错误输出附带 stop 指令（无计时中的载体不带 wake 键）
@@ -611,24 +1394,25 @@ def _cmd_review(args):
                    "wake": {"action": "stop", "carrier_id": carrier_id}})
             return 2
         raise
-    _emit({"task_id": task_id, "review": st.get("review"),
+    _emit({"task_id": task_id,
+           "review": _compact_review(st.get("review")),
            "fix_rounds": st.get("fix_rounds")})
     return 0
 
 
 def _cmd_finish(args):
-    """finish <task_id> <complete|fail|cancel> [--note <s>]：终态收尾
-    （任务 resume.wake_state == "armed" 时输出 stop 指令）。
+    """finish <task_id> <complete|fail|cancel>：终态收尾（任务
+    resume.wake_state == "armed" 时输出 stop 指令）。
 
     complete 经 runtime.completion.evaluate 完成判定：只在完成检查全
     部通过时成功（allow → 就地完成任务；pass / block → 退出码 2、任
-    务状态不变）；fail / cancel 不变。
-
-    --note 为规格签名中的可选旗标；规格未定义其领域消费点（task 层
-    的 complete / fail / cancel 不收 note），故接受但不再转发。"""
+    务状态不变）。cancel 被在途拒绝时：先经 task.request_cancel 登记
+    「取消待确认」（已登记则幂等），再以退出码 2 输出 {"error": <那条
+    消息>, "cancel": "requested", "in_flight": [批次号...]}——消息本
+    身写明下一步（停掉 run、result 登记到终态、再 finish cancel）。"""
     positions, flags, _multi = _parse_args(
         "finish", args,
-        value_flags=("--note", "--repo"),
+        value_flags=("--repo",),
         usage=messages.CLI_USAGE_FINISH)
     if len(positions) != 2:
         raise _UsageError(messages.CLI_USAGE_FINISH)
@@ -644,8 +1428,8 @@ def _cmd_finish(args):
         return {"action": "none"}
 
     if raw_outcome == "complete":
-        # 完成判定（S1 §5）：allow = 任务已被判定模块就地完成；
-        # pass / block → 退出码 2，任务状态不变
+        # 完成判定：allow = 任务已被判定模块就地完成；pass / block →
+        # 退出码 2，任务状态不变
         from runtime import completion
         record = completion.evaluate(repo, task_id)
         if record.get("decision") != completion.DECISION_ALLOW:
@@ -670,17 +1454,35 @@ def _cmd_finish(args):
         _emit({"task_id": task_id, "status": st.get("status"),
                "wake": _wake_of(st)})
         return 0
-    finishers = {
-        "fail": task.fail,
-        "cancel": task.cancel,
-    }
-    finisher = finishers.get(raw_outcome)
-    if finisher is None:
-        raise ValueError(messages.CLI_FINISH_OUTCOME_INVALID % (raw_outcome,))
-    st = finisher(repo, task_id)
-    _emit({"task_id": task_id, "status": st.get("status"),
-           "wake": _wake_of(st)})
-    return 0
+    if raw_outcome == "cancel":
+        try:
+            st = task.cancel(repo, task_id)
+        except ValueError as exc:
+            # 在途拒绝：登记「取消待确认」（幂等），再按退出码 2 输出
+            # 那条消息 + cancel requested + 在途批次号（消息本身写明
+            # 下一步：停掉 run、result 登记到终态、再 finish cancel）
+            fresh = None
+            try:
+                fresh = state.load_state(repo, task_id)
+            except ValueError:
+                fresh = None
+            if isinstance(fresh, dict) and task.in_flight_batches(fresh):
+                recorded = task.request_cancel(repo, task_id)
+                in_flight = [
+                    batch.get("batch") for batch in recorded["in_flight"]]
+                _emit({"error": str(exc), "cancel": "requested",
+                       "in_flight": in_flight})
+                return 2
+            raise
+        _emit({"task_id": task_id, "status": st.get("status"),
+               "wake": _wake_of(st)})
+        return 0
+    if raw_outcome == "fail":
+        st = task.fail(repo, task_id)
+        _emit({"task_id": task_id, "status": st.get("status"),
+               "wake": _wake_of(st)})
+        return 0
+    raise ValueError(messages.CLI_FINISH_OUTCOME_INVALID % (raw_outcome,))
 
 
 # ============================================================
@@ -688,61 +1490,86 @@ def _cmd_finish(args):
 # ============================================================
 
 def _cmd_status(args):
-    """status [<task_id>]：单任务详情或全量总览（全量总览直接取
-    recovery.build_recovery_summary 的任务条目——含运行次数 / 验收
-    与终审状态 / 续跑预算 / next_action，R1 §6——加 corrupt 清单 +
-    写者守卫 + 合并配置）。"""
+    """status [<task_id>] [--json]：单任务详情或全量总览（总览直接取
+    recovery.build_recovery_summary 的任务条目 + 三个异常桶；单任务
+    缺省带 report 简洁文本，--json 只给对象；pre-3.2 旧账本只读呈现）。"""
     positions, flags, _multi = _parse_args(
-        "status", args, value_flags=("--repo",),
+        "status", args,
+        value_flags=("--repo",),
+        boolean_flags=("--json",),
         usage=messages.CLI_USAGE_STATUS)
     if len(positions) > 1:
         raise _UsageError(messages.CLI_USAGE_STATUS)
     repo = _resolve_repo(flags.get("--repo"))
-    from runtime import writer_guard
+    from runtime import recovery, writer_guard
+    json_mode = bool(flags.get("--json"))
     if positions:
         task_id = positions[0]
         st = state.load_state(repo, task_id)
         if st is None:
             raise ValueError(messages.CLI_TASK_MISSING % (task_id, repo))
+        if _ledger_needs_migration(st):
+            # pre-3.2 旧账本：退出码 0 的只读呈现，任何写入口拒绝
+            _emit({
+                "task_id": st.get("task_id"),
+                "needs_migration": True,
+                "status": st.get("status"),
+                "report": messages.CLI_STATUS_MIGRATION_NOTE
+                % (task_id, state.SCHEMA_VERSION),
+            })
+            return 0
         effective_root = state.resolve_repository_root(st, repo)
-        validation = st.get("validation") if isinstance(
-            st.get("validation"), dict) else {}
-        review = st.get("review") if isinstance(
-            st.get("review"), dict) else {}
-        _emit({
+        repository = st.get("repository") \
+            if isinstance(st.get("repository"), dict) else {}
+        from runtime import delivery
+        try:
+            observed = delivery.observe(
+                effective_root, base_head=repository.get("start_head"))
+            delivery_now = _compact_delivery(observed)
+        except delivery.DeliveryError as exc:
+            delivery_now = {"error": str(exc)}
+        payload = {
             "task_id": st.get("task_id"),
             "status": st.get("status"),
+            "next_action": recovery_next_action(st),
             "goal": st.get("goal"),
-            "assure": st.get("assure"),
-            "final_review": st.get("final_review"),
-            "fix_rounds": st.get("fix_rounds"),
-            "blocks": [node.get("id") for node in
-                       (st.get("blocks") or [])
-                       if isinstance(node, dict)],
-            "workflow_runs": st.get("workflow_runs") or [],
-            "validation": {"status": validation.get("status"),
-                           "recorded_at": validation.get("recorded_at")},
-            "review": {"verdict": review.get("verdict"),
-                       "round": review.get("round")},
+            "policy": st.get("policy"),
+            "roles": st.get("roles"),
+            "repository": _compact_repository(repository),
+            "blocks": block_results(st),
+            "batches": st.get("batches") if isinstance(
+                st.get("batches"), list) else [],
+            "validation": _compact_validation(st.get("validation")),
+            "review": _compact_review(st.get("review")),
+            "cancel": st.get("cancel"),
             "resume": st.get("resume"),
+            "delivery": _compact_delivery(st.get("delivery")),
+            "delivery_now": delivery_now,
             "writer_guard": writer_guard.inspect(effective_root),
-        })
+            "blockers": blockers(st),
+        }
+        if not json_mode:
+            payload["report"] = _render_status_report(payload)
+        _emit(payload)
         return 0
-    # 全量总览：直接取 recovery.build_recovery_summary 的条目（含
-    # runs / validation_status / review_verdict / resume / next_action
-    # 等，R1 §6）；corrupt 取同一调用的 corrupt（只读，不再二次扫描）
-    from runtime import recovery
     summary = recovery.build_recovery_summary(repo)
-    try:
-        cfg = config.load_config(repo)
-    except config.ConfigError as exc:
-        cfg = {"error": str(exc)}
-    _emit({
+    payload = {
         "tasks": summary["tasks"],
         "corrupt": summary["corrupt"],
+        "needs_migration": summary["needs_migration"],
+        "orphaned": summary["orphaned"],
         "writer_guard": writer_guard.inspect(repo),
-        "config": cfg,
-    })
+    }
+    try:
+        config_result = config.load_config_with_sources(repo)
+    except config.ConfigError as exc:
+        payload["config"] = {"error": str(exc)}
+    else:
+        payload["config"] = config_result["config"]
+        payload["config_sources"] = config_result["sources"]
+    if not json_mode:
+        payload["report"] = _render_overview_report(payload)
+    _emit(payload)
     return 0
 
 
@@ -751,28 +1578,30 @@ def _cmd_status(args):
 # ============================================================
 
 def _cmd_wake(args):
-    """wake <task_id> [--resume | --wait | --armed <id> --wake-at <iso>]：
-    四种互斥形态——只读判定（无标志；不改动任务状态，但会刷新额度
-    窗口缓存——resolve_window 写 .glm-conductor/quota-cache.json；
-    已终结任务 rearm 为 none / terminal）/
-    置 waiting_user（--wait；计时中的载体一并清理并输出 stop 指令，
-    R1 §3）/ 统一继续入口（--resume；waiting_user 的「继续」不消耗
-    自动预算、配置先于一切写盘，active 的 auto 任务预算用完时停泊进
-    waiting_user 并给出停计时器的 stop 指令，R1 §1 / S1 §3）/ 武装
-    回执登记（--armed + --wake-at）。"""
+    """wake <task_id> [--resume [--carrier <id>] | --wait |
+    --armed <id> --wake-at <iso>]：四种互斥形态——只读判定（无标志）/
+    置 waiting_user（--wait；计时中的载体一并清理并输出 stop 指令）/
+    统一继续入口（--resume；带 --carrier 时只有与当前武装的载体一致
+    才计数；waiting_user 的「继续」不消耗自动预算；active 的 auto 任
+    务预算用完时停泊进 waiting_user 并给出停计时器的 stop 指令）/
+    武装回执登记（--armed + --wake-at）。--resume 与只读形态的输出增
+    加 next_action（recovery.next_action）。"""
     positions, flags, _multi = _parse_args(
         "wake", args,
-        value_flags=("--armed", "--wake-at", "--repo"),
+        value_flags=("--armed", "--wake-at", "--carrier", "--repo"),
         boolean_flags=("--resume", "--wait"),
         usage=messages.CLI_USAGE_WAKE)
     if len(positions) != 1:
         raise _UsageError(messages.CLI_USAGE_WAKE)
     task_id = positions[0]
     repo = _resolve_repo(flags.get("--repo"))
-    from runtime import task
+    from runtime import recovery, task
 
     armed = flags.get("--armed")
     wake_at = flags.get("--wake-at")
+    carrier = flags.get("--carrier")
+    if carrier is not None and not flags.get("--resume"):
+        raise ValueError(messages.CLI_WAKE_CARRIER_REQUIRES_RESUME)
     if wake_at is not None and armed is None:
         raise ValueError(messages.CLI_WAKE_AT_REQUIRES_ARMED)
     if armed is not None and wake_at is None:
@@ -791,7 +1620,7 @@ def _cmd_wake(args):
 
     # 形态 2：--wait（置 waiting_user；已是 waiting_user 幂等成功）。
     # 调用前读取计时中的载体 id（wake_state == "armed" 时）：输出 stop
-    # 指令；盘上清理由 task.set_status 的事务内完成（R1 §3）
+    # 指令；盘上清理由 task.set_status 的事务内完成
     if flags.get("--wait"):
         st = state.load_state(repo, task_id)
         block = st.get("resume") if isinstance(st, dict) else {}
@@ -807,7 +1636,9 @@ def _cmd_wake(args):
                "wake": wake})
         return 0
 
-    # 形态 3：--resume（「继续」的统一入口；R1 §1）
+    # 形态 3：--resume（「继续」的统一入口；带 --carrier 时先经
+    # record_wake_resumed 的载体一致性校验，只有与当前武装载体一致才
+    # 计数——不一致抛 ValueError 退出码 2、零计数）
     if flags.get("--resume"):
         st = state.load_state(repo, task_id)
         if st is None:
@@ -823,14 +1654,22 @@ def _cmd_wake(args):
         mode = block.get("mode")
         count = block.get("count", 0)
         mx = block.get("max", 0)
-        if status == "waiting_user":
+        if carrier is not None:
+            # 带载体：一致性校验与计数一并落账（waiting_user 转
+            # active 由领域层的事务内完成）；随后的 rearm 与输出取
+            # 提交后的 resume 块
+            st = task.record_wake_resumed(repo, task_id,
+                                          carrier_id=carrier)
+            block = st.get("resume") if isinstance(
+                st.get("resume"), dict) else {}
+        elif status == "waiting_user":
             # 2) 用户的「继续」不消耗自动预算：只转回 active，不计数
             st = task.set_status(repo, task_id, "active")
         elif mode == "auto" and count >= mx:
             # 3) active 的 auto 任务预算用完 ≠ 已停下等用户：停泊进
             #    waiting_user（task.set_status 事务内清掉计时中的载
             #    体）；停泊前 wake_state == "armed" → 附带停计时器的
-            #    stop 指令；本分支不调用 arm_instruction（S1 §3）
+            #    stop 指令；本分支不调用 arm_instruction
             carrier_id = None
             if block.get("wake_state") == "armed":
                 carrier_id = block.get("carrier_id")
@@ -842,6 +1681,7 @@ def _cmd_wake(args):
                 "count": count,
                 "max": mx,
                 "rearm": {"action": "none", "reason": "budget_exhausted"},
+                "next_action": recovery.next_action(st),
             }
             if carrier_id is not None:
                 payload["wake"] = {
@@ -849,20 +1689,19 @@ def _cmd_wake(args):
             _emit(payload)
             return 0
         elif mode == "auto" and count < mx:
-            # 3) 唤醒回合里的自动续跑才计数
+            # 3) 唤醒回合里的自动续跑才计数（不带载体的旧口径）
             st = task.record_wake_resumed(repo, task_id)
             block = st.get("resume") if isinstance(
                 st.get("resume"), dict) else {}
         # 再武装决策（auto 且预算有剩 → 下一条后台睡眠指令；否则
-        # none / manual 或 none / budget_exhausted，R1 §1 目标 2/3）
+        # none / manual 或 none / budget_exhausted）
         from runtime.quota import resolver
-        now = datetime.now(timezone.utc)
         reset_at = resolver.resolve_window(repo)["reset_at"]
         rearm = resume.arm_instruction(
             task_id, st.get("goal"), st.get("status"), block,
             _carrier_posix(_repo_absolute(repo)),
             _carrier_posix(pathlib.Path(__file__).resolve()),
-            now=now, reset_at=reset_at,
+            now=_utc_now(), reset_at=reset_at,
             grace_minutes=cfg["wake_grace_minutes"],
             peak=cfg)
         _emit({
@@ -872,6 +1711,7 @@ def _cmd_wake(args):
             "max": block.get("max"),
             "status": st.get("status"),
             "rearm": rearm,
+            "next_action": recovery.next_action(st),
         })
         return 0
 
@@ -880,9 +1720,8 @@ def _cmd_wake(args):
     # json）。rearm 键供应用重启后丢失后台睡眠的新会话重新武装载体：
     # decide 判为 resume_candidate 时是 arm_instruction 的结果
     # （reset_at 经 resolve_window 获取，其余参数同 --resume）；
-    # waiting_user 任务不给计时器（v3.1 q1 §2），已终结任务给
-    # none / terminal，其余情况输出 none / manual 或
-    # none / budget_exhausted。
+    # waiting_user 任务不给计时器，已终结任务给 none / terminal，其
+    # 余情况输出 none / manual 或 none / budget_exhausted。
     st = state.load_state(repo, task_id)
     if st is None:
         raise ValueError(messages.CLI_TASK_MISSING % (task_id, repo))
@@ -892,13 +1731,12 @@ def _cmd_wake(args):
     if action == resume.ACTION_RESUME_CANDIDATE:
         cfg = config.load_config(repo)
         from runtime.quota import resolver
-        now = datetime.now(timezone.utc)
         reset_at = resolver.resolve_window(repo)["reset_at"]
         rearm = resume.arm_instruction(
             task_id, st.get("goal"), st.get("status"), block,
             _carrier_posix(_repo_absolute(repo)),
             _carrier_posix(pathlib.Path(__file__).resolve()),
-            now=now, reset_at=reset_at,
+            now=_utc_now(), reset_at=reset_at,
             grace_minutes=cfg["wake_grace_minutes"],
             peak=cfg)
     else:
@@ -917,6 +1755,7 @@ def _cmd_wake(args):
         "status": st.get("status"),
         "resume": st.get("resume"),
         "rearm": rearm,
+        "next_action": recovery.next_action(st),
     })
     return 0
 
@@ -966,9 +1805,15 @@ def _write_config_file(path, payload):
 def _cmd_config(args):
     """config <get|set|list> [参数] [--user]：读写配置文件，让主会话
     能用一条命令按用户的话改默认值。--user 作用于用户级配置文件，
-    否则作用于项目级 <repo>/.glm-conductor/config.json。"""
+    否则作用于项目级 <repo>/.glm-conductor/config.json。
+
+    USER_ONLY_KEYS（trusted_workspaces）只认用户级文件：项目级 set
+    该键 → ValueError（消息说明该键只能在用户级设置，指向 --user 与
+    `config trust`）。config trust 子命令归配置块，落地前按未知子命
+    令拒绝。"""
     positions, flags, _multi = _parse_args(
-        "config", args, value_flags=("--repo",),
+        "config", args,
+        value_flags=("--repo",),
         boolean_flags=("--user",),
         usage=messages.CLI_USAGE_CONFIG)
     if not positions:
@@ -985,12 +1830,13 @@ def _cmd_config(args):
     if subcommand == "list":
         if len(positions) != 1:
             raise _UsageError(messages.CLI_USAGE_CONFIG)
-        cfg = config.load_config(repo)
+        cfg_result = config.load_config_with_sources(repo)
         _emit({
             "scope": scope,
             "path": str(path),
-            "config": cfg,
+            "config": cfg_result["config"],
             "file": _read_config_file_object(path),
+            "sources": cfg_result["sources"],
         })
         return 0
 
@@ -1002,9 +1848,9 @@ def _cmd_config(args):
             raise ValueError(
                 messages.CLI_CONFIG_KEY_NOT_EDITABLE
                 % (key, ", ".join(config.EDITABLE_KEYS)))
-        cfg = config.load_config(repo)
+        cfg_result = config.load_config_with_sources(repo)
         _emit({"scope": scope, "path": str(path), "key": key,
-               "value": cfg.get(key)})
+               "value": cfg_result["config"].get(key)})
         return 0
 
     if subcommand == "set":
@@ -1015,6 +1861,10 @@ def _cmd_config(args):
             raise ValueError(
                 messages.CLI_CONFIG_KEY_NOT_EDITABLE
                 % (key, ", ".join(config.EDITABLE_KEYS)))
+        if key in config.USER_ONLY_KEYS and scope == "project":
+            # 信任清单只认用户级文件：项目级 set 按请求拒绝（零写盘）
+            raise ValueError(
+                messages.CLI_CONFIG_USER_ONLY_KEY % (key, path))
         # value 先按 JSON 解析（3 / true / "all" 得到对应类型），
         # 不是合法 JSON 时按原始字符串处理
         try:
@@ -1023,7 +1873,7 @@ def _cmd_config(args):
             value = raw_value
         content = _read_config_file_object(path)
         file_payload = dict(content) if content is not None else {}
-        merged = dict(config.DEFAULTS)
+        merged = copy.deepcopy(config.DEFAULTS)
         merged.update(file_payload)
         merged[key] = value
         problems = config.validate_config(merged)
@@ -1094,9 +1944,12 @@ def _collect_agent_overrides():
 def _cmd_doctor(args):
     """doctor：不改动任务状态；会刷新额度窗口缓存
     （.glm-conductor/quota-cache.json）（自身成功时恒退出 0；任一检
-    查 fail → 顶层 "ok": false）。"""
+    查 fail → 顶层 "ok": false）。ledger 检查点出 needs_migration 桶
+    （最多 5 个目录名，非 0 即 warn）；writer_guard 的 detail 只报持
+    有者任务。"""
     positions, flags, _multi = _parse_args(
-        "doctor", args, value_flags=("--repo",),
+        "doctor", args,
+        value_flags=("--repo",),
         usage=messages.CLI_USAGE_DOCTOR)
     if positions:
         raise _UsageError(messages.CLI_USAGE_DOCTOR)
@@ -1197,26 +2050,37 @@ def _cmd_doctor(args):
         _check("auto_approve", "ok",
                str(cfg.get("auto_approve_workflow")))
 
-    # ledger：非终态任务数与 corrupt 数（corrupt 非 0 → warn）
+    # ledger：非终态任务数 / corrupt 数 / needs_migration 数（corrupt
+    # 或 needs_migration 非 0 → warn；needs_migration 点名目录，最多
+    # 5 个）
     discovery = state.discover_tasks(repo)
     corrupt = len(discovery["corrupt"])
-    _check("ledger", "warn" if corrupt else "ok",
-           "%d non-terminal task(s); %d corrupt ledger(s)"
-           % (len(discovery["active"]), corrupt))
+    needs_migration = discovery["needs_migration"]
+    ledger_status = "warn" if (corrupt or needs_migration) else "ok"
+    ledger_detail = (
+        "%d non-terminal task(s); %d corrupt ledger(s);"
+        " %d needs migration"
+        % (len(discovery["active"]), corrupt, len(needs_migration)))
+    if needs_migration:
+        shown = [name for name, _reason in needs_migration[:5]]
+        suffix = ""
+        if len(needs_migration) > len(shown):
+            suffix = ", +%d more" % (len(needs_migration) - len(shown))
+        ledger_detail += " (%s%s)" % (", ".join(shown), suffix)
+    _check("ledger", ledger_status, ledger_detail)
 
-    # writer_guard：当前持有者或 null（信息性检查）
+    # writer_guard：当前持有者或 null（信息性检查；detail 只报持有者
+    # 任务——run id 已随批次事实模型退役）
     holder = writer_guard.inspect(repo)
     if holder is None:
         _check("writer_guard", "ok", "no writer guard held")
     else:
         _check("writer_guard", "ok",
-               "held by task %s (workflow_run_id %r)"
-               % (holder.get("task_id"),
-                  holder.get("workflow_run_id")))
+               "held by task %s" % holder.get("task_id"))
 
     # quota：resolve_window 结果原样放入顶层 "quota"（信息性检查）；
     # skip_peak_hours 为真且当前时刻落在高峰窗口内时，detail 末尾追
-    # 加高峰提示（v3.1 q1 §1.3；结束时刻按 UTC+8 显示）
+    # 加高峰提示（结束时刻按 UTC+8 显示）
     from runtime.quota import resolver
     window = resolver.resolve_window(repo)
     if window.get("status") in (None, "UNKNOWN"):
@@ -1253,6 +2117,80 @@ def _cmd_doctor(args):
 
 
 # ============================================================
+# —— handoff ——
+# ============================================================
+
+def _cmd_handoff(args):
+    """handoff [<task_id>] [--out <path>] [--json]：只读导出，供另一
+    个会话或另一台机器重建下一动作。无位置参数：总览（任务条目 +
+    四个桶计数）；给了任务：恰含固定小节的 Markdown。只写策略键与模
+    型 id，不含任何凭证或配置值以外的敏感内容。"""
+    positions, flags, _multi = _parse_args(
+        "handoff", args,
+        value_flags=("--out", "--repo"),
+        boolean_flags=("--json",),
+        usage=messages.CLI_USAGE_HANDOFF)
+    if len(positions) > 1:
+        raise _UsageError(messages.CLI_USAGE_HANDOFF)
+    repo = _resolve_repo(flags.get("--repo"))
+    json_mode = bool(flags.get("--json"))
+    from runtime import recovery
+    if positions:
+        task_id = positions[0]
+        st = state.load_state(repo, task_id)
+        if st is None:
+            raise ValueError(messages.CLI_TASK_MISSING % (task_id, repo))
+        if _ledger_needs_migration(st):
+            # 旧账本的小节（十四键 policy 等）无从构造，按消息拒绝
+            raise ValueError(messages.TASK_NEEDS_MIGRATION % task_id)
+        repository = st.get("repository") \
+            if isinstance(st.get("repository"), dict) else {}
+        from runtime import delivery
+        effective_root = state.resolve_repository_root(st, repo)
+        try:
+            observed = delivery.observe(
+                effective_root, base_head=repository.get("start_head"))
+        except delivery.DeliveryError as exc:
+            observed = {"error": str(exc)}
+        if json_mode:
+            content = _handoff_object(st, observed)
+        else:
+            content = _render_handoff(st, observed)
+    else:
+        summary = recovery.build_recovery_summary(repo)
+        if json_mode:
+            content = {
+                "tasks": summary["tasks"],
+                "corrupt": summary["corrupt"],
+                "needs_migration": summary["needs_migration"],
+                "orphaned": summary["orphaned"],
+            }
+        else:
+            content = _render_handoff_overview(summary)
+    out_raw = flags.get("--out")
+    if out_raw:
+        out_path = pathlib.Path(os.path.abspath(out_raw)).resolve()
+        if json_mode:
+            text = json.dumps(content, ensure_ascii=False, indent=2)
+        else:
+            text = content
+        with open(str(out_path), "w", encoding="utf-8", newline="\n") \
+                as handle:
+            handle.write(text + "\n")
+        _emit({"task_id": positions[0] if positions else None,
+               "out": out_path.as_posix(),
+               "format": "json" if json_mode else "markdown"})
+        return 0
+    if json_mode:
+        _emit({"task_id": positions[0] if positions else None,
+               "handoff": content})
+    else:
+        _emit({"task_id": positions[0] if positions else None,
+               "markdown": content})
+    return 0
+
+
+# ============================================================
 # —— 分发与入口 ——
 # ============================================================
 
@@ -1261,7 +2199,10 @@ _HANDLERS = {
     "config": _cmd_config,
     "doctor": _cmd_doctor,
     "finish": _cmd_finish,
+    "handoff": _cmd_handoff,
     "launch": _cmd_launch,
+    "reserve": _cmd_reserve,
+    "result": _cmd_result,
     "review": _cmd_review,
     "start": _cmd_start,
     "status": _cmd_status,
@@ -1287,9 +2228,8 @@ def main(argv=None) -> int:
     """CLI 入口：返回退出码（0 成功 / 2 请求被拒绝 / 1 意外错误）。
 
     argv 缺省取 sys.argv[1:]；测试可直接传列表调用。异常映射：
-      - ValueError（用法错误 / 参数取值非法 / 任务不存在 / 领域层
-        ValueError，含 ConfigError）→ 2，stdout
-        {"error": "<英文消息>"}；
+      - ValueError（用法错误 / 参数值 / 领域层拒绝，含 ConfigError）
+        → 2，stdout {"error": "<英文消息>"}；
       - 其余意外异常（I/O 故障 / 缺陷）→ 1，stdout
         {"error": "<异常类型>: <消息>"}。
     """

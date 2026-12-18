@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""CLI --repo 账本根解耦测试（v3 P1-E 改写：workflow-model-select 已随
-v2 CLI 退役，账本根显式解析的事实改在 v3 十动词命令上断言）。
+"""CLI --repo 账本根解耦测试（v3.2 改写：模型与仓库根的解析不依赖进
+程 cwd）。
 
 --repo <path>：任务账本按显式根解析——调用 cwd 不再必须钉在目标仓库根
-（十个动词命令都接受 --repo，缺省当前工作目录）。
+（十三个动词命令都接受 --repo，缺省当前工作目录）。
 
 覆盖：
   1. cwd 在别处 + --repo 绝对路径 → start 在显式根下创建任务（
-     --models 清单对账通过，exit 0）；
+     --models 清单对账通过，exit 0；worker 模型落进冻结 roles）；
   2. 不带 --repo 时账本仍按 cwd 解析（兼容不变）：外乡 cwd 下任务
      缺失 → exit 2（v3 口径：任务不存在是请求拒绝类）；
   3. --models / --blocks / --repo 全绝对路径：完全 cwd 无关形态；
-  4. 清单对账拒绝（v3 事实：worker_model 不在 --models 清单内 →
-     exit 2）与 --repo 用法闸（缺取值 / 重复 / 位置参数超长 →
-     exit 2）。
+  4. 清单对账拒绝（worker_model 不在 --models 清单内 → exit 2）与
+     --repo 用法闸（缺取值 / 重复 / 位置参数超长 → exit 2）。
 
 零网络：models 清单、blocks 文件与账本都在 tempfile 临时目录；
 start 一律 --no-resume（唤醒规划归 test_cli 的 mock 面）；真实子进程
@@ -26,6 +25,8 @@ start 一律 --no-resume（唤醒规划归 test_cli 的 mock 面）；真实子�
 
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,8 +40,8 @@ CLI_PATH = (Path(__file__).resolve().parents[1] / "plugins" /
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 from runtime import messages  # noqa: E402
 
-# 测试用模型 id（假账户段，绝不指向任何真实账户；v3 --model 直值 +
-# --models 清单对账取代 v2 的任务 pin）
+# 测试用模型 id（假账户段，绝不指向任何真实账户；v3.2 --model 直值 +
+# --models 清单对账冻结进 roles）
 FLASH_A = "account:team-a/GLM-5.3-Flash"
 FLASH_B = "account:team-b/GLM-5.3-Flash"
 
@@ -57,10 +58,26 @@ class RepoRootDecoupleCliTest(unittest.TestCase):
 
     def setUp(self):
         # 账本根（任务）与调用 cwd 分居两个临时目录；GLM_CONDUCTOR_HOME
-        # 注入临时目录，绝不读真实用户配置
+        # 注入临时目录，绝不读真实用户配置。v3.2 的 start 经
+        # task.start_task 观测启动交付基线（Git 事实清单），账本根必须
+        # 是 git 仓库：git init + 身份配置 + 首次提交（无 git 可执行时
+        # skipTest；Windows 清理前解除 .git 只读属性）
         self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
+        self.addCleanup(self._force_cleanup)
         self.repo = self._tmp.name
+        if shutil.which("git") is None:
+            self.skipTest("no git executable; skip git fixture tests")
+        subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
+        for key, value in (("user.email", "support@example.com"),
+                           ("user.name", "Support Fixture"),
+                           ("core.autocrlf", "false")):
+            subprocess.run(["git", "config", key, value],
+                           cwd=self.repo, check=True)
+        (Path(self.repo) / "base.txt").write_text("base content\n",
+                                                  encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"],
+                       cwd=self.repo, check=True)
         self._cwd_tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._cwd_tmp.cleanup)
         self.foreign_cwd = self._cwd_tmp.name
@@ -68,10 +85,25 @@ class RepoRootDecoupleCliTest(unittest.TestCase):
         self.addCleanup(self._home_tmp.cleanup)
         self.isolated_home = self._home_tmp.name
 
+    def _force_cleanup(self):
+        """解除 .git 目录内文件的只读属性后清理临时目录（Windows 只读
+        位会让 TemporaryDirectory.cleanup() PermissionError）。"""
+        tmp_root = self._tmp.name
+        for dirpath, dirnames, _filenames in os.walk(tmp_root):
+            if os.path.basename(dirpath) == ".git":
+                for current, _subdirs, filenames in os.walk(dirpath):
+                    for name in filenames:
+                        try:
+                            os.chmod(os.path.join(current, name),
+                                     stat.S_IWRITE)
+                        except OSError:
+                            pass
+        self._tmp.cleanup()
+
     def run_cli_cwd(self, cwd, *args):
         """cwd 可钉任意目录的真实子进程调用，返回 (退出码, stdout)。
 
-        env 注入 GLM_CONDUCTOR_HOME 临时目录（用户配置隔离）。
+        env 注入 GLM_CONDUCTOR_HOME（用户配置隔离）与 PYTHONUTF8=1。
         """
         env = dict(os.environ)
         env["GLM_CONDUCTOR_HOME"] = self.isolated_home
@@ -104,7 +136,9 @@ class RepoRootDecoupleCliTest(unittest.TestCase):
             "--repo", self.repo)
         self.assertEqual(code, 0, stdout)
         payload = json.loads(stdout)
-        self.assertEqual(payload["worker_model"], FLASH_B)
+        # 模型解析落进冻结 roles（worker 来源记 task）
+        self.assertEqual(payload["roles"]["worker_model"], FLASH_B)
+        self.assertEqual(payload["roles"]["sources"]["worker"], "task")
         self.assertEqual(payload["task_id"], TID)
         # 任务账本落在显式根下（cwd 无关）
         self.assertTrue(
@@ -139,7 +173,7 @@ class RepoRootDecoupleCliTest(unittest.TestCase):
             "--repo", self.repo)
         self.assertEqual(code, 0, stdout)
         payload = json.loads(stdout)
-        self.assertEqual(payload["worker_model"], FLASH_A)
+        self.assertEqual(payload["roles"]["worker_model"], FLASH_A)
 
     def test_manifest_reconciliation_rejects_unknown_model_exit_2(self):
         """--model 不在 --models 清单内 → 清单对账拒绝（exit 2）。"""

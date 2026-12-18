@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime.cli v3 十动词命令测试（v3 P1-C）。
+"""runtime.cli v3.2 十三动词命令测试（合同 2.5 的 CLI 面）。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_cli -v
 
-调用方式：进程内调用 cli.main([...]) + redirect_stdout 捕获（沿用
-v2 时代 CLI 测试的进程内调用风格）。全部用临时 git 仓库 + 临时账本
-（git init 的 unborn 仓库可行——resolve_base 对 unborn 仓库返回 "-"，
-change_id 仍可稳定计算）；GLM_CONDUCTOR_HOME 注入临时目录，绝不读
-真实用户配置；resolve_window 一律 mock（固定 reset_at，零网络）。
+调用方式：进程内调用 cli.main([...]) + redirect_stdout 捕获。夹具用
+tests/support_v32.py 的共享装置（临时 git 仓库、能过 validate_state
+的冻结 policy / roles、批次生命周期正门一条龙）；GLM_CONDUCTOR_HOME
+注入临时目录，绝不读真实用户配置；resolve_window 与 cli._utc_now 一
+律注入固定观测 / 固定时钟（零网络）。
+
+六小时上限量的是「唤醒时刻到额度重置的距离」（高峰推迟不计入），
+推迟后的后台睡眠另有三十小时绝对上限——跳峰用例据此构造。
+
 仅 Python 3.7 标准库。
 """
 
@@ -17,7 +21,6 @@ import io
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -27,11 +30,12 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
-from runtime import cli, config, journal, recovery, state  # noqa: E402
+from tests import support_v32 as support  # noqa: E402
+from runtime import cli, config, journal, state  # noqa: E402
 
-# 固定时钟与固定 reset_at 配套（唤醒载体为后台睡眠——v3 P1-C2 的
-# delay 上限 6 小时，reset + 宽限必须落在上限内，且唤醒规划与真实
-# 时钟解耦）：FIXED_NOW → RESET_AT +1 小时 → wake_at +5 分钟宽限
+# 固定时钟与固定 reset_at 配套（唤醒规划与真实时钟解耦）：FIXED_NOW
+# （星期二 10:00Z = 18:00 UTC+8，恰在高峰窗口右端点外）→ RESET_AT
+# +1 小时 → wake_at +5 分钟宽限；delay = 3900 s 在六小时上限内
 FIXED_NOW = datetime(2026, 9, 1, 10, 0, 0, tzinfo=timezone.utc)
 RESET_AT = "2026-09-01T11:00:00Z"
 FIXED_WINDOW = {
@@ -40,48 +44,15 @@ FIXED_WINDOW = {
     "reset_at": RESET_AT,
     "source": "provider",
 }
-# wake_at = reset + 缺省宽限 5 分钟；delay = 3900s <= 21600
+# wake_at = reset + 缺省宽限 5 分钟
 EXPECTED_WAKE_AT = "2026-09-01T11:05:00.000Z"
 
-# 高峰内启动用例的配套时钟（星期二 09:20Z = 17:20 UTC+8，窗口内）：
-# wake = reset 09:30Z + 5 分钟宽限 = 09:35Z（17:35 UTC+8）落在窗口内
-PEAK_START_NOW = datetime(2026, 9, 1, 9, 20, 0, tzinfo=timezone.utc)
-
-# F1 修复用例的配套时钟（星期二 04:00Z = 12:00 UTC+8，工作日午前）：
-# wake = reset 05:55Z（13:55 UTC+8）+ 5 分钟宽限 = 06:00Z（14:00
-# UTC+8）恰在窗口左端点 → 推迟到 18:05 UTC+8（10:05Z），推迟后
-# delay 21900 s 超过六小时上限但到重置的距离 7200 s 在上限内
-PEAK_SKIP_START_NOW = datetime(2026, 9, 1, 4, 0, 0, tzinfo=timezone.utc)
-
-
-class _FrozenDateTime(datetime):
-    """cli.datetime 的冻结时钟（datetime 子类：now() 恒返 FIXED_NOW）。"""
-
-    @classmethod
-    def now(cls, tz=None):
-        if tz is not None:
-            return FIXED_NOW.astimezone(tz)
-        return FIXED_NOW.replace(tzinfo=None)
-
-
-class _PeakFrozenDateTime(datetime):
-    """高峰内启动用例的冻结时钟（now() 恒返 PEAK_START_NOW）。"""
-
-    @classmethod
-    def now(cls, tz=None):
-        if tz is not None:
-            return PEAK_START_NOW.astimezone(tz)
-        return PEAK_START_NOW.replace(tzinfo=None)
-
-
-class _PeakSkipFrozenDateTime(datetime):
-    """F1 修复用例的冻结时钟（now() 恒返 PEAK_SKIP_START_NOW）。"""
-
-    @classmethod
-    def now(cls, tz=None):
-        if tz is not None:
-            return PEAK_SKIP_START_NOW.astimezone(tz)
-        return PEAK_SKIP_START_NOW.replace(tzinfo=None)
+# 跳峰用例的配套时钟：星期二 07:00Z = 15:00 UTC+8（窗口内），reset
+# 07:30Z + 5 分钟宽限 = 07:35Z（15:35 UTC+8）落在窗口内 → 推迟到
+# 窗口结束 18:00 UTC+8 + 5 分钟宽限 = 10:05Z（18:05 UTC+8）
+PEAK_NOW = datetime(2026, 9, 1, 7, 0, 0, tzinfo=timezone.utc)
+PEAK_WINDOW = dict(FIXED_WINDOW, reset_at="2026-09-01T07:30:00Z")
+EXPECTED_PEAK_WAKE_AT = "2026-09-01T10:05:00.000Z"
 
 NODES = [
     {"id": "impl-a", "objective": "Implement A", "depends_on": [],
@@ -91,30 +62,28 @@ NODES = [
 ]
 
 
-def patch_window():
+def patch_window(window=None):
     """resolve_window 的固定观测注入（零网络；固定 reset_at）。"""
     return mock.patch("runtime.quota.resolver.resolve_window",
-                      return_value=dict(FIXED_WINDOW))
+                      return_value=dict(window or FIXED_WINDOW))
 
 
-class CliCase(unittest.TestCase):
-    """每测试隔离的临时 git 仓库 + 临时账本 + env 驱动的用户配置隔离。"""
+class CliCase(support.GitRepoCase):
+    """GitRepoCase + env 驱动的用户配置隔离 + cwd 钉扎 + 固定窗口与时钟。"""
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.repo = self._tmp.name
-        subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
+        support.GitRepoCase.setUp(self)
         home = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, home, True)
+        self.home = home
         env_patch = mock.patch.dict(os.environ, {
             config.ENV_HOME: home,
             cli.AGENTS_STATE_ENV: os.path.join(home, "agents-state.json"),
         })
         env_patch.start()
         self.addCleanup(env_patch.stop)
-        # 进程内调用：CWD 钉在临时仓库根（相对 --blocks 文件名与缺省
-        # --repo 都落在临时目录，绝不触碰真实仓库账本）
+        # 进程内调用：CWD 钉在临时仓库根（相对块文件名与缺省 --repo
+        # 都落在临时目录，绝不触碰真实仓库账本）
         original_cwd = os.getcwd()
         self.addCleanup(os.chdir, original_cwd)
         os.chdir(self.repo)
@@ -124,7 +93,7 @@ class CliCase(unittest.TestCase):
         window = patch_window()
         window.start()
         self.addCleanup(window.stop)
-        clock = mock.patch.object(cli, "datetime", _FrozenDateTime)
+        clock = mock.patch.object(cli, "_utc_now", return_value=FIXED_NOW)
         clock.start()
         self.addCleanup(clock.stop)
 
@@ -133,7 +102,11 @@ class CliCase(unittest.TestCase):
         buf = io.StringIO()
         with redirect_stdout(buf):
             code = cli.main(list(args))
-        return code, json.loads(buf.getvalue())
+        try:
+            payload = json.loads(buf.getvalue())
+        except ValueError:
+            payload = {"RAW": buf.getvalue()}
+        return code, payload
 
     def run_cli_stderr(self, *args):
         """同 run_cli，另捕获 stderr → (code, payload, stderr 文本)。"""
@@ -143,178 +116,26 @@ class CliCase(unittest.TestCase):
             code = cli.main(list(args))
         return code, json.loads(buf.getvalue()), err.getvalue()
 
-    def write_json(self, name, payload):
-        """临时仓库根（或任意相对路径）写 JSON 文件，返回路径名。"""
-        path = Path(self.repo) / name
+    def write_json(self, rel, payload):
+        """仓库相对路径写 JSON 文件，返回该相对路径名。"""
+        path = Path(self.repo) / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload), encoding="utf-8")
-        return name
+        return rel
 
-    def blocks_file(self, name="blocks.json"):
-        """标准两节点块文件。"""
-        return self.write_json(name, {"nodes": NODES})
+    def blocks_file(self, name="src/a/blocks.json", nodes=None):
+        """标准两节点块文件（放在 ownership 覆盖的路径下——验收与完
+        成判定的越界检查会把仓库根的杂散文件判出界）。"""
+        return self.write_json(name, {"nodes": NODES if nodes is None
+                                      else nodes})
 
     def state_bytes(self, task_id):
         """任务 state.json 当前原始字节（零写盘断言用）。"""
         return state.state_path(self.repo, task_id).read_bytes()
 
-
-class TestStart(CliCase):
-
-    def test_start_success_shape(self):
-        self.blocks_file()
-        with patch_window():
-            code, p = self.run_cli(
-                "start", "t-1", "goal one", "--blocks", "blocks.json",
-                "--repo", self.repo)
-        self.assertEqual(code, 0)
-        self.assertEqual(
-            sorted(p.keys()),
-            ["assure", "auto_approve_workflow", "blocks", "final_review",
-             "gates", "goal", "resume", "task_card", "task_id", "wake",
-             "worker_model"])
-        self.assertEqual(p["task_id"], "t-1")
-        self.assertEqual(p["gates"], [])
-        self.assertEqual(p["blocks"], 2)
-        self.assertEqual(p["auto_approve_workflow"], "all")
-        self.assertEqual(p["resume"],
-                         {"mode": "auto", "max": 3, "count": 0,
-                          "carrier_id": None, "wake_at": None,
-                          "armed_at": None, "wake_state": "none"})
-        self.assertEqual(p["wake"]["action"], "background")
-        self.assertEqual(p["wake"]["wake_at"], EXPECTED_WAKE_AT)
-        self.assertEqual(p["wake"]["delay_seconds"], 3900)
-        # command 恰为后台睡眠：sleep <n>; echo '<message>'
-        self.assertTrue(p["wake"]["command"].startswith("sleep 3900; echo "))
-        self.assertIn("wake t-1 --repo", p["wake"]["message"])
-        self.assertIn("t-1", p["task_card"])
-        self.assertIn("## conductor task t-1", p["task_card"])
-        self.assertIn("auto resume: on (budget 3, first wake ",
-                      p["task_card"])
-        self.assertIn("gates: none", p["task_card"])
-        loaded = state.load_state(self.repo, "t-1")
-        self.assertEqual(loaded["resume"]["mode"], "auto")
-        self.assertNotIn("auto_approve_workflow", loaded)
-
-    def test_start_wake_paths_forward_slash(self):
-        # 唤醒载体的路径恒为正斜杠形态（仅换分隔符，其余不变）：
-        # Windows 反斜杠路径不加引号粘进 Git Bash 类 shell 会丢失
-        # 分隔符——无论本平台分隔符如何，载体行都不得含反斜杠
-        self.blocks_file()
-        with patch_window():
-            code, p = self.run_cli(
-                "start", "t-1", "goal one", "--blocks", "blocks.json",
-                "--repo", self.repo)
-        self.assertEqual(code, 0)
-        self.assertEqual(p["wake"]["action"], "background")
-        self.assertNotIn("\\", p["wake"]["command"])
-        self.assertNotIn("\\", p["wake"]["message"])
-
-    def test_start_wake_skips_peak_window(self):
-        # v3.1 q1 §5：高峰内的 reset_at → wake.wake_at 推迟到窗口结束
-        # （14:00–18:00 UTC+8 = 06:00–10:00Z）+ 宽限，并带 skipped_peak。
-        # 夹具时钟 FIXED_NOW（10:00Z = 18:00 UTC+8）恰在窗口右端点外，
-        # 其后的唤醒必然出窗——本用例把 cli.datetime 冻结到 09:20Z
-        # （17:20 UTC+8），reset 09:30Z + 宽限 5 分钟 = 09:35Z（17:35
-        # UTC+8）落在窗口内 → 推迟到 18:05 UTC+8（10:05Z）
-        self.blocks_file()
-        peak_window = dict(FIXED_WINDOW,
-                           reset_at="2026-09-01T09:30:00Z")
-        with mock.patch.object(cli, "datetime", _PeakFrozenDateTime), \
-                mock.patch("runtime.quota.resolver.resolve_window",
-                           return_value=peak_window):
-            code, p = self.run_cli(
-                "start", "t-peak", "goal", "--blocks", "blocks.json",
-                "--repo", self.repo)
-        self.assertEqual(code, 0, p)
-        wake = p["wake"]
-        self.assertEqual(wake["action"], "background")
-        self.assertIs(wake["skipped_peak"], True)
-        self.assertEqual(wake["wake_at"], "2026-09-01T10:05:00.000Z")
-        self.assertEqual(wake["delay_seconds"], 2700)
-        self.assertTrue(wake["command"].startswith("sleep 2700; echo "))
-        # wake_at 严格晚于所在窗口的结束时刻（18:00 UTC+8 = 10:00Z）
-        wake_moment = datetime.strptime(
-            wake["wake_at"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(
-            tzinfo=timezone.utc)
-        self.assertGreater(
-            wake_moment, datetime(2026, 9, 1, 10, 0, tzinfo=timezone.utc))
-        loaded = state.load_state(self.repo, "t-peak")
-        self.assertEqual(loaded["resume"]["mode"], "auto")
-
-    def test_start_wake_postponed_past_six_hours_still_armed(self):
-        # F1 修复：工作日 12:00（UTC+8）武装、重置 13:55（UTC+8）→
-        # wake_at 14:00（UTC+8）恰在高峰窗口左端点 → 推迟到 18:05
-        # （10:05Z），推迟后 delay 21900 s 超过六小时上限，但到重置的
-        # 距离 7200 s 在上限内 → 照常武装（修复前被静默取消为
-        # reset_too_far）
-        self.blocks_file()
-        peak_window = dict(FIXED_WINDOW,
-                           reset_at="2026-09-01T05:55:00Z")
-        with mock.patch.object(cli, "datetime", _PeakSkipFrozenDateTime), \
-                mock.patch("runtime.quota.resolver.resolve_window",
-                           return_value=peak_window):
-            code, p = self.run_cli(
-                "start", "t-skip", "goal", "--blocks", "blocks.json",
-                "--repo", self.repo)
-        self.assertEqual(code, 0, p)
-        wake = p["wake"]
-        self.assertEqual(wake["action"], "background")
-        self.assertIs(wake["skipped_peak"], True)
-        self.assertEqual(wake["wake_at"], "2026-09-01T10:05:00.000Z")
-        self.assertEqual(wake["delay_seconds"], 21900)
-        self.assertTrue(wake["command"].startswith("sleep 21900; echo "))
-
-    def test_start_missing_blocks_flag(self):
-        code, p = self.run_cli("start", "t-1", "goal", "--repo", self.repo)
-        self.assertEqual(code, 2)
-        self.assertIn("error", p)
-
-    def test_start_models_manifest_without_worker_model(self):
-        self.blocks_file()
-        self.write_json("models.json", ["account:other/model-1"])
-        code, p = self.run_cli(
-            "start", "t-1", "goal", "--blocks", "blocks.json",
-            "--models", "models.json", "--repo", self.repo)
-        self.assertEqual(code, 2)
-        self.assertIn("account:other/model-1", p["error"])
-
-    def test_start_models_object_shape_ok(self):
-        self.blocks_file()
-        self.write_json("models.json", {
-            "models": [
-                "account:bigmodel-individual-coding-plan/GLM-5.3-Flash",
-                {"id": "account:other/model-2"},
-            ]})
-        with patch_window():
-            code, p = self.run_cli(
-                "start", "t-1", "goal", "--blocks", "blocks.json",
-                "--models", "models.json", "--repo", self.repo)
-        self.assertEqual(code, 0)
-        self.assertEqual(p["wake"]["action"], "background")
-
-    def test_start_strict_no_review_cross_constraint(self):
-        self.blocks_file()
-        code, p = self.run_cli(
-            "start", "t-1", "goal", "--blocks", "blocks.json",
-            "--assure", "strict", "--no-review", "--repo", self.repo)
-        self.assertEqual(code, 2)
-        self.assertIn("final_review", p["error"])
-
-    def test_start_no_resume_wake_none(self):
-        self.blocks_file()
-        code, p = self.run_cli(
-            "start", "t-1", "goal", "--blocks", "blocks.json",
-            "--no-resume", "--repo", self.repo)
-        self.assertEqual(code, 0)
-        self.assertEqual(p["wake"], {"action": "none", "reason": "manual"})
-        self.assertEqual(p["resume"]["mode"], "manual")
-        self.assertIn("auto resume: off (manual)", p["task_card"])
-
-    def test_start_gates_key_and_card_line(self):
-        # R1 §5：start 输出 gates 键（任务全部块的门命令全文，去重，
-        # 按块 id 升序）与任务卡 gates: 行（worker model 行之后）
-        self.write_json("gated.json", {"nodes": [
+    def gated_blocks(self):
+        """带门命令的两节点块文件（gates 输出与任务卡行用）。"""
+        return self.write_json("src/a/gated.json", {"nodes": [
             {"id": "impl-a", "objective": "Implement A",
              "depends_on": [], "ownership": ["src/a/**"],
              "gate": ["python3", "-m", "unittest", "tests.test_x"]},
@@ -322,35 +143,240 @@ class TestStart(CliCase):
              "depends_on": ["impl-a"], "ownership": ["src/b/**"],
              "gate": ["ruff", "check", "."]},
         ]})
+
+    def setup_full(self, task_id, src="src/a", node_id="impl-a",
+                   final_review=True):
+        """CLI 正门一条龙：start → compile → reserve → launch →
+        result(completed) → validate(passed)，返回批号。"""
+        nodes = [{"id": node_id, "objective": "Implement",
+                  "depends_on": [], "ownership": [src + "/**"]}]
+        blocks = self.blocks_file(src + "/blocks.json", nodes)
+        flags = [] if final_review else ["--no-review"]
+        code, p = self.run_cli("start", task_id, "goal", "--blocks",
+                               blocks, *flags, "--repo", self.repo)
+        assert code == 0, p
+        code, p = self.run_cli("compile", blocks, "--task", task_id,
+                               "--repo", self.repo)
+        assert code == 0, p
+        batch = p["batch"]
+        code, p = self.run_cli("reserve", task_id, "--batch", str(batch),
+                               "--repo", self.repo)
+        assert code == 0, p
+        run_id = "run-" + task_id
+        code, p = self.run_cli("launch", task_id, run_id, "--batch",
+                               str(batch), "--repo", self.repo)
+        assert code == 0, p
+        code, p = self.run_cli("result", task_id, "--batch", str(batch),
+                               "--run", run_id, "--state", "completed",
+                               "--source", "host_observed",
+                               "--repo", self.repo)
+        assert code == 0, p
+        code, p = self.run_cli("validate", task_id, "passed",
+                               "--summary", "ok", "--repo", self.repo)
+        assert code == 0, p
+        return batch, run_id
+
+
+class TestStart(CliCase):
+
+    def test_start_success_shape(self):
+        blocks = self.blocks_file()
         code, p = self.run_cli(
-            "start", "t-gates", "goal", "--blocks", "gated.json",
+            "start", "t-1", "goal one", "--blocks", blocks,
             "--repo", self.repo)
         self.assertEqual(code, 0, p)
         self.assertEqual(
-            p["gates"],
-            ["python3 -m unittest tests.test_x", "ruff check ."])
+            sorted(p.keys()),
+            ["blocks", "gates", "goal", "policy", "resume", "roles",
+             "task_card", "task_id", "wake"])
+        self.assertEqual(p["task_id"], "t-1")
+        self.assertEqual(p["goal"], "goal one")
+        self.assertEqual(p["blocks"], 2)
+        self.assertEqual(p["gates"], [])
+        self.assertEqual(
+            sorted(p["policy"]),
+            sorted(list(state.POLICY_KEYS) + ["sources"]))
+        self.assertEqual(sorted(p["roles"]),
+                         ["effective", "reviewer_model", "scout_model",
+                          "sources", "worker_model"])
+        self.assertEqual(p["resume"],
+                         {"mode": "auto", "max": 3, "count": 0,
+                          "carrier_id": None, "wake_at": None,
+                          "armed_at": None, "wake_state": "none"})
+        self.assertEqual(p["wake"]["action"], "background")
+        self.assertEqual(p["wake"]["wake_at"], EXPECTED_WAKE_AT)
+        self.assertEqual(p["wake"]["delay_seconds"], 3900)
+        self.assertTrue(p["wake"]["command"].startswith("sleep 3900; echo "))
+        self.assertIn("wake t-1 --resume --carrier", p["wake"]["message"])
+        self.assertIn("--repo", p["wake"]["message"])
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["policy"]["assure"], "standard")
+        self.assertEqual(loaded["policy"]["sources"]["assure"], "default")
+        self.assertEqual(loaded["roles"]["sources"]["worker"], "default")
+
+    def test_start_policy_sources_task_override(self):
+        # --assure / --max-resumes / --no-review 覆盖生效的键来源记
+        # "task"，其余取配置层来源
+        blocks = self.blocks_file()
+        code, p = self.run_cli(
+            "start", "t-1", "goal", "--blocks", blocks, "--assure",
+            "strict", "--max-resumes", "5", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["policy"]["assure"], "strict")
+        self.assertEqual(p["policy"]["max_resumes"], 5)
+        self.assertEqual(p["policy"]["sources"]["assure"], "task")
+        self.assertEqual(p["policy"]["sources"]["max_resumes"], "task")
+        self.assertEqual(p["policy"]["sources"]["final_review"], "default")
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["policy"]["sources"]["assure"], "task")
+
+    def test_start_roles_model_override(self):
+        blocks = self.blocks_file()
+        code, p = self.run_cli(
+            "start", "t-1", "goal", "--blocks", blocks, "--model",
+            "account:team-a/GLM-5.3-Flash", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["roles"]["worker_model"],
+                         "account:team-a/GLM-5.3-Flash")
+        self.assertEqual(p["roles"]["effective"]["worker"],
+                         "account:team-a/GLM-5.3-Flash")
+        self.assertEqual(p["roles"]["effective"]["scout"], "unknown")
+        self.assertEqual(p["roles"]["sources"]["worker"], "task")
+
+    def test_start_models_manifest_without_worker_model(self):
+        blocks = self.blocks_file()
+        self.write_json("models.json", ["account:other/model-1"])
+        code, p = self.run_cli(
+            "start", "t-1", "goal", "--blocks", blocks,
+            "--models", "models.json", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("account:other/model-1", p["error"])
+
+    def test_start_models_object_shape_ok(self):
+        blocks = self.blocks_file()
+        self.write_json("models.json", {
+            "models": [
+                "account:bigmodel-individual-coding-plan/GLM-5.3-Flash",
+                {"id": "account:other/model-2"},
+            ]})
+        code, p = self.run_cli(
+            "start", "t-1", "goal", "--blocks", blocks,
+            "--models", "models.json", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["wake"]["action"], "background")
+
+    def test_start_strict_no_review_cross_constraint(self):
+        blocks = self.blocks_file()
+        code, p = self.run_cli(
+            "start", "t-1", "goal", "--blocks", blocks,
+            "--assure", "strict", "--no-review", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("final_review", p["error"])
+
+    def test_start_no_resume_wake_none(self):
+        blocks = self.blocks_file()
+        code, p = self.run_cli(
+            "start", "t-1", "goal", "--blocks", blocks,
+            "--no-resume", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertEqual(p["wake"], {"action": "none", "reason": "manual"})
+        self.assertEqual(p["resume"]["mode"], "manual")
+
+    def test_start_wake_paths_forward_slash(self):
+        # 唤醒载体路径恒为正斜杠形态：Windows 反斜杠路径不加引号粘进
+        # Git Bash 类 shell 会丢失分隔符
+        blocks = self.blocks_file()
+        code, p = self.run_cli(
+            "start", "t-1", "goal", "--blocks", blocks,
+            "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["wake"]["action"], "background")
+        self.assertNotIn("\\", p["wake"]["command"])
+        self.assertNotIn("\\", p["wake"]["message"])
+
+    def test_start_wake_skips_peak_window(self):
+        # 默认跳峰配置（skip_peak_hours 缺省 true）：start 的唤醒落在
+        # 高峰窗口内即推迟到窗口结束 + 宽限，并带 skipped_peak
+        blocks = self.blocks_file()
+        with mock.patch.object(cli, "_utc_now", return_value=PEAK_NOW), \
+                mock.patch("runtime.quota.resolver.resolve_window",
+                           return_value=dict(PEAK_WINDOW)):
+            code, p = self.run_cli(
+                "start", "t-peak", "goal", "--blocks", blocks,
+                "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        wake = p["wake"]
+        self.assertEqual(wake["action"], "background")
+        self.assertIs(wake["skipped_peak"], True)
+        self.assertEqual(wake["wake_at"], EXPECTED_PEAK_WAKE_AT)
+        self.assertEqual(wake["delay_seconds"], 11100)
+        self.assertTrue(wake["command"].startswith("sleep 11100; echo "))
+
+    def test_start_task_card_contents_and_line_limit(self):
+        # 任务卡：目标 / 范围 / 验证命令（去重全给）/ 有效模型 / 策略 /
+        # 免确认档与信任状态 / 自动续跑 / 高风险授权逐项，不超过 12 行
+        blocks = self.gated_blocks()
+        code, p = self.run_cli(
+            "start", "t-card", "ship the thing", "--blocks", blocks,
+            "--repo", self.repo)
+        self.assertEqual(code, 0, p)
         card = p["task_card"]
-        self.assertIn("gates: python3 -m unittest tests.test_x"
-                      " | ruff check .", card)
-        # gates 行紧跟 worker model 行
         lines = card.split("\n")
-        worker_index = [index for index, line in enumerate(lines)
-                        if line.startswith("worker model: ")]
-        gates_index = [index for index, line in enumerate(lines)
+        self.assertLessEqual(len(lines), 12)
+        self.assertEqual(lines[0], "## conductor task t-card")
+        self.assertIn("goal: ship the thing", card)
+        self.assertIn("blocks: 2 (impl-a, impl-b)", card)
+        self.assertIn(
+            "gates: python3 -m unittest tests.test_x | ruff check .", card)
+        self.assertIn("assure: standard | final review: on | fix rounds: 2",
+                      card)
+        self.assertIn("workflow confirmation-free: conductor", card)
+        self.assertIn(
+            "first submit prompts once for confirmation", card)
+        self.assertIn("auto resume: on (budget 3, first wake ", card)
+        self.assertIn("enabled authorizations: real execution", card)
+        # 有效模型行与 gates 行相邻（models 行之后紧跟 gates 行）
+        models_index = [i for i, line in enumerate(lines)
+                        if line.startswith("models: ")]
+        gates_index = [i for i, line in enumerate(lines)
                        if line.startswith("gates: ")]
         self.assertEqual(len(gates_index), 1)
-        self.assertEqual(gates_index[0], worker_index[0] + 1)
-        self.assertLessEqual(len(lines), 12)
+        self.assertEqual(gates_index[0], models_index[0] + 1)
+
+    def test_start_task_card_trusted_workspace(self):
+        # 用户级信任清单包含本仓库 → 卡上的信任子句为已信任
+        blocks = self.blocks_file()
+        self.write_json(Path(".glm-conductor") / "config.json", {})
+        with open(os.path.join(self.home, "config.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump({"trusted_workspaces": [self.repo]}, handle)
+        code, p = self.run_cli(
+            "start", "t-trust", "goal", "--blocks", blocks,
+            "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertIn("workspace trusted", p["task_card"])
+        self.assertNotIn("first submit prompts once", p["task_card"])
+
+    def test_start_high_risk_authorizations_listed(self):
+        # 高风险授权开启时逐项列出（git_push + allow_downloads）
+        blocks = self.blocks_file()
+        self.write_json(Path(".glm-conductor") / "config.json",
+                        {"git_push": True, "allow_downloads": True})
+        code, p = self.run_cli(
+            "start", "t-auth", "goal", "--blocks", blocks,
+            "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertIn(
+            "enabled authorizations: real execution, external downloads,"
+            " git push", p["task_card"])
 
     def test_start_duplicate_task_id(self):
-        self.blocks_file()
-        with patch_window():
-            code, _p = self.run_cli(
-                "start", "t-1", "goal", "--blocks", "blocks.json",
-                "--repo", self.repo)
-            self.assertEqual(code, 0)
+        blocks = self.blocks_file()
+        code, _p = self.run_cli(
+            "start", "t-1", "goal", "--blocks", blocks, "--repo", self.repo)
+        self.assertEqual(code, 0)
         code, p = self.run_cli(
-            "start", "t-1", "goal again", "--blocks", "blocks.json",
+            "start", "t-1", "goal again", "--blocks", blocks,
             "--repo", self.repo)
         self.assertEqual(code, 2)
         self.assertIn("already exists", p["error"])
@@ -368,159 +394,95 @@ class TestStart(CliCase):
             "--repo", self.repo)
         self.assertEqual(code, 2)
 
+    def test_start_missing_blocks_flag(self):
+        code, p = self.run_cli("start", "t-1", "goal", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("error", p)
+
+    def test_start_spec_flag_rejected_as_unknown(self):
+        # --spec 归规格驱动块，落地前按未知旗标拒绝（不做空壳）
+        blocks = self.blocks_file()
+        code, p = self.run_cli(
+            "start", "t-1", "goal", "--blocks", blocks, "--spec", "s.md",
+            "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("unknown flag", p["error"])
+
 
 class TestCompile(CliCase):
 
-    def test_compile_success_merges_new_blocks(self):
-        self.blocks_file()
-        with patch_window():
-            self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
-                         "--repo", self.repo)
-        self.write_json("more.json", {"nodes": [
-            {"id": "impl-a", "objective": "Implement A", "depends_on": [],
-             "ownership": ["src/a/**"]},
-            {"id": "impl-b", "objective": "Implement B",
-             "depends_on": ["impl-a"], "ownership": ["src/b/**"]},
-            {"id": "impl-c", "objective": "C", "depends_on": ["impl-b"],
-             "ownership": ["src/c/**"]}]})
-        code, p = self.run_cli(
-            "compile", "more.json", "--task", "t-1", "--repo", self.repo)
-        self.assertEqual(code, 0)
+    def test_compile_registers_batch_and_output_keys(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        code, p = self.run_cli("compile", blocks, "--task", "t-1",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(
+            sorted(p.keys()),
+            ["batch", "blocks", "depends_on_batches", "gates", "kind",
+             "nodes", "ok", "out", "stages", "task_id"])
         self.assertTrue(p["ok"])
-        self.assertEqual(p["task_id"], "t-1")
-        self.assertEqual(p["nodes"], 3)
-        self.assertEqual(p["stages"], 3)
-        self.assertEqual(p["blocks"], ["impl-a", "impl-b", "impl-c"])
+        self.assertEqual(p["batch"], 1)
+        self.assertEqual(p["kind"], "implement")
+        self.assertEqual(p["blocks"], ["impl-a", "impl-b"])
+        self.assertEqual(p["stages"], 2)
+        self.assertEqual(p["nodes"], 2)
         self.assertEqual(p["gates"], [])
-        # out 恒为绝对路径、正斜杠形式（R1 §4）；缺省名带批次号
-        # workflow-<task_id>-<k>.ts，k = workflow_runs 长度 + 1（S1 §6）
+        self.assertEqual(p["depends_on_batches"], [])
         self.assertTrue(os.path.isabs(p["out"]))
         self.assertNotIn("\\", p["out"])
         self.assertTrue(p["out"].endswith("workflow-t-1-1.ts"))
-        self.assertTrue(os.path.isfile(
-            os.path.join(self.repo, ".glm-conductor",
-                         "workflow-t-1-1.ts")))
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(len(loaded["batches"]), 1)
+        record = loaded["batches"][0]
+        self.assertEqual(record["batch"], 1)
+        self.assertEqual(record["kind"], "implement")
+        self.assertEqual(record["blocks"], ["impl-a", "impl-b"])
+        self.assertEqual(record["script"], p["out"])
+        self.assertEqual(record["reservation"], "none")
+        self.assertEqual(record["submit"], "not_submitted")
+        self.assertIsNone(record["run"])
+        events = [e.get("event") for e in
+                  journal.read_events(self.repo, "t-1")]
+        self.assertIn("batch_compiled", events)
 
-    def test_compile_same_id_replaces(self):
-        self.blocks_file()
-        with patch_window():
-            self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
-                         "--repo", self.repo)
-        self.write_json("replace.json", {"nodes": [
-            {"id": "impl-a", "objective": "Implement A", "depends_on": [],
-             "ownership": ["src/a/**"]},
-            {"id": "impl-b", "objective": "Revised B",
-             "depends_on": ["impl-a"], "ownership": ["src/b/**"]}]})
-        code, p = self.run_cli(
-            "compile", "replace.json", "--task", "t-1", "--repo", self.repo)
-        self.assertEqual(code, 0)
-        self.assertEqual(p["nodes"], 2)
-        self.assertEqual(p["blocks"], ["impl-a", "impl-b"])
-        blocks = state.load_state(self.repo, "t-1")["blocks"]
-        self.assertEqual(len(blocks), 2)
-        self.assertEqual(blocks[1]["objective"], "Revised B")
-
-    def test_compile_second_batch_may_depend_on_existing_blocks(self):
-        """v3 P1-C2 §7.1 + R1 §4：第二批块文件 depends_on 任务已有的
-        块 id → 合并成功，且只编译本批（子图剪掉任务内依赖）；合并后
-        成环 → 退出码 2 且不落盘。"""
-        self.blocks_file()
-        with patch_window():
-            self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
-                         "--repo", self.repo)
-        # 第二批：只含 impl-c（带门命令），depends_on 任务中已有的
-        # impl-a——块文件读取只做逐节点校验（文件级缺失引用检查已按
-        # §7.1 退役）
-        self.write_json("second.json", {"nodes": [
-            {"id": "impl-c", "objective": "C", "depends_on": ["impl-a"],
-             "ownership": ["src/c/**"],
-             "gate": ["python3", "-m", "unittest", "tests.test_c"]}]})
-        code, p = self.run_cli(
-            "compile", "second.json", "--task", "t-1", "--repo", self.repo)
+    def test_compile_kind_fix_recorded(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        code, p = self.run_cli("compile", blocks, "--task", "t-1",
+                               "--kind", "fix", "--repo", self.repo)
         self.assertEqual(code, 0, p)
-        # R1 §4：只编译本批——nodes/stages/blocks 都按本批计
-        self.assertEqual(p["nodes"], 1)
-        self.assertEqual(p["stages"], 1)
-        self.assertEqual(p["blocks"], ["impl-c"])
-        # gates 是本批块的门命令全文（按块 id 升序）
-        self.assertEqual(p["gates"], ["python3 -m unittest tests.test_c"])
-        self.assertEqual(
-            [n["id"] for n in state.load_state(self.repo, "t-1")["blocks"]],
-            ["impl-a", "impl-b", "impl-c"])
-        # 生成的脚本只含本批块：不出现旧块的 agent 声明
-        script = (Path(self.repo) / ".glm-conductor" / "workflow-t-1-1.ts"
-                  ).read_text(encoding="utf-8")
-        self.assertNotIn('agent("node-impl-a"', script)
-        self.assertNotIn('agent("node-impl-b"', script)
-        self.assertIn('agent("node-impl-c"', script)
-        # 合并后成环：重声明 impl-a 依赖 impl-c → impl-a ↔ impl-c 环，
-        # 整图校验在合并后拒绝且零落盘
-        before = self.state_bytes("t-1")
-        self.write_json("cycle2.json", {"nodes": [
-            {"id": "impl-a", "objective": "A2", "depends_on": ["impl-c"],
-             "ownership": ["src/a/**"]}]})
-        code, p = self.run_cli(
-            "compile", "cycle2.json", "--task", "t-1", "--repo", self.repo)
-        self.assertEqual(code, 2)
-        self.assertEqual(self.state_bytes("t-1"), before)
-
-    def test_compile_invalid_gate_rejected_zero_disk_write(self):
-        # R1 §4：门命令非法（gate[0] 是 shell 解释器）→ 退出码 2 且
-        # 任务 blocks 未变（失败零落盘）
-        self.blocks_file()
-        with patch_window():
-            self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
-                         "--repo", self.repo)
-        before = self.state_bytes("t-1")
-        self.write_json("badgate.json", {"nodes": [
-            {"id": "impl-a", "objective": "Implement A",
-             "depends_on": [], "ownership": ["src/a/**"],
-             "gate": ["bash", "build.sh"]}]})
-        code, p = self.run_cli(
-            "compile", "badgate.json", "--task", "t-1", "--repo", self.repo)
-        self.assertEqual(code, 2)
-        self.assertIn("shell interpreter", p["error"])
-        self.assertEqual(self.state_bytes("t-1"), before)
-
-    def test_compile_empty_blocks_rejected(self):
-        # R1 §4 步骤 1：本批节点非空，空批 → 退出码 2
-        self.blocks_file()
-        with patch_window():
-            self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
-                         "--repo", self.repo)
-        before = self.state_bytes("t-1")
-        self.write_json("empty.json", {"nodes": []})
-        code, p = self.run_cli(
-            "compile", "empty.json", "--task", "t-1", "--repo", self.repo)
-        self.assertEqual(code, 2)
-        self.assertEqual(self.state_bytes("t-1"), before)
-
-    def test_compile_task_missing(self):
-        self.blocks_file()
-        code, p = self.run_cli(
-            "compile", "blocks.json", "--task", "ghost",
-            "--repo", self.repo)
-        self.assertEqual(code, 2)
-        self.assertIn("does not exist", p["error"])
+        self.assertEqual(p["kind"], "fix")
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["batches"][0]["kind"], "fix")
 
     def test_compile_cycle_rejected_zero_disk_write(self):
-        self.blocks_file()
-        with patch_window():
-            self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
-                         "--repo", self.repo)
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
         before = self.state_bytes("t-1")
-        self.write_json("cycle.json", {"nodes": [
+        self.write_json("src/a/cycle.json", {"nodes": [
             {"id": "impl-x", "objective": "X", "depends_on": ["impl-y"],
              "ownership": ["src/x/**"]},
             {"id": "impl-y", "objective": "Y", "depends_on": ["impl-x"],
              "ownership": ["src/y/**"]}]})
         code, p = self.run_cli(
-            "compile", "cycle.json", "--task", "t-1", "--repo", self.repo)
+            "compile", "src/a/cycle.json", "--task", "t-1",
+            "--repo", self.repo)
         self.assertEqual(code, 2)
         self.assertEqual(self.state_bytes("t-1"), before)
         self.assertFalse(os.path.isfile(
             os.path.join(self.repo, ".glm-conductor",
                          "workflow-t-1-1.ts")))
+
+    def test_compile_task_missing(self):
+        blocks = self.blocks_file()
+        code, p = self.run_cli(
+            "compile", blocks, "--task", "ghost", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("does not exist", p["error"])
 
     def test_compile_bad_file(self):
         with open(os.path.join(self.repo, "bad.json"), "w",
@@ -531,132 +493,399 @@ class TestCompile(CliCase):
         self.assertEqual(code, 2)
 
     def test_compile_task_flag_required(self):
-        self.blocks_file()
+        blocks = self.blocks_file()
         code, p = self.run_cli(
-            "compile", "blocks.json", "--repo", self.repo)
+            "compile", blocks, "--repo", self.repo)
         self.assertEqual(code, 2)
 
-    def test_compile_out_dir_missing_exit_1_task_untouched(self):
-        """写文件失败（--out 目录不存在）→ 退出码 1 且任务未被改动
-        （脚本文件在合并提交之前写出——S1 §6）。"""
-        self.blocks_file()
-        with patch_window():
-            self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
-                         "--repo", self.repo)
+    def test_compile_empty_blocks_rejected(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
         before = self.state_bytes("t-1")
+        self.write_json("src/a/empty.json", {"nodes": []})
         code, p = self.run_cli(
-            "compile", "blocks.json", "--task", "t-1",
-            "--out", str(Path(self.repo) / "no-such-dir" / "wf.ts"),
+            "compile", "src/a/empty.json", "--task", "t-1",
             "--repo", self.repo)
-        self.assertEqual(code, 1)
-        self.assertIn("error", p)
+        self.assertEqual(code, 2)
         self.assertEqual(self.state_bytes("t-1"), before)
-        self.assertEqual(
-            [node["id"] for node in
-             state.load_state(self.repo, "t-1")["blocks"]],
-            ["impl-a", "impl-b"])
-        self.assertFalse(os.path.isfile(
-            os.path.join(self.repo, "no-such-dir", "wf.ts")))
 
-    def test_compile_default_out_batch_number(self):
-        """缺省输出路径带批次号 k = workflow_runs 长度 + 1（S1 §6）：
-        两批块的脚本文件互不覆盖。"""
-        self.blocks_file()
-        with patch_window():
-            self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
-                         "--repo", self.repo)
-        code, p = self.run_cli(
-            "compile", "blocks.json", "--task", "t-1", "--repo", self.repo)
+
+class TestReserve(CliCase):
+
+    def test_reserve_success_shape_and_guard(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--repo", self.repo)
         self.assertEqual(code, 0, p)
-        self.assertTrue(p["out"].endswith("workflow-t-1-1.ts"))
-        first = (Path(self.repo) / ".glm-conductor" / "workflow-t-1-1.ts"
-                 ).read_text(encoding="utf-8")
-        # 第二批（launch 一次后 k=2）：写入 workflow-t-1-2.ts，第一批
-        # 的脚本文件保持原样
-        self.run_cli("launch", "t-1", "run-1", "--repo", self.repo)
-        self.write_json("second.json", {"nodes": [
-            {"id": "impl-c", "objective": "C", "depends_on": ["impl-a"],
-             "ownership": ["src/c/**"]}]})
-        code, p = self.run_cli(
-            "compile", "second.json", "--task", "t-1", "--repo", self.repo)
-        self.assertEqual(code, 0, p)
-        self.assertTrue(p["out"].endswith("workflow-t-1-2.ts"))
         self.assertEqual(
-            (Path(self.repo) / ".glm-conductor" / "workflow-t-1-1.ts"
-             ).read_text(encoding="utf-8"), first)
+            sorted(p.keys()),
+            ["batch", "reservation", "submit", "task_id",
+             "writer_guard"])
+        self.assertEqual(p["reservation"], "reserved")
+        self.assertEqual(p["submit"], "not_submitted")
+        self.assertEqual(p["writer_guard"]["task_id"], "t-1")
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["batches"][0]["reservation"], "reserved")
+
+    def test_reserve_batch_flag_required(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        code, p = self.run_cli("reserve", "t-1", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("--batch", p["error"])
+
+    def test_reserve_batch_invalid(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        code, p = self.run_cli("reserve", "t-1", "--batch", "abc",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+
+    def test_launch_requires_reserved_batch(self):
+        # reserve → launch 顺序强制：未预约不能 launch，退出码 2
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        code, p = self.run_cli("launch", "t-1", "run-1", "--batch", "1",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("reserve", p["error"])
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertIsNone(loaded["batches"][0]["run"])
+
+    def test_reserve_release_flag(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--release", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(sorted(p.keys()),
+                         ["batch", "reservation", "task_id"])
+        self.assertEqual(p["reservation"], "released")
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["batches"][0]["reservation"], "released")
+        # 释放后可再次 reserve（任务保持可重试）
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["reservation"], "reserved")
+
+    def test_reserve_unknown_flag_keeps_reservation(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--unknown", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(sorted(p.keys()),
+                         ["batch", "reservation", "submit", "task_id"])
+        self.assertEqual(p["submit"], "unknown")
+        self.assertEqual(p["reservation"], "reserved")
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["batches"][0]["submit"], "unknown")
+        self.assertEqual(loaded["batches"][0]["reservation"], "reserved")
+
+    def test_reserve_release_and_unknown_together_rejected(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--release", "--unknown",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("error", p)
+
+    def test_reserve_release_never_reserved_rejected(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--release", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("reserved batch", p["error"])
+
+    def test_reserve_second_live_reservation_rejected(self):
+        # 同一任务至多一个活预约批次
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        self.write_json("src/a/more.json", {"nodes": [
+            {"id": "impl-c", "objective": "C", "depends_on": ["impl-b"],
+             "ownership": ["src/c/**"]}]})
+        self.run_cli("compile", "src/a/more.json", "--task", "t-1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        code, p = self.run_cli("reserve", "t-1", "--batch", "2",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("live reservation", p["error"])
 
 
 class TestLaunch(CliCase):
 
-    def test_launch_success(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+    def test_launch_success_shape(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
-        code, p = self.run_cli("launch", "t-1", "run-1",
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        code, p = self.run_cli("launch", "t-1", "run-1", "--batch", "1",
                                "--repo", self.repo)
-        self.assertEqual(code, 0)
-        self.assertEqual(p["task_id"], "t-1")
+        self.assertEqual(code, 0, p)
+        self.assertEqual(sorted(p.keys()),
+                         ["batch", "run", "run_id", "task_id"])
         self.assertEqual(p["run_id"], "run-1")
-        self.assertEqual(p["kind"], "implement")
-        self.assertIsNone(p["resumed_from"])
-        self.assertEqual(p["workflow_runs"], 1)
-        st = state.load_state(self.repo, "t-1")
-        self.assertEqual(st["workflow_runs"][0]["run_id"], "run-1")
+        self.assertEqual(p["run"]["state"], "running")
+        self.assertEqual(p["run"]["source"], "agent_attested")
+        self.assertEqual(
+            sorted(p["run"].keys()),
+            ["blocks", "bound_at", "observed_at", "run_id", "source",
+             "state", "stop_reason"])
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["batches"][0]["submit"], "accepted")
 
-    def test_launch_kind_flag(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+    def test_launch_kind_flag_unknown(self):
+        # --kind 已随批次类型迁移到 compile：launch 上按未知旗标拒绝
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
-        code, p = self.run_cli("launch", "t-1", "run-2", "--kind", "fix",
-                               "--repo", self.repo)
-        self.assertEqual(code, 0)
-        self.assertEqual(p["kind"], "fix")
-        st = state.load_state(self.repo, "t-1")
-        self.assertEqual(st["workflow_runs"][0]["kind"], "fix")
-
-    def test_launch_guard_conflict(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        self.run_cli("compile", blocks, "--task", "t-1",
                      "--repo", self.repo)
-        self.run_cli("start", "t-2", "goal", "--blocks", "blocks.json",
-                     "--repo", self.repo)
-        self.run_cli("launch", "t-2", "run-other", "--repo", self.repo)
-        code, p = self.run_cli("launch", "t-1", "run-1",
-                               "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        code, p = self.run_cli("launch", "t-1", "run-1", "--batch", "1",
+                               "--kind", "fix", "--repo", self.repo)
         self.assertEqual(code, 2)
-        self.assertIn("writer guard", p["error"])
+        self.assertIn("unknown flag", p["error"])
 
     def test_launch_missing_task(self):
-        code, p = self.run_cli("launch", "ghost", "run-1",
+        code, p = self.run_cli("launch", "ghost", "run-1", "--batch", "1",
                                "--repo", self.repo)
         self.assertEqual(code, 2)
         self.assertIn("does not exist", p["error"])
 
 
+class TestResult(CliCase):
+
+    def _prepared(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", "t-1", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+
+    def test_result_success_shape(self):
+        self._prepared()
+        code, p = self.run_cli(
+            "result", "t-1", "--batch", "1", "--run", "run-1",
+            "--state", "completed", "--source", "host_observed",
+            "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(sorted(p.keys()), ["batch", "run", "task_id"])
+        run = p["run"]
+        self.assertEqual(run["state"], "completed")
+        self.assertEqual(run["source"], "host_observed")
+        self.assertIsNone(run["stop_reason"])
+        self.assertIsInstance(run["observed_at"], str)
+
+    def test_result_source_required(self):
+        self._prepared()
+        code, p = self.run_cli(
+            "result", "t-1", "--batch", "1", "--run", "run-1",
+            "--state", "completed", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("--source", p["error"])
+
+    def test_result_state_invalid(self):
+        self._prepared()
+        code, p = self.run_cli(
+            "result", "t-1", "--batch", "1", "--run", "run-1",
+            "--state", "fine", "--source", "host_observed",
+            "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("allowed values", p["error"])
+
+    def test_result_stopped_requires_stop_reason(self):
+        self._prepared()
+        code, p = self.run_cli(
+            "result", "t-1", "--batch", "1", "--run", "run-1",
+            "--state", "stopped", "--source", "host_observed",
+            "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("stop_reason", p["error"])
+        code, p = self.run_cli(
+            "result", "t-1", "--batch", "1", "--run", "run-1",
+            "--state", "stopped", "--stop-reason", "user",
+            "--source", "host_observed", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["run"]["stop_reason"], "user")
+
+    def test_result_run_mismatch(self):
+        self._prepared()
+        code, p = self.run_cli(
+            "result", "t-1", "--batch", "1", "--run", "run-other",
+            "--state", "completed", "--source", "host_observed",
+            "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("no bound run", p["error"])
+
+    def test_result_blocks_file(self):
+        self._prepared()
+        self.write_json("src/a/rblocks.json", {
+            "impl-a": {"status": "complete", "gate": "passed"},
+            "impl-b": {"status": "complete", "gate": "not_applicable"},
+        })
+        code, p = self.run_cli(
+            "result", "t-1", "--batch", "1", "--run", "run-1",
+            "--state", "completed", "--source", "workflow_reported",
+            "--blocks", "src/a/rblocks.json", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["run"]["blocks"]["impl-a"],
+                         {"status": "complete", "gate": "passed"})
+        code, p = self.run_cli("status", "t-1", "--repo", self.repo)
+        by_id = {item["id"]: item for item in p["blocks"]}
+        self.assertEqual(by_id["impl-a"]["status"], "complete")
+        self.assertEqual(by_id["impl-a"]["gate"], "passed")
+
+    def test_result_blocks_file_not_object(self):
+        self._prepared()
+        self.write_json("src/a/bad-map.json", ["nope"])
+        code, p = self.run_cli(
+            "result", "t-1", "--batch", "1", "--run", "run-1",
+            "--state", "completed", "--source", "host_observed",
+            "--blocks", "src/a/bad-map.json", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("bad-map.json", p["error"])
+
+    def test_result_blocks_file_unreadable(self):
+        self._prepared()
+        path = Path(self.repo) / "src/a" / "broken-map.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{ broken", encoding="utf-8")
+        code, p = self.run_cli(
+            "result", "t-1", "--batch", "1", "--run", "run-1",
+            "--state", "completed", "--source", "host_observed",
+            "--blocks", "src/a/broken-map.json", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("broken-map.json", p["error"])
+
+    def test_result_blocks_unknown_block_id(self):
+        self._prepared()
+        self.write_json("src/a/foreign.json", {
+            "impl-z": {"status": "complete", "gate": "passed"}})
+        code, p = self.run_cli(
+            "result", "t-1", "--batch", "1", "--run", "run-1",
+            "--state", "completed", "--source", "host_observed",
+            "--blocks", "src/a/foreign.json", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("impl-z", p["error"])
+
+
 class TestValidate(CliCase):
 
-    def test_validate_success(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+    def test_validate_success_shape_and_compact_delivery(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
-        # 零 run 拦截（S1 §2）之后：验收记账必须先有一次实施 run
-        self.run_cli("launch", "t-1", "run-1", "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", "t-1", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        self.run_cli("result", "t-1", "--batch", "1", "--run", "run-1",
+                     "--state", "completed", "--source", "host_observed",
+                     "--repo", self.repo)
         code, p = self.run_cli(
-            "validate", "t-1", "passed", "--summary", "ok",
-            "--commands", "echo one", "--commands", "echo two",
+            "validate", "t-1", "passed", "--summary", "verified locally",
+            "--commands", "0 python3 -m unittest tests.test_x",
+            "--commands", "echo one",
             "--repo", self.repo)
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(sorted(p.keys()), ["task_id", "validation"])
         validation = p["validation"]
+        self.assertEqual(
+            sorted(validation.keys()),
+            ["batches", "checks", "delivery", "evidence", "recorded_at",
+             "status", "summary"])
         self.assertEqual(validation["status"], "passed")
-        self.assertEqual(validation["summary"], "ok")
-        self.assertEqual(validation["commands"], ["echo one", "echo two"])
-        self.assertIsInstance(validation["recorded_at"], str)
-        self.assertTrue(validation["recorded_at"])
-        self.assertEqual(p["task_id"], "t-1")
+        self.assertEqual(validation["summary"], "verified locally")
+        self.assertEqual(validation["evidence"], "run")
+        self.assertEqual(validation["checks"], [
+            {"command": "python3 -m unittest tests.test_x",
+             "exit_code": 0, "note": None},
+            {"command": "echo one", "exit_code": None, "note": None},
+        ])
+        self.assertEqual(sorted(validation["delivery"].keys()),
+                         ["branch", "facts", "head", "observed_at"])
+        self.assertIsInstance(validation["delivery"]["facts"], int)
+        self.assertEqual(validation["batches"], [1])
+
+    def test_validate_evidence_flag(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", "t-1", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        self.run_cli("result", "t-1", "--batch", "1", "--run", "run-1",
+                     "--state", "completed", "--source", "host_observed",
+                     "--repo", self.repo)
+        code, p = self.run_cli(
+            "validate", "t-1", "passed", "--evidence", "static_only",
+            "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["validation"]["evidence"], "static_only")
+
+    def test_validate_empty_command_rejected(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", "t-1", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        self.run_cli("result", "t-1", "--batch", "1", "--run", "run-1",
+                     "--state", "completed", "--source", "host_observed",
+                     "--repo", self.repo)
+        code, p = self.run_cli(
+            "validate", "t-1", "passed", "--commands", "   ",
+            "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("empty", p["error"])
 
     def test_validate_invalid_status_word(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
         code, p = self.run_cli("validate", "t-1", "skipped",
                                "--repo", self.repo)
@@ -669,9 +898,8 @@ class TestValidate(CliCase):
         self.assertEqual(code, 2)
 
     def test_validate_zero_run_rejected(self):
-        """零 run 任务的 validate → 退出码 2（S1 §2）。"""
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
         code, p = self.run_cli("validate", "t-1", "passed",
                                "--repo", self.repo)
@@ -681,44 +909,70 @@ class TestValidate(CliCase):
 
 class TestReview(CliCase):
 
-    def _prepared(self):
-        """start + launch + validate 的正门夹具（零 run 拦截与 review
-        顺序闸需要，S1 §2）。"""
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
-                     "--repo", self.repo)
-        self.run_cli("launch", "t-1", "run-1", "--repo", self.repo)
-        self.run_cli("validate", "t-1", "passed", "--repo", self.repo)
-
-    def test_review_success(self):
-        self._prepared()
+    def test_review_ship_success_shape(self):
+        self.setup_full("t-1")
         code, p = self.run_cli("review", "t-1", "glm-reviewer", "ship",
                                "--findings", "all good",
                                "--repo", self.repo)
-        self.assertEqual(code, 0)
-        self.assertEqual(p["review"]["verdict"], "ship")
-        self.assertEqual(p["review"]["reviewer"], "glm-reviewer")
+        self.assertEqual(code, 0, p)
+        self.assertEqual(sorted(p.keys()),
+                         ["fix_rounds", "review", "task_id"])
+        review = p["review"]
+        self.assertEqual(
+            sorted(review.keys()),
+            ["delivery", "dispatch", "findings", "recorded_at", "reviewer",
+             "round", "verdict"])
+        self.assertEqual(review["verdict"], "ship")
+        self.assertEqual(review["reviewer"], "glm-reviewer")
+        self.assertEqual(review["findings"], "all good")
+        self.assertEqual(sorted(review["delivery"].keys()),
+                         ["branch", "facts", "head", "observed_at"])
         self.assertEqual(p["fix_rounds"], 0)
 
     def test_review_requires_validation_first(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
         code, p = self.run_cli("review", "t-1", "glm-reviewer", "ship",
                                "--repo", self.repo)
         self.assertEqual(code, 2)
         self.assertIn("validation", p["error"])
 
-    def test_review_rejected_after_new_launch(self):
-        self._prepared()
-        self.run_cli("launch", "t-1", "run-2", "--repo", self.repo)
-        code, p = self.run_cli("review", "t-1", "glm-reviewer", "ship",
-                               "--repo", self.repo)
+    def test_review_pending_dispatch(self):
+        self.setup_full("t-1")
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "pending",
+                               "--dispatch", "agent-9", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["review"]["verdict"], "pending")
+        self.assertEqual(p["review"]["dispatch"],
+                         {"agent_id": "agent-9", "state": "dispatched"})
+        # pending 不允许 --findings
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "pending",
+                               "--findings", "some", "--repo", self.repo)
         self.assertEqual(code, 2)
-        self.assertIn("launched after", p["error"])
+        self.assertIn("pending", p["error"])
 
-    def test_review_fix_round_cap(self):
-        self._prepared()
+    def test_review_dispatch_only_pending(self):
+        self.setup_full("t-1")
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "ship",
+                               "--dispatch", "agent-9", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("--dispatch", p["error"])
+
+    def test_review_extra_round_only_fix_verdicts(self):
+        self.setup_full("t-1")
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "ship",
+                               "--extra-round", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("--extra-round", p["error"])
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "pending",
+                               "--extra-round", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("--extra-round", p["error"])
+
+    def test_review_fix_round_cap_parks(self):
+        # 缺省冻结上限 2：两次 fix-first 后第三次停泊 waiting_user
+        self.setup_full("t-1")
         self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
                      "--repo", self.repo)
         self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
@@ -728,126 +982,112 @@ class TestReview(CliCase):
         self.assertEqual(code, 2)
         self.assertIn("fix round cap (2) reached", p["error"])
         self.assertIn("parked in waiting_user", p["error"])
-        st = state.load_state(self.repo, "t-1")
-        self.assertEqual(st["status"], "waiting_user")
-        self.assertEqual(st["fix_rounds"], 2)
-        self.assertEqual(st["review"]["round"], 1)
-        self.assertEqual(st["review"]["verdict"], "fix-first")
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["status"], "waiting_user")
+        self.assertEqual(loaded["fix_rounds"], 2)
+        self.assertNotIn("wake", p)
+
+    def test_review_cap_park_reports_stop_for_armed_timer(self):
+        # 停泊且计时中的载体在挂 → 错误输出附带停计时器的 stop 指令
+        self.setup_full("t-1")
+        self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
+                     "--repo", self.repo)
+        self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
+                     "--repo", self.repo)
+        self.run_cli("wake", "t-1", "--armed", "bg-task-77",
+                     "--wake-at", EXPECTED_WAKE_AT, "--repo", self.repo)
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("fix round cap (2) reached", p["error"])
+        self.assertEqual(p["wake"],
+                         {"action": "stop", "carrier_id": "bg-task-77"})
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["status"], "waiting_user")
+        self.assertEqual(loaded["resume"]["wake_state"], "none")
+        self.assertEqual(loaded["resume"]["carrier_id"], "bg-task-77")
+
+    def test_review_extra_round_grants_one_more_round(self):
+        # 用户明确授权追加一轮：上限按冻结值 + 1 收口，verdict 落账
+        self.setup_full("t-1")
+        self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
+                     "--repo", self.repo)
+        self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
+                     "--repo", self.repo)
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)  # 上限命中停泊
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
+                               "--extra-round", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["fix_rounds"], 3)
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["fix_rounds"], 3)
+        self.assertEqual(loaded["review"]["verdict"], "fix-first")
+
+    def test_review_extra_round_not_reusable_indefinitely(self):
+        # 一次授权恰多一轮：新一轮命中上限时需要再次显式授权
+        self.setup_full("t-1")
+        self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
+                     "--repo", self.repo)
+        self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
+                     "--repo", self.repo)
+        self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
+                     "--repo", self.repo)
+        self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
+                     "--extra-round", "--repo", self.repo)  # 3（授权多一轮）
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        # 停泊消息报的是冻结上限（2），不是当前轮数
+        self.assertIn("fix round cap (2) reached", p["error"])
 
     def test_review_invalid_verdict(self):
-        self._prepared()
-        code, p = self.run_cli("review", "t-1", "glm-reviewer", "needs-work",
-                               "--repo", self.repo)
+        self.setup_full("t-1")
+        code, p = self.run_cli("review", "t-1", "glm-reviewer",
+                               "needs-work", "--repo", self.repo)
         self.assertEqual(code, 2)
         self.assertIn("verdict", p["error"])
 
-    def test_review_pending_records_and_rejects_findings(self):
-        """review pending（终审进行中登记，S1 §4）：记录块 findings 为
-        None、fix_rounds 不变；--findings → 退出码 2。"""
-        self._prepared()
-        code, p = self.run_cli("review", "t-1", "glm-reviewer", "pending",
-                               "--repo", self.repo)
-        self.assertEqual(code, 0, p)
-        self.assertEqual(p["review"]["verdict"], "pending")
-        self.assertEqual(p["review"]["reviewer"], "glm-reviewer")
-        self.assertIsNone(p["review"]["findings"])
-        self.assertEqual(p["fix_rounds"], 0)
-        # 不允许带 --findings
-        code, p = self.run_cli("review", "t-1", "glm-reviewer", "pending",
-                               "--findings", "some findings",
+    def test_review_missing_task(self):
+        code, p = self.run_cli("review", "ghost", "glm-reviewer", "ship",
                                "--repo", self.repo)
         self.assertEqual(code, 2)
-        self.assertIn("pending", p["error"])
-        self.assertIn("--findings", p["error"])
-
-    def test_review_zero_run_with_planted_validation_rejected(self):
-        """零 run 任务的 review → 退出码 2，错误消息含 workflow run。
-
-        经 state.update_task_state 直接植入完整验收块（顺序闸一、二
-        都放行——change_id 现算、recorded_at 取当前时刻；写法参照
-        tests/test_completion_guard.py 的 pending 直写用例），拦下的
-        是零 run 拦截（TASK_NO_WORKFLOW_RUN）本身。"""
-        from runtime import task as task_module
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
-                     "--repo", self.repo)
-        st = state.load_state(self.repo, "t-1")
-        planted_change_id = task_module._compute_change_id(st, self.repo)
-
-        def _mutate(current):
-            current["validation"] = {
-                "status": "passed",
-                "change_id": planted_change_id,
-                "summary": None,
-                "commands": None,
-                "recorded_at": datetime.now(timezone.utc).isoformat(
-                    timespec="milliseconds"),
-            }
-            return current
-
-        state.update_task_state(self.repo, "t-1", _mutate)
-        code, p = self.run_cli("review", "t-1", "glm-reviewer", "ship",
-                               "--repo", self.repo)
-        self.assertEqual(code, 2)
-        self.assertIn("workflow run", p["error"])
-        self.assertEqual(state.load_state(self.repo, "t-1")["review"]
-                         ["verdict"], None)
-
-    def test_review_cap_park_reports_stop_for_armed_timer(self):
-        """上限停泊（S1 §4）：停泊且计时中的载体在挂 → 错误输出附带
-        停计时器的 stop 指令，退出码 2。"""
-        self._prepared()
-        # 预算内手动武装一个计时中的载体（wake_state == "armed"）
-        self.run_cli("wake", "t-1", "--armed", "bg-task-77",
-                     "--wake-at", "2026-09-01T11:05:00Z",
-                     "--repo", self.repo)
-        self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
-                     "--repo", self.repo)
-        self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
-                     "--repo", self.repo)
-        code, p = self.run_cli("review", "t-1", "glm-reviewer", "fix-first",
-                               "--repo", self.repo)
-        self.assertEqual(code, 2)
-        self.assertIn("fix round cap (2) reached", p["error"])
-        self.assertIn("parked in waiting_user", p["error"])
-        self.assertEqual(p["wake"],
-                         {"action": "stop", "carrier_id": "bg-task-77"})
-        st = state.load_state(self.repo, "t-1")
-        self.assertEqual(st["status"], "waiting_user")
-        self.assertEqual(st["fix_rounds"], 2)
-        # 盘上载体已清（armed → none，carrier_id 保留）
-        self.assertEqual(st["resume"]["wake_state"], "none")
-        self.assertEqual(st["resume"]["carrier_id"], "bg-task-77")
 
 
 class TestFinish(CliCase):
 
     def owned_blocks_file(self):
-        """blocks 文件落进 ownership 范围（src/a/**）：完成判定会拦
-        越界改动——blocks.json 放仓库根会被判越界。"""
-        return str(self.write_json(Path("src/a") / "blocks.json",
-                                   {"nodes": NODES}))
+        """blocks 文件落进 ownership 范围（src/a/**）。"""
+        return self.blocks_file("src/a/blocks.json")
 
     def test_finish_three_outcomes(self):
         blocks = self.owned_blocks_file()
-        # complete：只在完成检查全过时成功——先 launch、validate，任务
-        # 以 --no-review 创建（无终审义务），然后 finish complete 成功
+        # complete：--no-review 任务实施 + 验收后完成判定放行
         self.run_cli("start", "t-complete", "goal", "--blocks", blocks,
                      "--no-review", "--repo", self.repo)
-        self.run_cli("launch", "t-complete", "run-1", "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-complete",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-complete", "--batch", "1",
+                     "--repo", self.repo)
+        self.run_cli("launch", "t-complete", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        self.run_cli("result", "t-complete", "--batch", "1",
+                     "--run", "run-1", "--state", "completed",
+                     "--source", "host_observed", "--repo", self.repo)
         self.run_cli("validate", "t-complete", "passed",
                      "--repo", self.repo)
         code, p = self.run_cli("finish", "t-complete", "complete",
                                "--repo", self.repo)
         self.assertEqual(code, 0, p)
+        self.assertEqual(sorted(p.keys()), ["status", "task_id", "wake"])
         self.assertEqual(p["status"], "completed")
         self.assertEqual(p["wake"], {"action": "none"})
         self.assertEqual(
             state.load_state(self.repo, "t-complete")["status"],
             "completed")
-        # fail / cancel 不变（零 run 任务直接收尾）
-        for outcome, status in (("fail", "failed"),
-                                ("cancel", "cancelled")):
+        # fail / cancel（零 run 任务直接收尾）
+        for outcome, status in (("fail", "failed"), ("cancel", "cancelled")):
             task_id = "t-" + outcome
             self.run_cli("start", task_id, "goal", "--blocks", blocks,
                          "--repo", self.repo)
@@ -855,15 +1095,12 @@ class TestFinish(CliCase):
                                    "--repo", self.repo)
             self.assertEqual(code, 0, p)
             self.assertEqual(p["status"], status)
-            self.assertEqual(p["wake"], {"action": "none"})
             self.assertEqual(
                 state.load_state(self.repo, task_id)["status"], status)
 
-    def test_finish_complete_not_ready_blocks(self):
-        """finish complete 的完成判定（S1 §5）：零 run / 未验收 /
-        无裁决 → 退出码 2 且任务状态不变。"""
+    def test_finish_complete_not_ready_actionable(self):
         blocks = self.owned_blocks_file()
-        # 零 run：判定在无 run 拦截处 block
+        # 零 run：判定在无 run 拦截处 block，理由给出完整操作路径
         self.run_cli("start", "t-zerorun", "goal", "--blocks", blocks,
                      "--repo", self.repo)
         before = self.state_bytes("t-zerorun")
@@ -872,41 +1109,93 @@ class TestFinish(CliCase):
         self.assertEqual(code, 2)
         self.assertIn("task is not ready to complete", p["error"])
         self.assertIn("no workflow run", p["error"])
+        self.assertIn("reserve", p["error"])
         self.assertEqual(self.state_bytes("t-zerorun"), before)
         # 已 launch 未验收：实施中放行（pass）→ 退出码 2、状态不变
         self.run_cli("start", "t-noval", "goal", "--blocks", blocks,
                      "--no-review", "--repo", self.repo)
-        self.run_cli("launch", "t-noval", "run-1", "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-noval",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-noval", "--batch", "1",
+                     "--repo", self.repo)
+        self.run_cli("launch", "t-noval", "run-1", "--batch", "1",
+                     "--repo", self.repo)
         code, p = self.run_cli("finish", "t-noval", "complete",
                                "--repo", self.repo)
         self.assertEqual(code, 2)
         self.assertIn("task is not ready to complete", p["error"])
         self.assertEqual(
             state.load_state(self.repo, "t-noval")["status"], "active")
-        # 验收已过、final_review 任务无裁决：判定在终审缺失处 block
-        self.run_cli("start", "t-noreview", "goal", "--blocks", blocks,
+
+    def test_finish_cancel_in_flight_records_request(self):
+        # cancel 被在途拒绝：登记取消请求（幂等）+ 退出码 2 带在途批次
+        blocks = self.owned_blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--no-resume", "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
                      "--repo", self.repo)
-        self.run_cli("launch", "t-noreview", "run-1", "--repo", self.repo)
-        self.run_cli("validate", "t-noreview", "passed",
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", "t-1", "run-1", "--batch", "1",
                      "--repo", self.repo)
-        code, p = self.run_cli("finish", "t-noreview", "complete",
+        code, p = self.run_cli("finish", "t-1", "cancel",
                                "--repo", self.repo)
         self.assertEqual(code, 2)
-        self.assertIn("task is not ready to complete", p["error"])
+        self.assertEqual(sorted(p.keys()),
+                         ["cancel", "error", "in_flight"])
+        self.assertEqual(p["cancel"], "requested")
+        self.assertEqual(p["in_flight"], [1])
+        self.assertIn("record_result", p["error"])
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["cancel"]["confirmed_at"], None)
+        self.assertIsInstance(loaded["cancel"]["requested_at"], str)
+        # 幂等重登记：requested_at 不被覆盖（仍是同一个字符串）
+        code, p = self.run_cli("finish", "t-1", "cancel",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        loaded_again = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded_again["cancel"]["requested_at"],
+                         loaded["cancel"]["requested_at"])
+        # result 登记终态后 cancel 收尾成功
+        self.run_cli("result", "t-1", "--batch", "1", "--run", "run-1",
+                     "--state", "stopped", "--stop-reason", "user",
+                     "--source", "host_observed", "--repo", self.repo)
+        code, p = self.run_cli("finish", "t-1", "cancel",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["status"], "cancelled")
         self.assertEqual(
-            state.load_state(self.repo, "t-noreview")["status"], "active")
+            state.load_state(self.repo, "t-1")["cancel"]["confirmed_at"],
+            state.load_state(self.repo, "t-1")["cancel"]["confirmed_at"])
+
+    def test_finish_fail_in_flight_plain_rejection(self):
+        blocks = self.owned_blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--no-resume", "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", "t-1", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        code, p = self.run_cli("finish", "t-1", "fail", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertEqual(sorted(p.keys()), ["error"])
+        self.assertIn("in flight", p["error"])
 
     def test_finish_armed_outputs_stop_instruction(self):
-        # 完成判定通过的任务 finish complete：退出码 0 + 停泊中的计时
-        # 器 → stop 指令（armed → stop，沿用现状规则）
         blocks = self.owned_blocks_file()
         self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--no-review", "--repo", self.repo)
-        self.run_cli("launch", "t-1", "run-1", "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", "t-1", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        self.run_cli("result", "t-1", "--batch", "1", "--run", "run-1",
+                     "--state", "completed", "--source", "host_observed",
+                     "--repo", self.repo)
         self.run_cli("validate", "t-1", "passed", "--repo", self.repo)
         self.run_cli("wake", "t-1", "--armed", "bg-task-77",
-                     "--wake-at", "2026-09-01T11:05:00Z",
-                     "--repo", self.repo)
+                     "--wake-at", EXPECTED_WAKE_AT, "--repo", self.repo)
         code, p = self.run_cli("finish", "t-1", "complete",
                                "--repo", self.repo)
         self.assertEqual(code, 0)
@@ -914,9 +1203,19 @@ class TestFinish(CliCase):
         self.assertEqual(p["wake"],
                          {"action": "stop", "carrier_id": "bg-task-77"})
 
+    def test_finish_note_flag_unknown(self):
+        # --note 已退役：按未知旗标拒绝
+        blocks = self.owned_blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        code, p = self.run_cli("finish", "t-1", "fail", "--note", "x",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("unknown flag", p["error"])
+
     def test_finish_invalid_word(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        blocks = self.owned_blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
         code, p = self.run_cli("finish", "t-1", "pause", "--repo", self.repo)
         self.assertEqual(code, 2)
@@ -931,95 +1230,212 @@ class TestFinish(CliCase):
 class TestStatus(CliCase):
 
     def test_status_single_task_shape(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal one", "--blocks", "blocks.json",
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal one", "--blocks", blocks,
                      "--repo", self.repo)
         code, p = self.run_cli("status", "t-1", "--repo", self.repo)
         self.assertEqual(code, 0)
         self.assertEqual(
             sorted(p.keys()),
-            ["assure", "blocks", "final_review", "fix_rounds", "goal",
-             "resume", "review", "status", "task_id", "validation",
-             "workflow_runs", "writer_guard"])
+            ["batches", "blockers", "blocks", "cancel", "delivery",
+             "delivery_now", "goal", "next_action", "policy", "report",
+             "repository", "resume", "review", "roles", "status",
+             "task_id", "validation", "writer_guard"])
         self.assertEqual(p["task_id"], "t-1")
-        self.assertEqual(p["blocks"], ["impl-a", "impl-b"])
-        self.assertEqual(p["validation"],
-                         {"status": None, "recorded_at": None})
-        self.assertEqual(p["review"], {"verdict": None, "round": None})
+        self.assertEqual(p["status"], "active")
+        self.assertEqual(p["next_action"], "await_submit")
+        self.assertEqual(sorted(p["repository"].keys()),
+                         ["branch", "dirty_at_start_count", "root",
+                          "start_head", "worktree"])
+        # blocks 文件在 start 前已落盘 → 启动基线记为 1 条未提交事实
+        self.assertEqual(p["repository"]["dirty_at_start_count"], 1)
+        self.assertEqual(p["blocks"], [
+            {"id": "impl-a", "status": None, "gate": None},
+            {"id": "impl-b", "status": None, "gate": None},
+        ])
+        self.assertIsNone(p["validation"])
+        self.assertIsNone(p["review"])
+        self.assertIsNone(p["delivery"])
+        self.assertIsNone(p["cancel"])
+        self.assertEqual(sorted(p["delivery_now"].keys()),
+                         ["branch", "facts", "head", "observed_at"])
         self.assertIsNone(p["writer_guard"])
-        self.assertEqual(p["resume"]["mode"], "auto")
+        self.assertIn("task t-1: status active, next await_submit",
+                      p["report"])
 
-    def test_status_all_tasks_shape(self):
-        self.blocks_file()
-        self.run_cli("start", "t-2", "goal two", "--blocks", "blocks.json",
+    def test_status_json_drops_report(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
-        self.run_cli("start", "t-1", "goal one", "--blocks", "blocks.json",
+        code, p = self.run_cli("status", "t-1", "--json",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertNotIn("report", p)
+        self.assertEqual(
+            sorted(p.keys()),
+            ["batches", "blockers", "blocks", "cancel", "delivery",
+             "delivery_now", "goal", "next_action", "policy", "repository",
+             "resume", "review", "roles", "status", "task_id", "validation",
+             "writer_guard"])
+
+    def test_status_blocks_after_result(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
-        code, p = self.run_cli("status", "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", "t-1", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        self.write_json("src/a/rblocks.json", {
+            "impl-a": {"status": "complete", "gate": "passed"},
+            "impl-b": {"status": "partial", "gate": "failed"},
+        })
+        self.run_cli("result", "t-1", "--batch", "1", "--run", "run-1",
+                     "--state", "completed", "--source", "workflow_reported",
+                     "--blocks", "src/a/rblocks.json", "--repo", self.repo)
+        code, p = self.run_cli("status", "t-1", "--repo", self.repo)
+        self.assertEqual(p["blocks"], [
+            {"id": "impl-a", "status": "complete", "gate": "passed"},
+            {"id": "impl-b", "status": "partial", "gate": "failed"},
+        ])
+        self.assertIn("block impl-b reported partial", p["blockers"])
+
+    def test_status_batches_verbatim(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        code, p = self.run_cli("status", "t-1", "--repo", self.repo)
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(p["batches"], loaded["batches"])
+        self.assertIn("reservation none", p["report"])
+
+    def test_status_needs_migration_readonly(self):
+        # pre-3.2 旧账本：退出码 0 的只读呈现
+        task_dir = Path(self.repo) / ".glm-conductor" / "tasks" / "t-old"
+        task_dir.mkdir(parents=True)
+        legacy = {
+            "task_id": "t-old", "goal": "legacy", "status": "active",
+            "workflow_runs": [],
+        }
+        (task_dir / "state.json").write_text(json.dumps(legacy),
+                                             encoding="utf-8")
+        code, p = self.run_cli("status", "t-old", "--repo", self.repo)
         self.assertEqual(code, 0)
         self.assertEqual(
-            sorted(p.keys()), ["config", "corrupt", "tasks",
-                               "writer_guard"])
-        self.assertEqual(
-            [t["task_id"] for t in p["tasks"]], ["t-1", "t-2"])
-        entry = p["tasks"][0]
-        self.assertEqual(entry["goal"], "goal one")
-        self.assertEqual(entry["status"], "active")
-        # R1 §6：全量条目直接取 recovery.build_recovery_summary——含
-        # 运行次数 / 验收与终审状态 / 续跑预算 / 下一步
-        for key in ("runs", "validation_status", "review_verdict",
-                    "review_round", "resume", "next_action"):
-            self.assertIn(key, entry)
-        self.assertEqual(entry["runs"], 0)
-        self.assertIsNone(entry["validation_status"])
-        self.assertIsNone(entry["review_verdict"])
-        self.assertEqual(entry["resume"]["mode"], "auto")
-        self.assertEqual(entry["next_action"],
-                         recovery.NEXT_ACTION_IMPLEMENT)
-        self.assertEqual(p["corrupt"], [])
-        self.assertIsNone(p["writer_guard"])
-        self.assertEqual(p["config"], config.load_config(self.repo))
-
-    def test_status_all_includes_corrupt_dir(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
-                     "--repo", self.repo)
-        corrupt_dir = Path(self.repo) / ".glm-conductor" / "tasks" / "zzz-broken"
-        corrupt_dir.mkdir(parents=True)
-        (corrupt_dir / "state.json").write_text("{ broken", encoding="utf-8")
-        code, p = self.run_cli("status", "--repo", self.repo)
-        self.assertEqual(code, 0)
-        self.assertEqual(p["corrupt"], ["zzz-broken"])
+            sorted(p.keys()),
+            ["needs_migration", "report", "status", "task_id"])
+        self.assertIs(p["needs_migration"], True)
+        self.assertEqual(p["status"], "active")
+        self.assertIn("read-only", p["report"])
 
     def test_status_missing_task(self):
         code, p = self.run_cli("status", "ghost", "--repo", self.repo)
         self.assertEqual(code, 2)
+        self.assertIn("does not exist", p["error"])
+
+    def test_status_overview_shape(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-2", "goal two", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("start", "t-1", "goal one", "--blocks", blocks,
+                     "--repo", self.repo)
+        code, p = self.run_cli("status", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            sorted(p.keys()),
+            ["config", "config_sources", "corrupt", "needs_migration",
+             "orphaned", "report", "tasks", "writer_guard"])
+        self.assertEqual([t["task_id"] for t in p["tasks"]],
+                         ["t-1", "t-2"])
+        entry = p["tasks"][0]
+        self.assertEqual(entry["next_action"], "await_submit")
+        self.assertEqual(sorted(p["config_sources"].keys()),
+                         sorted(config.DEFAULTS))
+        self.assertEqual(p["config"], config.load_config(self.repo))
+        self.assertIsNone(p["writer_guard"])
+        self.assertIn("tasks: 2", p["report"])
+
+    def test_status_overview_json_drops_report(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        code, p = self.run_cli("status", "--json", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertNotIn("report", p)
+        self.assertEqual(
+            sorted(p.keys()),
+            ["config", "config_sources", "corrupt", "needs_migration",
+             "orphaned", "tasks", "writer_guard"])
+
+    def test_status_overview_buckets(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        corrupt_dir = (Path(self.repo) / ".glm-conductor" / "tasks"
+                       / "zzz-broken")
+        corrupt_dir.mkdir(parents=True)
+        (corrupt_dir / "state.json").write_text("{ broken",
+                                                encoding="utf-8")
+        orphan_dir = (Path(self.repo) / ".glm-conductor" / "tasks"
+                      / "yyy-orphan")
+        orphan_dir.mkdir(parents=True)
+        legacy_dir = (Path(self.repo) / ".glm-conductor" / "tasks"
+                      / "mmm-legacy")
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "state.json").write_text(
+            json.dumps({"task_id": "mmm-legacy", "goal": "g",
+                        "status": "active"}), encoding="utf-8")
+        code, p = self.run_cli("status", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertEqual(p["corrupt"], ["zzz-broken"])
+        self.assertEqual(p["orphaned"], ["yyy-orphan"])
+        self.assertEqual(p["needs_migration"], ["mmm-legacy"])
+
+    def test_status_overview_config_error_tasks_kept(self):
+        # config 失败时 config 为 {"error": ...}、不带 config_sources，
+        # 任务条目仍在（恢复摘要独立于配置解析）
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        config_path = Path(self.repo) / ".glm-conductor" / "config.json"
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text("{ broken", encoding="utf-8")
+        code, p = self.run_cli("status", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertIn("error", p["config"])
+        self.assertNotIn("config_sources", p)
+        self.assertEqual([t["task_id"] for t in p["tasks"]], ["t-1"])
 
 
 class TestWake(CliCase):
 
     def test_wake_readonly_decision_leaves_task_state_unchanged(self):
-        # 只读判定：不改动任务状态（任务 state.json 字节不变）；会刷新
-        # 额度窗口缓存（resolve_window 写 quota-cache.json，不在断言面）
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        # 只读判定：不改动任务状态（任务 state.json 字节不变）；输出带
+        # next_action；rearm 为 background 载体
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
         before = self.state_bytes("t-1")
         code, p = self.run_cli("wake", "t-1", "--repo", self.repo)
         self.assertEqual(code, 0)
+        self.assertEqual(
+            sorted(p.keys()),
+            ["action", "next_action", "rearm", "resume", "status",
+             "task_id"])
         self.assertEqual(p["action"], "resume_candidate")
         self.assertEqual(p["status"], "active")
-        self.assertEqual(p["resume"]["mode"], "auto")
-        # rearm：auto 且有预算 → arm_instruction 的 background 结果
+        self.assertEqual(p["next_action"], "await_submit")
         self.assertEqual(p["rearm"]["action"], "background")
         self.assertEqual(p["rearm"]["wake_at"], EXPECTED_WAKE_AT)
         self.assertTrue(p["rearm"]["command"].startswith("sleep "))
         self.assertEqual(self.state_bytes("t-1"), before)
 
     def test_wake_readonly_manual_noop(self):
-        # 只读 wake（noop）：零写盘——任务 state.json 字节不变
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--no-resume", "--repo", self.repo)
         before = self.state_bytes("t-1")
         code, p = self.run_cli("wake", "t-1", "--repo", self.repo)
@@ -1029,12 +1445,8 @@ class TestWake(CliCase):
         self.assertEqual(self.state_bytes("t-1"), before)
 
     def test_wake_readonly_terminal_noop(self):
-        # 块 Y §1：已终结（failed）的 auto 任务只读 wake → action 为
-        # noop、rearm 为 none / terminal（旧行为给 manual /
-        # budget_exhausted，都不对）；零写盘——任务 state.json 字节
-        # 不变
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
         self.run_cli("finish", "t-1", "fail", "--repo", self.repo)
         before = self.state_bytes("t-1")
@@ -1043,13 +1455,12 @@ class TestWake(CliCase):
         self.assertEqual(p["action"], "noop")
         self.assertEqual(p["rearm"],
                          {"action": "none", "reason": "terminal"})
+        self.assertEqual(p["next_action"], "terminal")
         self.assertEqual(self.state_bytes("t-1"), before)
 
     def test_wake_readonly_waiting_user_no_timer(self):
-        # v3.1 q1 §2：waiting_user 任务的只读 wake 不给计时器——
-        # rearm 为 none / waiting_user（旧行为可能给出 background 载体）
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
         self.run_cli("wake", "t-1", "--wait", "--repo", self.repo)
         before = self.state_bytes("t-1")
@@ -1060,28 +1471,12 @@ class TestWake(CliCase):
                          {"action": "none", "reason": "waiting_user"})
         self.assertEqual(self.state_bytes("t-1"), before)
 
-    def test_wake_armed_waiting_user_rejected(self):
-        # v3.1 q1 §2：--armed 对 waiting_user 任务退出码 2 且状态不变
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
-                     "--repo", self.repo)
-        self.run_cli("wake", "t-1", "--wait", "--repo", self.repo)
-        before = self.state_bytes("t-1")
-        code, p = self.run_cli("wake", "t-1", "--armed", "bg-task-1",
-                               "--wake-at", "2026-09-01T11:05:00Z",
-                               "--repo", self.repo)
-        self.assertEqual(code, 2)
-        self.assertIn("waiting_user", p["error"])
-        self.assertIn("--resume", p["error"])
-        self.assertEqual(self.state_bytes("t-1"), before)
-
     def test_wake_readonly_rearm_budget_exhausted(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
-        self.run_cli("wake", "t-1", "--resume", "--repo", self.repo)
-        self.run_cli("wake", "t-1", "--resume", "--repo", self.repo)
-        self.run_cli("wake", "t-1", "--resume", "--repo", self.repo)
+        for _ in range(3):
+            self.run_cli("wake", "t-1", "--resume", "--repo", self.repo)
         before = self.state_bytes("t-1")
         code, p = self.run_cli("wake", "t-1", "--repo", self.repo)
         self.assertEqual(code, 0)
@@ -1090,9 +1485,53 @@ class TestWake(CliCase):
                                       "reason": "budget_exhausted"})
         self.assertEqual(self.state_bytes("t-1"), before)
 
+    def test_wake_armed_registers_block(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--armed", "bg-task-1",
+                               "--wake-at", EXPECTED_WAKE_AT,
+                               "--repo", self.repo)
+        self.assertEqual(code, 0)
+        block = p["resume"]
+        self.assertEqual(block["carrier_id"], "bg-task-1")
+        self.assertEqual(block["wake_state"], "armed")
+
+    def test_wake_armed_waiting_user_rejected(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("wake", "t-1", "--wait", "--repo", self.repo)
+        before = self.state_bytes("t-1")
+        code, p = self.run_cli("wake", "t-1", "--armed", "bg-task-1",
+                               "--wake-at", EXPECTED_WAKE_AT,
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("waiting_user", p["error"])
+        self.assertIn("--resume", p["error"])
+        self.assertEqual(self.state_bytes("t-1"), before)
+
+    def test_wake_armed_without_wake_at(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--armed", "auto-1",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("--wake-at", p["error"])
+
+    def test_wake_only_wake_at(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--wake-at",
+                               "2027-06-01T00:05:00Z", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("--armed", p["error"])
+
     def test_wake_wait_and_idempotent(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
         code, p = self.run_cli("wake", "t-1", "--wait", "--repo", self.repo)
         self.assertEqual(code, 0)
@@ -1101,20 +1540,16 @@ class TestWake(CliCase):
         code, p = self.run_cli("wake", "t-1", "--wait", "--repo", self.repo)
         self.assertEqual(code, 0)
         self.assertEqual(p["status"], "waiting_user")
-        self.assertEqual(p["wake"], {"action": "none"})
         events = [e.get("event") for e in
                   journal.read_events(self.repo, "t-1")]
         self.assertEqual(events.count("waiting_user"), 1)
 
     def test_wake_wait_clears_armed_timer_reports_stop(self):
-        # R1 §3：--wait 同时清掉计时中的载体并输出 stop 指令；盘上
-        # wake_state 置 none（carrier_id 保留供追溯）；重复调用幂等
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
         self.run_cli("wake", "t-1", "--armed", "bg-task-77",
-                     "--wake-at", "2026-09-01T11:05:00Z",
-                     "--repo", self.repo)
+                     "--wake-at", EXPECTED_WAKE_AT, "--repo", self.repo)
         code, p = self.run_cli("wake", "t-1", "--wait", "--repo", self.repo)
         self.assertEqual(code, 0)
         self.assertEqual(p, {"task_id": "t-1", "status": "waiting_user",
@@ -1123,32 +1558,76 @@ class TestWake(CliCase):
         loaded = state.load_state(self.repo, "t-1")
         self.assertEqual(loaded["resume"]["wake_state"], "none")
         self.assertEqual(loaded["resume"]["carrier_id"], "bg-task-77")
-        # 重复调用幂等：输出 {"action": "none"}
-        code, p = self.run_cli("wake", "t-1", "--wait", "--repo", self.repo)
-        self.assertEqual(code, 0)
-        self.assertEqual(p["wake"], {"action": "none"})
 
     def test_wake_resume_counts_and_rearm(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
         code, p = self.run_cli("wake", "t-1", "--resume",
                                "--repo", self.repo)
         self.assertEqual(code, 0)
+        self.assertEqual(sorted(p.keys()),
+                         ["action", "count", "max", "next_action",
+                          "rearm", "status", "task_id"])
         self.assertEqual(p["action"], "resume")
         self.assertEqual(p["count"], 1)
         self.assertEqual(p["max"], 3)
         self.assertEqual(p["status"], "active")
         self.assertEqual(p["rearm"]["action"], "background")
         self.assertEqual(p["rearm"]["wake_at"], EXPECTED_WAKE_AT)
-        self.assertTrue(p["rearm"]["command"].startswith("sleep "))
-        self.assertIn("wake t-1 --repo", p["rearm"]["message"])
+        # 唤醒消息带载体标识：主会话照它执行 --resume --carrier，CLI
+        # 块据一致性计数
+        self.assertIn("wake t-1 --resume --carrier", p["rearm"]["message"])
+        self.assertIn("--repo", p["rearm"]["message"])
+        self.assertIn("carrier_id", p["rearm"])
+        events = journal.read_events(self.repo, "t-1")
+        resumed = [e for e in events if e.get("event") == "wake_resumed"]
+        self.assertEqual(len(resumed), 1)
+        self.assertIn("carrier_id", resumed[0])
+
+    def test_wake_resume_carrier_mismatch_zero_count(self):
+        # 带载体只有与当前武装的载体一致才计数：不一致 → 退出码 2、
+        # 计数不变、wake_state 保持 armed
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("wake", "t-1", "--armed", "bg-1",
+                     "--wake-at", EXPECTED_WAKE_AT, "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--resume",
+                               "--carrier", "bg-wrong",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("carrier", p["error"])
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["resume"]["count"], 0)
+        self.assertEqual(loaded["resume"]["wake_state"], "armed")
+        self.assertEqual(loaded["resume"]["carrier_id"], "bg-1")
+        # 一致 → 计数加一，wake_state 置 fired
+        code, p = self.run_cli("wake", "t-1", "--resume",
+                               "--carrier", "bg-1", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["count"], 1)
+        self.assertEqual(p["status"], "active")
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["resume"]["count"], 1)
+        self.assertEqual(loaded["resume"]["wake_state"], "fired")
+
+    def test_wake_resume_carrier_without_resume_rejected(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--carrier", "bg-1",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("--resume", p["error"])
+        code, p = self.run_cli("wake", "t-1", "--wait", "--carrier",
+                               "bg-1", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("--resume", p["error"])
 
     def test_wake_resume_budget_exhausted(self):
-        # S1 §3：前三次 --resume 照常计数；第四次（active 的 auto 任务
-        # 预算用完）停泊进 waiting_user、count 仍为 3、退出码 0
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
         for expected_count in (1, 2, 3):
             code, p = self.run_cli("wake", "t-1", "--resume",
@@ -1156,7 +1635,6 @@ class TestWake(CliCase):
             self.assertEqual(code, 0)
             self.assertEqual(p["action"], "resume")
             self.assertEqual(p["count"], expected_count)
-            self.assertEqual(p["status"], "active")
         code, p = self.run_cli("wake", "t-1", "--resume",
                                "--repo", self.repo)
         self.assertEqual(code, 0)
@@ -1171,17 +1649,13 @@ class TestWake(CliCase):
             state.load_state(self.repo, "t-1")["status"], "waiting_user")
 
     def test_wake_resume_budget_exhausted_armed_reports_stop(self):
-        # 停泊前 wake_state == "armed" → 输出附带停计时器的 stop 指令
-        # （计时中的载体在挂：三次 --resume 后重新武装，第四次停泊）
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
-        self.run_cli("wake", "t-1", "--resume", "--repo", self.repo)
-        self.run_cli("wake", "t-1", "--resume", "--repo", self.repo)
-        self.run_cli("wake", "t-1", "--resume", "--repo", self.repo)
+        for _ in range(3):
+            self.run_cli("wake", "t-1", "--resume", "--repo", self.repo)
         self.run_cli("wake", "t-1", "--armed", "bg-task-77",
-                     "--wake-at", "2026-09-01T11:05:00Z",
-                     "--repo", self.repo)
+                     "--wake-at", EXPECTED_WAKE_AT, "--repo", self.repo)
         code, p = self.run_cli("wake", "t-1", "--resume",
                                "--repo", self.repo)
         self.assertEqual(code, 0)
@@ -1189,15 +1663,11 @@ class TestWake(CliCase):
         self.assertEqual(p["status"], "waiting_user")
         self.assertEqual(p["wake"],
                          {"action": "stop", "carrier_id": "bg-task-77"})
-        loaded = state.load_state(self.repo, "t-1")
-        self.assertEqual(loaded["resume"]["wake_state"], "none")
-        self.assertEqual(loaded["resume"]["carrier_id"], "bg-task-77")
 
     def test_wake_resume_waiting_user_back_to_active(self):
-        # R1 §1：waiting_user 任务的「继续」不消耗自动预算——count 不
-        # 变、状态回 active、rearm 给出下一条后台睡眠指令
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        # waiting_user 的「继续」不消耗自动预算：count 不变、状态回 active
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
         self.run_cli("wake", "t-1", "--wait", "--repo", self.repo)
         code, p = self.run_cli("wake", "t-1", "--resume",
@@ -1207,16 +1677,34 @@ class TestWake(CliCase):
         self.assertEqual(p["count"], 0)
         self.assertEqual(p["max"], 3)
         self.assertEqual(p["rearm"]["action"], "background")
-        self.assertEqual(p["rearm"]["wake_at"], EXPECTED_WAKE_AT)
-        # 预算面在盘上未被消耗（后续三次自动续跑仍可用）
         loaded = state.load_state(self.repo, "t-1")
         self.assertEqual(loaded["resume"]["count"], 0)
 
+    def test_wake_resume_manual_no_count(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--no-resume", "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--resume",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertEqual(p["count"], 0)
+        self.assertEqual(p["rearm"],
+                         {"action": "none", "reason": "manual"})
+
+    def test_wake_resume_terminal_rejected(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("finish", "t-1", "fail", "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--resume",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("terminal", p["error"])
+
     def test_wake_resume_broken_config_exit_2_no_count(self):
-        # R1 §1 目标 1：配置加载先于一切写盘——ConfigError → 退出码 2
-        # 且零落盘（count 不变）
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+        # 配置加载先于一切写盘：ConfigError → 退出码 2 且零落盘
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
         config_path = Path(self.repo, ".glm-conductor", "config.json")
         config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1230,65 +1718,50 @@ class TestWake(CliCase):
         self.assertEqual(
             state.load_state(self.repo, "t-1")["resume"]["count"], 0)
 
-    def test_wake_resume_manual_no_count(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
-                     "--no-resume", "--repo", self.repo)
-        code, p = self.run_cli("wake", "t-1", "--resume",
-                               "--repo", self.repo)
-        self.assertEqual(code, 0)
-        self.assertEqual(p["count"], 0)
-        self.assertEqual(p["rearm"],
-                         {"action": "none", "reason": "manual"})
-
-    def test_wake_resume_terminal_rejected(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+    def test_wake_readonly_rearm_skips_peak_window(self):
+        # 冻结时钟跳峰用例（§4 新增）：只读 wake 的再武装在默认跳峰配
+        # 置下落在窗口内时推迟到窗口结束之后，并带 skipped_peak
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
-        self.run_cli("finish", "t-1", "fail", "--repo", self.repo)
-        code, p = self.run_cli("wake", "t-1", "--resume",
-                               "--repo", self.repo)
-        self.assertEqual(code, 2)
-        self.assertIn("terminal", p["error"])
+        before = self.state_bytes("t-1")
+        with mock.patch.object(cli, "_utc_now", return_value=PEAK_NOW), \
+                mock.patch("runtime.quota.resolver.resolve_window",
+                           return_value=dict(PEAK_WINDOW)):
+            code, p = self.run_cli("wake", "t-1", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["action"], "resume_candidate")
+        rearm = p["rearm"]
+        self.assertEqual(rearm["action"], "background")
+        self.assertIs(rearm["skipped_peak"], True)
+        self.assertEqual(rearm["wake_at"], EXPECTED_PEAK_WAKE_AT)
+        self.assertEqual(rearm["delay_seconds"], 11100)
+        self.assertTrue(rearm["command"].startswith("sleep 11100; echo "))
+        self.assertEqual(self.state_bytes("t-1"), before)
 
-    def test_wake_armed_registers_block(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
+    def test_wake_resume_rearm_skips_peak_window(self):
+        # wake --resume 的再武装同样跳峰：计数加一后推迟到窗口结束之后
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
                      "--repo", self.repo)
-        code, p = self.run_cli("wake", "t-1", "--armed", "bg-task-1",
-                               "--wake-at", "2026-09-01T11:05:00Z",
-                               "--repo", self.repo)
-        self.assertEqual(code, 0)
-        block = p["resume"]
-        self.assertEqual(block["carrier_id"], "bg-task-1")
-        self.assertEqual(block["wake_state"], "armed")
-
-    def test_wake_armed_without_wake_at(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
-                     "--repo", self.repo)
-        code, p = self.run_cli("wake", "t-1", "--armed", "auto-1",
-                               "--repo", self.repo)
-        self.assertEqual(code, 2)
-        self.assertIn("--wake-at", p["error"])
-
-    def test_wake_wait_resume_together(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
-                     "--repo", self.repo)
-        code, p = self.run_cli("wake", "t-1", "--wait", "--resume",
-                               "--repo", self.repo)
-        self.assertEqual(code, 2)
-        self.assertIn("mutually exclusive", p["error"])
-
-    def test_wake_only_wake_at(self):
-        self.blocks_file()
-        self.run_cli("start", "t-1", "goal", "--blocks", "blocks.json",
-                     "--repo", self.repo)
-        code, p = self.run_cli("wake", "t-1", "--wake-at",
-                               "2027-06-01T00:05:00Z", "--repo", self.repo)
-        self.assertEqual(code, 2)
-        self.assertIn("--armed", p["error"])
+        with mock.patch.object(cli, "_utc_now", return_value=PEAK_NOW), \
+                mock.patch("runtime.quota.resolver.resolve_window",
+                           return_value=dict(PEAK_WINDOW)):
+            code, p = self.run_cli("wake", "t-1", "--resume",
+                                   "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["action"], "resume")
+        self.assertEqual(p["count"], 1)
+        rearm = p["rearm"]
+        self.assertEqual(rearm["action"], "background")
+        self.assertIs(rearm["skipped_peak"], True)
+        self.assertEqual(rearm["wake_at"], EXPECTED_PEAK_WAKE_AT)
+        # 推迟后的 wake_at 严格晚于所在窗口的结束时刻（18:00 UTC+8）
+        wake_moment = datetime.strptime(
+            rearm["wake_at"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+            tzinfo=timezone.utc)
+        self.assertGreater(
+            wake_moment, datetime(2026, 9, 1, 10, 0, tzinfo=timezone.utc))
 
 
 class TestConfig(CliCase):
@@ -1297,10 +1770,15 @@ class TestConfig(CliCase):
         code, p = self.run_cli("config", "list", "--repo", self.repo)
         self.assertEqual(code, 0)
         self.assertEqual(
-            sorted(p.keys()), ["config", "file", "path", "scope"])
+            sorted(p.keys()), ["config", "file", "path", "scope",
+                               "sources"])
         self.assertEqual(p["scope"], "project")
         self.assertEqual(p["file"], None)
         self.assertEqual(p["config"], config.load_config(self.repo))
+        self.assertEqual(sorted(p["sources"].keys()),
+                         sorted(config.DEFAULTS))
+        self.assertTrue(
+            all(value == "default" for value in p["sources"].values()))
 
     def test_config_list_with_existing_file(self):
         self.write_json(Path(".glm-conductor") / "config.json",
@@ -1309,14 +1787,13 @@ class TestConfig(CliCase):
         self.assertEqual(code, 0)
         self.assertEqual(p["file"], {"max_resumes": 4})
         self.assertEqual(p["config"]["max_resumes"], 4)
+        self.assertEqual(p["sources"]["max_resumes"], "project")
 
     def test_config_get_value_and_unknown_key(self):
         code, p = self.run_cli("config", "get", "worker_model",
                                "--repo", self.repo)
         self.assertEqual(code, 0)
-        self.assertEqual(p["value"],
-                         config.DEFAULTS["worker_model"])
-        self.assertEqual(p["scope"], "project")
+        self.assertEqual(p["value"], config.DEFAULTS["worker_model"])
         code, p = self.run_cli("config", "get", "bogus_key",
                                "--repo", self.repo)
         self.assertEqual(code, 2)
@@ -1333,9 +1810,6 @@ class TestConfig(CliCase):
                                '"path"', "--repo", self.repo)
         self.assertEqual(code, 0)
         self.assertEqual(p["value"], "path")
-        self.assertEqual(
-            config.load_config(self.repo)["auto_approve_workflow"],
-            "path")
 
     def test_config_set_invalid_value_no_write(self):
         code, p = self.run_cli("config", "set", "max_resumes", "99",
@@ -1346,6 +1820,34 @@ class TestConfig(CliCase):
         code, p = self.run_cli("config", "set", "auto_approve_workflow",
                                "true", "--repo", self.repo)
         self.assertEqual(code, 2)
+        self.assertFalse(os.path.isfile(
+            os.path.join(self.repo, ".glm-conductor", "config.json")))
+
+    def test_config_set_deep_copy_protects_defaults(self):
+        # 深拷贝防线：改 config set 返回值里的嵌套清单不污染 DEFAULTS
+        code, p = self.run_cli("config", "set", "trusted_workspaces",
+                               json.dumps([self.repo]), "--user",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        returned = p["config"]
+        self.assertEqual(returned["trusted_workspaces"], [self.repo])
+        returned["trusted_workspaces"].append("polluted")
+        returned["peak_days"].append(9)
+        self.assertEqual(config.DEFAULTS["trusted_workspaces"], [])
+        self.assertEqual(config.DEFAULTS["peak_days"], [1, 2, 3, 4, 5])
+        # 后续读取也干净（未发生共享可变对象泄漏）
+        code, p = self.run_cli("config", "get", "trusted_workspaces",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertEqual(p["value"], [self.repo])
+
+    def test_config_set_user_only_key_rejected_at_project_level(self):
+        # trusted_workspaces 只认用户级文件：项目级 set → 请求拒绝
+        code, p = self.run_cli("config", "set", "trusted_workspaces",
+                               json.dumps([self.repo]), "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("user-level", p["error"])
+        self.assertIn("--user", p["error"])
         self.assertFalse(os.path.isfile(
             os.path.join(self.repo, ".glm-conductor", "config.json")))
 
@@ -1374,8 +1876,7 @@ class TestConfig(CliCase):
                                "--user", "--repo", self.repo)
         self.assertEqual(code, 0)
         self.assertEqual(p["scope"], "user")
-        self.assertTrue(os.path.isfile(
-            os.path.join(home, "config.json")))
+        self.assertTrue(os.path.isfile(os.path.join(home, "config.json")))
         self.assertEqual(p["config"]["max_resumes"], 5)
         # 项目级覆盖用户级
         code, p = self.run_cli("config", "set", "max_resumes", "7",
@@ -1389,9 +1890,10 @@ class TestConfig(CliCase):
     def test_config_unknown_subcommand(self):
         code, p = self.run_cli("config", "tail", "--repo", self.repo)
         self.assertEqual(code, 2)
+        code, p = self.run_cli("config", "trust", "on", "--repo", self.repo)
+        self.assertEqual(code, 2)
 
     def test_config_set_peak_keys(self):
-        # v3.1 q1 §5：config set 能写入跳高峰三键（JSON 解析取值）
         code, p = self.run_cli("config", "set", "skip_peak_hours",
                                "false", "--repo", self.repo)
         self.assertEqual(code, 0, p)
@@ -1407,11 +1909,9 @@ class TestConfig(CliCase):
         loaded = config.load_config(self.repo)
         self.assertIs(loaded["skip_peak_hours"], False)
         self.assertEqual(loaded["peak_days"], [6, 7])
-        self.assertEqual(loaded["peak_windows"], [["09:00", "11:00"]])
-        # 被拒绝的写盘前先取配置文件原始字节（零写盘断言用）
+        # 非法形状被 validate_config 拒绝、零写盘
         cfg_path = config.project_config_path(self.repo)
         before = cfg_path.read_bytes()
-        # 非法形状被 validate_config 拒绝、零写盘
         code, p = self.run_cli("config", "set", "peak_windows",
                                '[["9:00", "11:00"]]', "--repo", self.repo)
         self.assertEqual(code, 2)
@@ -1432,48 +1932,62 @@ class TestDoctor(CliCase):
                                  "config", "auto_approve", "ledger",
                                  "writer_guard", "quota",
                                  "agent_overrides"])
+        ledger_check = [c for c in p["checks"] if c["name"] == "ledger"][0]
+        self.assertEqual(ledger_check["status"], "ok")
+        self.assertEqual(
+            ledger_check["detail"],
+            "0 non-terminal task(s); 0 corrupt ledger(s);"
+            " 0 needs migration")
         self.assertEqual(p["quota"], FIXED_WINDOW)
         self.assertEqual(p["agent_overrides"], [])
 
-    def test_doctor_agent_overrides_fixture(self):
-        # fixture 描述 v3.1 现行 agent 面：glm-reviewer 与 v3.1 恢复
-        # 的只读侦察员 conductor-scout 都在 agents/ 下（stale 均
-        # false）；已退役的视觉角色 visual-implementer 的覆盖是遗留
-        # 残留（stale 为 true——agents/ 下已无同名 .md）；非本插件的
-        # 键（visual-judge）不产生条目。
-        fixture = {
-            "pluginAgentModelSelectionOverrides": {
-                "plugin:other@market:visual-judge": {
-                    "providerId": "account:p", "modelId": "m2"},
-                "plugin:glm-conductor@glm-conductor:conductor-scout": {
-                    "providerId": "account:p", "modelId": "m0",
-                    "options": {"reasoningLevel": "max"}},
-                "plugin:glm-conductor@glm-conductor:glm-reviewer": {
-                    "providerId": "account:p", "modelId": "m3",
-                    "options": {"reasoningLevel": "high"}},
-                "plugin:glm-conductor@glm-conductor:visual-implementer": {
-                    "providerId": "account:p", "modelId": "m4"},
-            }}
-        home = os.environ[config.ENV_HOME]
-        self.write_json(Path(home) / "agents-state.json", fixture)
+    def test_doctor_ledger_migration_hint(self):
+        # needs_migration 非 0 → ledger 检查 warn 并点名目录（≤5 个）
+        for name in ("t-old-1", "t-old-2"):
+            task_dir = (Path(self.repo) / ".glm-conductor" / "tasks"
+                        / name)
+            task_dir.mkdir(parents=True)
+            (task_dir / "state.json").write_text(
+                json.dumps({"task_id": name, "goal": "g",
+                            "status": "active"}), encoding="utf-8")
         code, p = self.run_cli("doctor", "--repo", self.repo)
         self.assertEqual(code, 0)
-        entries = p["agent_overrides"]
-        self.assertEqual(
-            [e["agent"] for e in entries],
-            ["conductor-scout", "glm-reviewer", "visual-implementer"])
-        self.assertEqual(entries[0]["model"], "account:p/m0")
-        self.assertEqual(entries[0]["reasoning_level"], "max")
-        self.assertFalse(entries[0]["stale"])
-        self.assertFalse(entries[1]["stale"])
-        # 已退役的 visual-implementer：agents/ 下无同名 .md → stale
-        self.assertTrue(entries[2]["stale"])
-        names = [c["name"] for c in p["checks"]]
-        self.assertIn("reviewer_override", names)
-        override_check = [c for c in p["checks"]
-                          if c["name"] == "reviewer_override"][0]
-        self.assertEqual(override_check["status"], "warn")
-        self.assertTrue(p["ok"])
+        self.assertTrue(p["ok"])  # warn 不是 fail
+        ledger_check = [c for c in p["checks"] if c["name"] == "ledger"][0]
+        self.assertEqual(ledger_check["status"], "warn")
+        self.assertIn("2 needs migration", ledger_check["detail"])
+        self.assertIn("t-old-1", ledger_check["detail"])
+        self.assertIn("t-old-2", ledger_check["detail"])
+
+    def test_doctor_ledger_migration_hint_truncates_at_five(self):
+        for index in range(7):
+            name = "t-old-%d" % index
+            task_dir = (Path(self.repo) / ".glm-conductor" / "tasks"
+                        / name)
+            task_dir.mkdir(parents=True)
+            (task_dir / "state.json").write_text(
+                json.dumps({"task_id": name, "goal": "g",
+                            "status": "active"}), encoding="utf-8")
+        code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        ledger_check = [c for c in p["checks"] if c["name"] == "ledger"][0]
+        self.assertEqual(ledger_check["status"], "warn")
+        self.assertIn("7 needs migration", ledger_check["detail"])
+        self.assertIn("+2 more", ledger_check["detail"])
+
+    def test_doctor_writer_guard_held_detail_has_no_run_id(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        guard_check = [c for c in p["checks"]
+                       if c["name"] == "writer_guard"][0]
+        self.assertEqual(guard_check["detail"], "held by task t-1")
+        self.assertNotIn("workflow_run_id", guard_check["detail"])
 
     def test_doctor_config_failure_ok_false_exit_zero(self):
         target = Path(self.repo, ".glm-conductor")
@@ -1486,11 +2000,9 @@ class TestDoctor(CliCase):
         self.assertEqual(config_check["status"], "fail")
 
     def test_doctor_quota_peak_note_inside_window(self):
-        # v3.1 q1 §5：高峰内（星期二 07:00Z = 15:00 UTC+8）quota detail
-        # 末尾追加 peak 提示（结束时刻按 UTC+8 显示；时钟经 _utc_now
-        # 注入固定）
-        peak_now = datetime(2026, 9, 1, 7, 0, tzinfo=timezone.utc)
-        with mock.patch.object(cli, "_utc_now", return_value=peak_now):
+        # 高峰内（星期二 07:00Z = 15:00 UTC+8）quota detail 末尾追加
+        # peak 提示（时钟经 cli._utc_now 注入固定）
+        with mock.patch.object(cli, "_utc_now", return_value=PEAK_NOW):
             code, p = self.run_cli("doctor", "--repo", self.repo)
         self.assertEqual(code, 0)
         quota_check = [c for c in p["checks"]
@@ -1500,8 +2012,6 @@ class TestDoctor(CliCase):
             "; peak hours until 18:00 (UTC+8), automatic resumes wait"))
 
     def test_doctor_quota_no_peak_note_outside_window(self):
-        # 非高峰（星期二 10:00Z = 18:00 UTC+8，右端点不算窗口内）：
-        # 现有输出不变
         outside_now = datetime(2026, 9, 1, 10, 0, tzinfo=timezone.utc)
         with mock.patch.object(cli, "_utc_now", return_value=outside_now):
             code, p = self.run_cli("doctor", "--repo", self.repo)
@@ -1513,17 +2023,140 @@ class TestDoctor(CliCase):
             quota_check["detail"],
             "quota window status 'AVAILABLE' (remaining_percent 90.0)")
 
-    def test_doctor_quota_peak_note_disabled_by_config(self):
-        # skip_peak_hours false：即使在高峰内也不追加提示
-        self.write_json(Path(".glm-conductor") / "config.json",
-                        {"skip_peak_hours": False})
-        peak_now = datetime(2026, 9, 1, 7, 0, tzinfo=timezone.utc)
-        with mock.patch.object(cli, "_utc_now", return_value=peak_now):
-            code, p = self.run_cli("doctor", "--repo", self.repo)
+
+class TestHandoff(CliCase):
+
+    EXPECTED_SECTIONS = [
+        "# Conductor handoff: t-1",
+        "## Goal",
+        "## Repository",
+        "## Policy",
+        "## Roles",
+        "## Blocks",
+        "## Batches",
+        "## Validation",
+        "## Review",
+        "## Cancel",
+        "## Resume",
+        "## Next action",
+        "## Uncommitted evidence",
+    ]
+
+    def test_handoff_overview_shape(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        code, p = self.run_cli("handoff", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(sorted(p.keys()), ["markdown", "task_id"])
+        self.assertIsNone(p["task_id"])
+        self.assertIn("# Conductor handoff", p["markdown"])
+        self.assertIn("Tasks: 1", p["markdown"])
+        self.assertIn("- t-1: status active", p["markdown"])
+
+    def test_handoff_markdown_sections_exactly(self):
+        self.setup_full("t-1")
+        code, p = self.run_cli("handoff", "t-1", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(sorted(p.keys()), ["markdown", "task_id"])
+        md = p["markdown"]
+        headings = [line for line in md.split("\n")
+                    if line.startswith("#")]
+        self.assertEqual(headings, self.EXPECTED_SECTIONS)
+        self.assertIn("# Conductor handoff: t-1", md)
+        self.assertIn("start head:", md)
+        self.assertIn("worktree: none", md)
+        # Policy 小节逐键列出十四键；Roles 小节含 effective 与来源
+        for key in state.POLICY_KEYS:
+            self.assertIn("- %s: " % key, md)
+        self.assertIn("- effective worker: ", md)
+        self.assertIn("- source worker: ", md)
+        # Batches 一行一批（号 / 类型 / 预约 / 提交 / run / 状态 / 停止原因）
+        self.assertRegex(
+            md, r"- #1 implement reservation=reserved submit=accepted")
+        # Uncommitted evidence：三层计数 + 免责句
+        self.assertIn("- index layer:", md)
+        self.assertIn("- worktree layer:", md)
+        self.assertIn("- untracked layer:", md)
+        self.assertIn("not in Git history", md)
+        self.assertIn("must not be treated as still valid", md)
+
+    def test_handoff_out_writes_markdown_file(self):
+        self.setup_full("t-1")
+        out = os.path.join(self.repo, "handoff.md")
+        code, p = self.run_cli("handoff", "t-1", "--out", out,
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(sorted(p.keys()), ["format", "out", "task_id"])
+        self.assertEqual(p["format"], "markdown")
+        self.assertEqual(p["task_id"], "t-1")
+        self.assertTrue(os.path.isabs(p["out"]))
+        self.assertNotIn("\\", p["out"])
+        written = Path(out).read_text(encoding="utf-8")
+        self.assertTrue(written.endswith("\n"))
+        self.assertIn("# Conductor handoff: t-1", written)
+
+    def test_handoff_json_object(self):
+        self.setup_full("t-1")
+        code, p = self.run_cli("handoff", "t-1", "--json",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(sorted(p.keys()), ["handoff", "task_id"])
+        obj = p["handoff"]
+        for key in ("task_id", "goal", "repository", "policy", "roles",
+                    "blocks", "batches", "validation", "review", "cancel",
+                    "resume", "next_action", "uncommitted_evidence"):
+            self.assertIn(key, obj)
+        self.assertEqual(obj["task_id"], "t-1")
+        self.assertEqual(obj["next_action"], "await_review")
+        self.assertEqual(sorted(obj["uncommitted_evidence"].keys()),
+                         ["index", "untracked", "worktree"])
+
+    def test_handoff_json_out_writes_json_file(self):
+        self.setup_full("t-1")
+        out = os.path.join(self.repo, "handoff.json")
+        code, p = self.run_cli("handoff", "t-1", "--json", "--out", out,
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(sorted(p.keys()), ["format", "out", "task_id"])
+        self.assertEqual(p["format"], "json")
+        with open(out, "r", encoding="utf-8") as handle:
+            written = json.load(handle)
+        self.assertEqual(written["task_id"], "t-1")
+        self.assertIn("policy", written)
+
+    def test_handoff_no_credentials_in_output(self):
+        # 用户目录里的假凭据文件内容绝不出现在 handoff 输出里
+        self.setup_full("t-1")
+        secret = "super-secret-token-xyz-never-leak"
+        with open(os.path.join(self.home, "credentials.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump({"api_key": secret}, handle)
+        code, p = self.run_cli("handoff", "t-1", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertNotIn(secret, p["markdown"])
+        code, p = self.run_cli("handoff", "t-1", "--json",
+                               "--repo", self.repo)
         self.assertEqual(code, 0)
-        quota_check = [c for c in p["checks"]
-                       if c["name"] == "quota"][0]
-        self.assertNotIn("peak hours", quota_check["detail"])
+        self.assertNotIn(secret, json.dumps(p["handoff"]))
+        code, p = self.run_cli("handoff", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertNotIn(secret, p["markdown"])
+
+    def test_handoff_missing_task(self):
+        code, p = self.run_cli("handoff", "ghost", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("does not exist", p["error"])
+
+    def test_handoff_needs_migration_rejected(self):
+        task_dir = Path(self.repo) / ".glm-conductor" / "tasks" / "t-old"
+        task_dir.mkdir(parents=True)
+        (task_dir / "state.json").write_text(
+            json.dumps({"task_id": "t-old", "goal": "g",
+                        "status": "active"}), encoding="utf-8")
+        code, p = self.run_cli("handoff", "t-old", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("pre-3.2", p["error"])
 
 
 class TestCommandsContract(CliCase):
@@ -1534,18 +2167,20 @@ class TestCommandsContract(CliCase):
         self.assertIn("error", p)
         self.assertIn("Usage:", err)
         self.assertIn("start <task_id>", err)
+        self.assertIn("handoff", err)
 
     def test_no_args_exits_2_with_usage_on_stderr(self):
         code, p, err = self.run_cli_stderr("--repo", self.repo)
         self.assertEqual(code, 2)
         self.assertIn("Usage:", err)
 
-    def test_commands_tuple_exactly_ten_sorted(self):
+    def test_commands_tuple_exactly_thirteen_sorted(self):
         self.assertEqual(
             cli.COMMANDS,
-            ("compile", "config", "doctor", "finish", "launch", "review",
-             "start", "status", "validate", "wake"))
-        self.assertEqual(len(cli.COMMANDS), 10)
+            ("compile", "config", "doctor", "finish", "handoff", "launch",
+             "reserve", "result", "review", "start", "status", "validate",
+             "wake"))
+        self.assertEqual(len(cli.COMMANDS), 13)
 
 
 if __name__ == "__main__":

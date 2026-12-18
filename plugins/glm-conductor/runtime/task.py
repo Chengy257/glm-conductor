@@ -1116,16 +1116,22 @@ def arm_wake(repo_root, task_id, carrier_id, wake_at) -> dict:
     return state.load_state(repo_root, task_id)
 
 
-def record_wake_resumed(repo_root, task_id) -> dict:
+def record_wake_resumed(repo_root, task_id, carrier_id=None) -> dict:
     """记录一次定时唤醒恢复落账，返回更新后的状态 dict。
 
     - 任务必须存在且非终态；resume.mode 必须为 "auto"；resume.count
       必须小于 resume.max（预算耗尽拒绝）；
-    - 锁内：count 加一、wake_state 置 "fired"（carrier_id 保留供追
-      溯）；status 为 waiting_user 时置回 active（迁移经
-      update_task_state 的转换门二次把关）；
-    - 成功后落 wake_resumed 事件（payload：count / max，取提交后落
-      盘值）。
+    - carrier_id 为 None：行为与不带载体校验的旧口径完全一致（用户
+      的「继续」与未带载体的唤醒恢复不经本参数）；
+    - carrier_id 给出（非空 str，否则同样拒绝）：锁内要求
+      resume.wake_state == "armed" 且 resume.carrier_id == carrier_id
+      ——只有与当前武装载体一致的唤醒才计数（载体不一致 / 未武装 →
+      TASK_WAKE_CARRIER_STALE，零计数）；
+    - 通过后与原逻辑相同：锁内 count 加一、wake_state 置 "fired"
+      （carrier_id 保留供追溯）；status 为 waiting_user 时置回
+      active（迁移经 update_task_state 的转换门二次把关）；
+    - 成功后落 wake_resumed 事件（payload：count / max / carrier_id
+      ，count / max 取提交后落盘值）。
     """
     st = _load_task_state(repo_root, task_id)
     _ensure_not_terminal(st, "record_wake_resumed")
@@ -1149,6 +1155,15 @@ def record_wake_resumed(repo_root, task_id) -> dict:
             raise ValueError(
                 messages.TASK_WAKE_BUDGET_EXHAUSTED
                 % (task_id, count, mx))
+        if carrier_id is not None and (
+                not isinstance(carrier_id, str) or carrier_id == ""
+                or block.get("wake_state") != "armed"
+                or block.get("carrier_id") != carrier_id):
+            # 带载体校验（锁内权威）：只有当前武装的载体能推进自动预算
+            raise ValueError(
+                messages.TASK_WAKE_CARRIER_STALE
+                % (carrier_id, task_id, block.get("carrier_id"),
+                   block.get("wake_state")))
         block["count"] = count + 1
         block["wake_state"] = "fired"
         if current.get("status") == "waiting_user":
@@ -1161,7 +1176,7 @@ def record_wake_resumed(repo_root, task_id) -> dict:
     journal.append_event(
         repo_root, task_id,
         {"event": "wake_resumed", "count": committed["count"],
-         "max": committed["max"]})
+         "max": committed["max"], "carrier_id": carrier_id})
     return new_state
 # —— 状态推进 ——
 

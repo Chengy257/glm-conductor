@@ -25,9 +25,9 @@
      /glm-conductor:<name> 是 slash 命令引用，指向 commands/<name>
      .md——v2.7.0 W6 以来即排除，v3 起 quota 命令已并入 doctor）；
   6. runtime/ 与 hooks/ 下每个 .py 都能 py_compile 通过；
-  7. cli.COMMANDS 恰为按字母序排列的 10 个动词命令；对不存在命令
-     调用 cli.main([...]) 退出码为 2；journal.TASK_EVENTS 恰为 v3
-     八事件闭词汇表。
+  7. cli.COMMANDS 恰为按字母序排列的 13 个动词命令；对不存在命令
+     调用 cli.main([...]) 退出码为 2；journal.TASK_EVENTS 恰为 v3.2
+     十二事件闭词汇表。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_contracts -v
@@ -55,19 +55,24 @@ from runtime import journal  # noqa: E402
 
 # —— 契约锚 ——
 
-# cli.COMMANDS 的恰十名（按字母序）
-EXPECTED_COMMANDS = ("compile", "config", "doctor", "finish", "launch",
-                     "review", "start", "status", "validate", "wake")
+# cli.COMMANDS 的恰十三名（按字母序，合同 2.5）
+EXPECTED_COMMANDS = ("compile", "config", "doctor", "finish", "handoff",
+                     "launch", "reserve", "result", "review", "start",
+                     "status", "validate", "wake")
 
-# journal.TASK_EVENTS 的恰八名（v3 任务状态机闭词汇表）
+# journal.TASK_EVENTS 的恰十二名（v3.2 任务状态机闭词汇表）
 EXPECTED_TASK_EVENTS = (
     "task_started",         # 任务创建落盘（runtime.task.start_task）
-    "workflow_started",     # 实施 run 记账（task.record_launch）
+    "batch_compiled",       # 批次编译产物落盘（task.record_batch）
+    "batch_reserved",       # 批次取得 / 释放预约（task.reserve 等）
+    "run_bound",            # run 绑定到批次（task.bind_run）
+    "run_recorded",         # run 事实登记（task.record_result）
     "validation_recorded",  # 任务级验证记录（task.record_validation）
     "review_recorded",      # 任务级审查记录（task.record_review）
     "wake_armed",           # auto 模式唤醒武装（task.arm_wake）
     "wake_resumed",         # 定时唤醒恢复记账（task.record_wake_resumed）
     "waiting_user",         # 迁入 waiting_user（task.set_status）
+    "cancel_requested",     # 取消请求登记（task.request_cancel）
     "task_finished",        # 终态收尾（task.complete / fail / cancel）
 )
 
@@ -318,10 +323,10 @@ class RuntimeCompilesContractTest(unittest.TestCase):
 
 
 class CliJournalContractTest(unittest.TestCase):
-    """cli.COMMANDS 恰十名 + 未知命令退出码 2；journal.TASK_EVENTS
-    恰八名。"""
+    """cli.COMMANDS 恰十三名 + 未知命令退出码 2；journal.TASK_EVENTS
+    恰十二名。"""
 
-    def test_commands_exactly_ten_sorted(self):
+    def test_commands_exactly_thirteen_sorted(self):
         self.assertEqual(cli.COMMANDS, EXPECTED_COMMANDS)
         self.assertEqual(list(cli.COMMANDS), sorted(cli.COMMANDS))
 
@@ -332,7 +337,7 @@ class CliJournalContractTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("Unknown command", out.getvalue())
 
-    def test_task_events_exactly_eight_v3_names(self):
+    def test_task_events_exactly_twelve_v32_names(self):
         self.assertEqual(tuple(journal.TASK_EVENTS), EXPECTED_TASK_EVENTS)
 
 

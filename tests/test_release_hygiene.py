@@ -59,12 +59,16 @@ def production_sources():
 
 # —— ① 退役机制删除后的引用完整性 ——
 
-# v3 P1-E §1 删除的运行时模块（包相对名 + 脚本侧退役文件名）
+# v3 P1-E §1 删除的运行时模块（包相对名 + 脚本侧退役文件名）；v3.2
+# 起再补入 change_id（交付身份改走 Git 事实清单）与 workflow/adapter
+# （宿主适配层退役）
 RETIRED_RUNTIME_MODULES = (
     "runtime.carrier",
     "runtime.workflow.submission",
     "runtime.quota.report",
     "runtime.commands",
+    "runtime.change_id",
+    "runtime.workflow.adapter",
 )
 # 生产源零 import 残留的退役模块名（脚本侧退役文件无包路径，同名
 # grep 级把守）

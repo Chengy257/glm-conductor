@@ -21,8 +21,10 @@
 # —— runtime/cli.py：USAGE 与用户可见消息 ——
 # ============================================================
 
-# USAGE 帮助块（v3 P1-C：10 个动词命令的调用形态；未知命令 / 无参数
-# 时打到 stderr，stdout 恒为单行 JSON 错误对象）
+# USAGE 帮助块（v3.2：13 个动词命令的调用形态；未知命令 / 无参数时
+# 打到 stderr，stdout 恒为单行 JSON 错误对象。--spec / --worktree /
+# config trust 的语义归规格驱动、Git 交付与配置块，落地前按未知旗标
+# 拒绝，故不在本帮助块出现）
 CLI_USAGE = (
     "Usage: python3 plugins/glm-conductor/runtime/cli.py "
     "<command> [args] [--repo <path>]\n"
@@ -31,21 +33,27 @@ CLI_USAGE = (
     " [--models <path>] [--max-resumes N] [--no-resume]"
     " [--repo <path>]\n"
     "  compile <blocks.json> --task <task_id> [--out <path>]"
+    " [--kind implement|fix] [--repo <path>]\n"
+    "  reserve <task_id> --batch <k> [--release | --unknown]"
     " [--repo <path>]\n"
-    "  launch <task_id> <run_id> [--kind implement|fix]"
-    " [--resumed-from <run_id>] [--repo <path>]\n"
+    "  launch <task_id> <run_id> --batch <k> [--repo <path>]\n"
+    "  result <task_id> --batch <k> --run <run_id> --state <s>"
+    " [--stop-reason <r>] --source <src> [--blocks <blocks.json>]"
+    " [--repo <path>]\n"
     "  validate <task_id> <passed|failed> [--summary <s>]"
-    " [--commands <c>]... [--repo <path>]\n"
-    "  review <task_id> <reviewer> <verdict> [--findings <s>]"
+    " [--commands \"<exit_code> <command>\"]..."
+    " [--evidence run|static_only|not_run] [--repo <path>]\n"
+    "  review <task_id> <reviewer> <pending|ship|fix-first|rethink>"
+    " [--findings <s>] [--dispatch <agent id>] [--extra-round]"
     " [--repo <path>]\n"
-    "  finish <task_id> <complete|fail|cancel> [--note <s>]"
-    " [--repo <path>]"
+    "  finish <task_id> <complete|fail|cancel> [--repo <path>]"
     " (complete succeeds only when every completion check passes)\n"
-    "  status [<task_id>] [--repo <path>]\n"
-    "  wake <task_id> [--resume | --wait |"
+    "  status [<task_id>] [--json] [--repo <path>]\n"
+    "  wake <task_id> [--resume [--carrier <id>] | --wait |"
     " --armed <carrier_id> --wake-at <iso>] [--repo <path>]\n"
     "  config <get|set|list> [args] [--user] [--repo <path>]\n"
-    "  doctor [--repo <path>]")
+    "  doctor [--repo <path>]\n"
+    "  handoff [<task_id>] [--out <path>] [--json] [--repo <path>]")
 
 # —— 用法 / 命令级错误（_dispatch；stdout 恒为单行 JSON 错误对象）——
 
@@ -54,6 +62,7 @@ CLI_USAGE_UNKNOWN_COMMAND = "Unknown command %r."
 CLI_USAGE_FLAG_MISSING_VALUE = "%s: flag %r is missing a value."
 CLI_USAGE_FLAG_ONCE = "%s: flag %r may be given at most once."
 CLI_USAGE_UNKNOWN_FLAG = "%s: unknown flag %r."
+CLI_USAGE_BATCH_INVALID = "%s: --batch must be a positive integer, got %r."
 
 CLI_USAGE_START = (
     "start requires <task_id> <goal> --blocks <blocks.json>"
@@ -83,34 +92,54 @@ CLI_START_WORKER_MODEL_NOT_IN_MANIFEST = (
 
 CLI_USAGE_COMPILE = (
     "compile requires <blocks.json> --task <task_id>"
-    " and accepts only --out <path> and --repo <path> as optional"
-    " arguments.")
+    " and accepts only --out <path>, --kind <implement|fix>, and"
+    " --repo <path> as optional arguments.")
 CLI_USAGE_COMPILE_TASK_REQUIRED = "compile: --task <task_id> is required."
 CLI_COMPILE_REJECTED = "compile: %s"
 CLI_COMPILE_BLOCKS_EMPTY = "compile: the blocks file contains no nodes."
 
+CLI_USAGE_RESERVE = (
+    "reserve requires <task_id> --batch <k>"
+    " and accepts at most one of --release and --unknown besides"
+    " --repo <path>"
+    " (no flag: acquire the reservation; --release: the submission"
+    " is confirmed absent or was rejected; --unknown: the submission"
+    " outcome is unknown, keep the reservation).")
 CLI_USAGE_LAUNCH = (
-    "launch requires <task_id> <run_id>"
-    " and accepts only --kind <implement|fix>,"
-    " --resumed-from <run_id>, and --repo <path> as optional"
-    " arguments.")
+    "launch requires <task_id> <run_id> --batch <k>"
+    " and accepts only --repo <path> as an optional argument"
+    " (the batch must hold the reservation first).")
+CLI_USAGE_RESULT = (
+    "result requires <task_id> --batch <k> --run <run_id>"
+    " --state <s> --source <src>"
+    " and accepts only --stop-reason <r>, --blocks <blocks.json>,"
+    " and --repo <path> as optional arguments.")
 CLI_USAGE_VALIDATE = (
     "validate requires <task_id> <passed|failed>"
     " and accepts only --summary <s> (at most once),"
-    " --commands <c> (repeatable, one command each time), and"
-    " --repo <path> as optional arguments.")
+    " --commands \"<exit_code> <command>\" (repeatable),"
+    " --evidence <run|static_only|not_run>, and --repo <path> as"
+    " optional arguments.")
 CLI_USAGE_REVIEW = (
-    "review requires <task_id> <reviewer> <verdict>"
-    " and accepts only --findings <s> and --repo <path> as"
-    " optional arguments."
-    " verdict \"pending\" takes no --findings.")
+    "review requires <task_id> <reviewer> <pending|ship|fix-first|"
+    "rethink>"
+    " and accepts only --findings <s>, --dispatch <agent id>,"
+    " --extra-round, and --repo <path> as optional arguments."
+    " verdict \"pending\" takes no --findings; --dispatch is only"
+    " valid with \"pending\"; --extra-round is only valid with"
+    " \"fix-first\" or \"rethink\".")
 CLI_REVIEW_PENDING_FINDINGS = (
     "review: verdict \"pending\" takes no --findings; record them"
     " later with the final verdict (ship / fix-first / rethink).")
+CLI_REVIEW_DISPATCH_ONLY_PENDING = (
+    "review: --dispatch <agent id> is only valid with verdict"
+    " \"pending\" (got %r).")
+CLI_REVIEW_EXTRA_ROUND_NOT_ALLOWED = (
+    "review: --extra-round is only valid with verdict \"fix-first\""
+    " or \"rethink\" (got %r).")
 CLI_USAGE_FINISH = (
     "finish requires <task_id> <complete|fail|cancel>"
-    " and accepts only --note <s> and --repo <path> as optional"
-    " arguments."
+    " and accepts only --repo <path> as an optional argument."
     " complete succeeds only when every completion check passes.")
 CLI_FINISH_OUTCOME_INVALID = (
     "finish: outcome %r is not in the allowed values"
@@ -119,15 +148,17 @@ CLI_FINISH_NOT_READY = "task is not ready to complete: %s"
 
 CLI_USAGE_STATUS = (
     "status accepts at most one <task_id>"
-    " and only --repo <path> as an optional argument.")
+    " and only --json and --repo <path> as optional arguments.")
 CLI_USAGE_WAKE = (
     "wake requires <task_id>"
-    " and accepts only --resume, --wait,"
-    " --armed <carrier_id>, --wake-at <iso>, and --repo <path>"
-    " as optional arguments.")
+    " and accepts only --resume (with optional --carrier <id>),"
+    " --wait, --armed <carrier_id>, --wake-at <iso>, and"
+    " --repo <path> as optional arguments.")
 CLI_WAKE_FLAGS_EXCLUSIVE = (
     "wake: --resume, --wait, and --armed <carrier_id> are"
     " mutually exclusive; give at most one.")
+CLI_WAKE_CARRIER_REQUIRES_RESUME = (
+    "wake: --carrier <id> is only valid together with --resume.")
 CLI_WAKE_ARMED_REQUIRES_WAKE_AT = (
     "wake: --armed <carrier_id> requires --wake-at <iso>.")
 CLI_WAKE_AT_REQUIRES_ARMED = (
@@ -156,8 +187,20 @@ CLI_USAGE_DOCTOR = (
     "doctor accepts no positional arguments and only --repo <path>"
     " as an optional argument.")
 
+CLI_USAGE_HANDOFF = (
+    "handoff accepts at most one <task_id>"
+    " and only --out <path>, --json, and --repo <path> as optional"
+    " arguments.")
+
 CLI_TASK_MISSING = (
     "Task %s does not exist (no state.json under %s).")
+
+# —— pre-3.2 旧账本的只读呈现（status 的 needs_migration 形态）——
+
+CLI_STATUS_MIGRATION_NOTE = (
+    "task %s has a pre-3.2 ledger (schema key missing or not %d);"
+    " it is shown read-only and every write command refuses it —"
+    " export or verify it manually before continuing")
 
 # —— 块文件读取（start 第 3 步与 compile 第 1 步共用）——
 
@@ -169,9 +212,31 @@ CLI_BLOCKS_FILE_SHAPE_INVALID = (
     " containing a nodes array; top level of %r is %s")
 CLI_BLOCKS_FILE_INVALID = "invalid blocks file: %s"
 
+# —— result 的 --blocks 文件读取（JSON 对象 {<块 id>: {status, gate}}）——
+
+CLI_RESULT_BLOCKS_READ_ERROR = (
+    "result: cannot read the blocks file %r: %s")
+CLI_RESULT_BLOCKS_PARSE_ERROR = (
+    "result: the blocks file %r is not valid JSON: %s")
+CLI_RESULT_BLOCKS_SHAPE_INVALID = (
+    "result: the blocks file %r must be a JSON object mapping block"
+    " ids to {\"status\", \"gate\"} objects; top level is %s")
+
+# —— validate 的 --commands 解析拒绝 ——
+
+CLI_VALIDATE_EMPTY_COMMAND = (
+    "validate: an empty --commands value is not allowed; each value"
+    " must be \"<exit_code> <command>\" or the command itself.")
+
 # —— config set 的取值校验拒绝 ——
 
 CLI_CONFIG_SET_INVALID = "config set: %s"
+
+# config set 对 USER_ONLY_KEYS 键的落点拒绝（项目级文件不能写信任清单）
+CLI_CONFIG_USER_ONLY_KEY = (
+    "config: key %s may only be set in the user-level config file"
+    " (retry with --user); %s cannot grant it — manage the workspace"
+    " trust list with `config trust on|off`.")
 
 CLI_UNEXPECTED_ERROR = "%s: %s"
 
@@ -412,6 +477,11 @@ TASK_WAKE_BUDGET_EXHAUSTED = (
     "record_wake_resumed: the resume budget of task %s is "
     "exhausted (resume.count=%d >= resume.max=%d); move the task "
     "to waiting_user for the user to handle")
+TASK_WAKE_CARRIER_STALE = (
+    "record_wake_resumed: carrier %r does not match the currently "
+    "armed wake carrier of task %s (armed carrier=%r, wake_state=%r);"
+    " an automatic resume only counts against the carrier the task "
+    "currently has armed")
 
 # —— 终态收尾 ——
 
