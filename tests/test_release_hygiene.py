@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """发布面卫生定向测试（v3 P1-E 改写：退役机制删除后的引用完整性）。
 
-覆盖三条卫生项的静态 / 完整性面（行为面归各域测试文件）：
+覆盖下列卫生项的静态 / 完整性面（行为面归各域测试文件）：
   1. v3 P1-E §1 删除的退役机制文件引用完整性（carrier /
      workflow.submission / quota.report / runtime.commands 空包）：
      - 模块文件已删、import 级不可达（ModuleNotFoundError）；
@@ -22,6 +22,9 @@
      响应层异常归 network），模块零裸 except:（「无裸异常泄漏」的
      静态锚；异常分类行为面归
      tests.test_quota_adapters.TestErrorClassification）。
+  4. CI 与发布面：恢复的 .github/workflows/ci.yml 文本锚（仓库零第三方
+     依赖、标准库无 YAML 解析器，故用文本断言）；.ruff.toml 注释不再
+     指向已退役的 validate.yml；两份 README 均含 CI 徽章与冒烟命令。
 
 零网络纪律：纯文件 / AST / importlib 断言，零网络、零盘面写入。
 仅 Python 3 标准库。
@@ -235,6 +238,64 @@ class HttpExceptionSourceContractTest(unittest.TestCase):
                 and node.type is None]
         self.assertEqual(bare, [],
                          "_http.py 出现裸 except:（行 %r）" % bare)
+
+
+# —— ⑥ CI workflow 与发布面 ——
+
+# 恢复的最小 CI 应有的文本锚（标准库无 YAML 解析器，故用文本断言；
+# 锚覆盖矩阵三条环境、Python 版本键、ruff 版本、冒烟脚本、unittest
+# discover 与 UTF-8 模式环境变量）
+CI_WORKFLOW_ANCHORS = (
+    "ubuntu-22.04",
+    "ubuntu-latest",
+    "windows-2022",
+    "python-version",
+    "ruff==0.4.4",
+    "scripts/smoke_plugin_load.py",
+    "unittest discover",
+    "PYTHONUTF8",
+)
+# 顶部 CI 徽章 URL（两个语言版本同一徽章、同一 workflow 链接）
+CI_BADGE_URL = ("https://github.com/Chengy257/glm-conductor"
+                "/actions/workflows/ci.yml/badge.svg")
+
+
+class CiWorkflowSurfaceTest(unittest.TestCase):
+    """恢复的最小 CI 与发布面：ci.yml 文本锚、.ruff.toml 注释指向、
+    两份 README 的 CI 徽章与冒烟命令。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        cls.ci_text = (cls.ci_path.read_text(encoding="utf-8")
+                       if cls.ci_path.exists() else "")
+        cls.ruff_text = (REPO_ROOT / ".ruff.toml").read_text(encoding="utf-8")
+        cls.readme_texts = {
+            "README.md": (REPO_ROOT / "README.md").read_text(encoding="utf-8"),
+            "README.zh-CN.md": (REPO_ROOT / "README.zh-CN.md").read_text(
+                encoding="utf-8"),
+        }
+
+    def test_ci_workflow_exists_with_required_anchors(self):
+        self.assertTrue(self.ci_path.exists(),
+                        ".github/workflows/ci.yml 应存在")
+        for anchor in CI_WORKFLOW_ANCHORS:
+            with self.subTest(anchor=anchor):
+                self.assertIn(anchor, self.ci_text,
+                              "ci.yml 缺少锚：%r" % anchor)
+
+    def test_ruff_config_comment_points_at_ci(self):
+        # 历史注释指向的 validate.yml 已随 v3 退役，注释应指向现行 ci.yml
+        self.assertNotIn("validate.yml", self.ruff_text,
+                         ".ruff.toml 注释仍指向已退役的 validate.yml")
+
+    def test_readmes_carry_ci_badge_and_smoke_command(self):
+        for name, text in sorted(self.readme_texts.items()):
+            with self.subTest(readme=name):
+                self.assertIn(CI_BADGE_URL, text,
+                              "%s 缺 CI 徽章" % name)
+                self.assertIn("python scripts/smoke_plugin_load.py", text,
+                              "%s 缺冒烟命令" % name)
 
 
 if __name__ == "__main__":

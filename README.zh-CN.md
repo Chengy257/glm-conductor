@@ -6,6 +6,7 @@
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![ZCode Plugin](https://img.shields.io/badge/ZCode-plugin-green.svg)
 ![Python](https://img.shields.io/badge/python-3.7%2B-blue.svg)
+[![CI](https://github.com/Chengy257/glm-conductor/actions/workflows/ci.yml/badge.svg)](https://github.com/Chengy257/glm-conductor/actions/workflows/ci.yml)
 
 **强模型负责规划与验收，Flash 工作流负责实施。**
 
@@ -50,7 +51,7 @@ GLM Conductor 是一个 ZCode 插件：主会话（强模型）只做分析、�
 - **只审一次，且按事实绑定。** 最后一个块落地、你完成验收之后，`glm-reviewer` 做唯一的一次终审。裁决绑定到它审过的 Git 交付事实——之后再有一次提交或任何 Git 可见变化，记录即失效——修复轮数有上限。
 - **完成守卫查的是真东西。** 主会话结束回合时，Stop 钩子按序核对已记账的事实：仓库写预约、仍在等你确认的取消、已预约但未提交或提交结果未知的批次、越出声明块范围的改动、覆盖每个已落地批次且仍与交付一致的验收、终审。缺第一项就拦下回合并给出唯一原因；全部通过，任务自动完成。
 - **额度中断后的续跑，计数不出错。** 唤醒行带载体标识：只有任务自己武装的计时器计入续跑次数，旧计时器和重复的完成通知都不计费。计时器默认不落进高峰窗口（默认周一至周五 14:00–18:00 UTC+8，用量按两倍计），等到窗口结束才触发。
-- **每个仓库确认一次。** 默认 `conductor` 档只放行「与持有本仓库预约的任务所编译的那份完全一致」的脚本，而且只在你确认过一次的工作区里。你的用户级设置是上限；仓库文件只能收紧。
+- **每个仓库确认一次。** 默认 `conductor` 档只放行「与本仓库账本里某个未结束任务的已预约批次所登记的那份脚本完全一致」的脚本，而且只在你确认过一次的工作区里。你的用户级设置是上限；仓库文件只能收紧。
 - **默认省钱，需要时可覆盖。** worker 运行在 `GLM-5.3-Flash` 的 `max` 推理档。`--model <provider/model[$level]>` 或 `conductor config set worker_model <id>` 可以指定你的 ZCode 账号能寻址的任何模型。
 - **大范围阅读交给廉价的侦察员。** 分析阶段主会话可以把一个有界的问题交给 `conductor-scout`：一个只读的 `GLM-5.3-Flash` 子智能体，用 `file:line` 引用作答，不写文件、不执行命令。
 - **零第三方依赖。** 只用 Python 3.7+ 标准库，针对 Windows 与 POSIX 做过加固。
@@ -136,7 +137,7 @@ GLM Conductor 是一个 ZCode 插件：主会话（强模型）只做分析、�
 
 ### 模型
 
-worker 的模型来自 `worker_model`（或启动任务时一次性的 `--model`）；主会话在提交工作流时把它显式传给宿主。侦察员和终审者没有逐次派发的模型参数。实际生效的判定顺序：ZCode 的 agent 设置里的模型覆盖，然后是你仓库里的 `.zcode/agents/<agent>.md`，然后是插件自带 agent 文件的 `model`，最后是会话模型。任务卡与 `conductor status` 显示每个角色的 requested → effective 模型及其来源。
+worker 的模型来自 `worker_model`（或启动任务时一次性的 `--model`）；主会话在提交工作流时把它显式传给宿主。侦察员和终审者没有逐次派发的模型参数。实际生效的判定顺序：ZCode 的 agent 设置里的模型覆盖，然后是你仓库里的 `.zcode/agents/<agent>.md`，然后是插件自带 agent 文件的 `model`，最后是会话模型。当宿主覆盖与仓库副本同时存在时，谁优先没有经过验证；任务卡按仓库副本上报，并注明这一点。任务卡与 `conductor status` 显示每个角色的 requested → effective 模型及其来源。
 
 要给一个仓库换终审者或侦察员的模型：把插件自带的 agent 文件（例如 `agents/glm-reviewer.md`）复制到 `<repo>/.zcode/agents/` 下，只改 `model` 与 `thoughtLevel`。钉了 `model` 就必须带理由档（`thoughtLevel` 或 `$level` 后缀），否则 ZCode 拒绝启动该 agent。重启 ZCode 后生效；此后启动的会话里，这份副本优先于插件自带的文件。
 
@@ -168,7 +169,7 @@ worker 的模型来自 `worker_model`（或启动任务时一次性的 `--model`
 
 ### 首次提交确认一次
 
-一个仓库的首次工作流提交会看到确认卡。确认之后，该仓库根会记入你的用户级 `trusted_workspaces`，默认 `conductor` 档只在「脚本是持有本仓库写预约的任务所编译的那一份」时无需确认卡放行。要撤销对一个仓库的信任，让主会话执行 `conductor config trust off`——或自己运行它。`auto_approve_workflow` 的四个档位：`off` 永远询问；`conductor` 即上述默认；`path` 放行仓库内的任何脚本文件；`all` 放行所有提交。你的用户级设置是上限——仓库文件只能收紧，而用户级的 `off` 无论仓库文件怎么写都永远询问。
+一个仓库的首次工作流提交会看到确认卡。确认之后，该仓库根会记入你的用户级 `trusted_workspaces`，默认 `conductor` 档只在「脚本是本仓库账本里某个未结束任务的已预约批次所登记的那份脚本」时无需确认卡放行。要撤销对一个仓库的信任，让主会话执行 `conductor config trust off`——或自己运行它。`auto_approve_workflow` 的四个档位：`off` 永远询问；`conductor` 即上述默认；`path` 放行仓库内的任何脚本文件；`all` 放行所有提交。你的用户级设置是上限——仓库文件只能收紧，而用户级的 `off` 无论仓库文件怎么写都永远询问。
 
 ### 如实的边界
 
@@ -188,7 +189,10 @@ worker 的模型来自 `worker_model`（或启动任务时一次性的 `--model`
 ```bash
 PYTHONUTF8=1 python3 -m unittest discover -s tests -p "test_*.py"
 ruff check .
+python scripts/smoke_plugin_load.py
 ```
+
+CI（`.github/workflows/ci.yml`）在 ubuntu（Python 3.7 / 3.12）与 windows（Python 3.7）上运行同样三步（Ruff、冒烟、unittest）。CI 不覆盖真实 ZCode 宿主内的验收。
 
 ## 许可证
 

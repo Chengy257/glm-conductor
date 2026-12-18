@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""插件装载冒烟检查（v2.2.1 CI 加固 D2）。
+"""插件装载冒烟检查。
 
 用途：
     单元测试之外的轻量闸：回答一个问题——"插件包能否被装载"。
@@ -8,7 +8,10 @@
       1. marketplace.json / .zcode-plugin/plugin.json 可解析且必需字段齐备；
       2. 目录结构完整：skills/*/SKILL.md 存在；agents/ 存在时须全为 .md
          且非空；hooks/hooks.json 可解析且每个 process 钩子指向的脚本
-         文件真实存在（${ZCODE_PLUGIN_ROOT} 展开）；
+         文件真实存在（${ZCODE_PLUGIN_ROOT} 展开）；commands/ 恰含
+         glm-conductor.md；plugin.json 含 "commands": "commands"；
+         skills/conductor/SKILL.md 的 frontmatter description 含字面
+         /glm-conductor；
       3. runtime 包在跑批 Python 下可真实 import（runtime.task）；
       4. 该模块至少一个纯函数行为符合冻结语义（ownership_scopes）。
     零网络、零模型调用、零状态写副作用；stdlib-only，Python 3.7 兼容。
@@ -47,6 +50,7 @@ def load_json(path, label):
 
 
 def smoke_manifests():
+    """清单面：两个 manifest 可解析、必需字段齐备；返回 plugin.json 字典。"""
     marketplace, err = load_json(MARKETPLACE_JSON, "marketplace.json")
     if not check(marketplace is not None, "marketplace.json 可解析 (%s)" % (err or "ok")):
         return
@@ -69,9 +73,11 @@ def smoke_manifests():
               "plugin.json.%s 为非空字符串" % key)
     skills_dir = PLUGIN_ROOT / str(plugin.get("skills", "skills/")).lstrip("./")
     check(skills_dir.is_dir(), "plugin.json.skills 指向的目录存在")
+    return plugin
 
 
-def smoke_structure():
+def smoke_structure(plugin):
+    """结构面：目录 / 清单结构键 / 入口 skill 的 frontmatter 自述。"""
     skills_dir = PLUGIN_ROOT / "skills"
     skill_dirs = sorted(p for p in skills_dir.iterdir() if p.is_dir())
     check(bool(skill_dirs), "skills/ 至少含一个 skill 目录")
@@ -87,6 +93,36 @@ def smoke_structure():
         check(bool(md_files), "agents/ 存在且至少含一个 agent .md")
         check(len(md_files) == len(agent_files), "agents/ 下全部条目均为 .md 文件")
 
+    # 单入口命令面与清单结构键：commands/ 恰含 glm-conductor.md，
+    # plugin.json 声明 "commands": "commands"，唯一入口 skill 的
+    # frontmatter description 含字面 /glm-conductor。
+    commands_dir = PLUGIN_ROOT / "commands"
+    command_entries = (sorted(p.name for p in commands_dir.iterdir())
+                       if commands_dir.is_dir() else [])
+    check(command_entries == ["glm-conductor.md"],
+          "commands/ 恰含 glm-conductor.md (实际: %s)"
+          % (command_entries or "目录缺失"))
+    check(isinstance(plugin, dict) and plugin.get("commands") == "commands",
+          'plugin.json 含 "commands": "commands"')
+    skill_md_path = PLUGIN_ROOT / "skills" / "conductor" / "SKILL.md"
+    description_line = ""
+    if skill_md_path.is_file():
+        with io.open(str(skill_md_path), "r", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        inside = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped == "---":
+                if not inside:
+                    inside = True
+                    continue
+                break
+            if inside and line.startswith("description:"):
+                description_line = line
+                break
+    check("/glm-conductor" in description_line,
+          "skills/conductor/SKILL.md frontmatter description 含 /glm-conductor")
+
     hooks, err = load_json(HOOKS_JSON, "hooks.json")
     if not check(hooks is not None, "hooks/hooks.json 可解析 (%s)" % (err or "ok")):
         return
@@ -100,8 +136,8 @@ def smoke_structure():
             for hook in group.get("hooks", []) if isinstance(group, dict) else []:
                 if hook.get("type") != "process":
                     continue
-                # args[0] 恒为脚本路径（SessionStart 自 v2.7.0 W1 起可
-                # 携带 ${CLAUDE_SESSION_ID} 会话见证模板参——只认首参）
+                # args[0] 恒为脚本路径（SessionStart 另可携带
+                # ${CLAUDE_SESSION_ID} 会话见证模板参——只认首参）
                 args = hook.get("args", [])
                 script = args[0] if args else ""
                 script_path = PLUGIN_ROOT / script.replace(
@@ -129,8 +165,8 @@ def main():
     except AttributeError:
         pass
     print("==== GLM Conductor 插件装载冒烟 ====")
-    smoke_manifests()
-    smoke_structure()
+    plugin = smoke_manifests()
+    smoke_structure(plugin)
     smoke_runtime_import()
     print("")
     print("==== 摘要: %d 项失败 ====" % len(FAILURES))

@@ -426,10 +426,10 @@ class CompileGateTest(unittest.TestCase):
                       "{ output: { tail: 16384 } });", source)
 
     def test_gate_loop_bounded_with_default_attempts(self):
-        # impl-tests 的门未声明 max_attempts → 缺省 5
+        # impl-tests 的门未声明 max_attempts → 缺省 2
         source = compile_sample()
         self.assertIn("for (let attempt_impl_2dtests = 1; "
-                      "attempt_impl_2dtests <= 5; attempt_impl_2dtests++) {",
+                      "attempt_impl_2dtests <= 2; attempt_impl_2dtests++) {",
                       source)
         self.assertIn("for (let attempt_impl_2dauth = 1; "
                       "attempt_impl_2dauth <= 3; attempt_impl_2dauth++) {",
@@ -573,12 +573,12 @@ class CompileMaxGateAttemptsTest(unittest.TestCase):
     def test_block_explicit_3_cap_5_keeps_3(self):
         source = compile_sample_with_cap(5)
         self.assertIn("attempt_impl_2dauth <= 3", source)
-        self.assertIn("attempt_impl_2dtests <= 5", source)
+        self.assertIn("attempt_impl_2dtests <= 2", source)
 
     def test_cap_none_keeps_block_values(self):
         source = compile_sample_with_cap(None)
         self.assertIn("attempt_impl_2dauth <= 3", source)
-        self.assertIn("attempt_impl_2dtests <= 5", source)
+        self.assertIn("attempt_impl_2dtests <= 2", source)
 
     def test_cap_invalid_values_rejected(self):
         for value in (0, 6, True, "3", 2.5):
@@ -591,10 +591,10 @@ class CompileMaxGateAttemptsTest(unittest.TestCase):
                                       max_gate_attempts=value)
 
     def test_cap_boundary_values_compile(self):
-        # cap=5：impl-auth 显式 3 → min(3, 5) = 3；impl-tests 缺省 5 → 5
+        # cap=5：impl-auth 显式 3 → min(3, 5) = 3；impl-tests 缺省 2 → 2
         source = compile_sample_with_cap(5)
         self.assertIn("attempt_impl_2dauth <= 3", source)
-        self.assertIn("attempt_impl_2dtests <= 5", source)
+        self.assertIn("attempt_impl_2dtests <= 2", source)
         # cap=1：两块都钳到 1
         source = compile_sample_with_cap(1)
         self.assertIn("attempt_impl_2dauth <= 1", source)

@@ -6,6 +6,7 @@
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![ZCode Plugin](https://img.shields.io/badge/ZCode-plugin-green.svg)
 ![Python](https://img.shields.io/badge/python-3.7%2B-blue.svg)
+[![CI](https://github.com/Chengy257/glm-conductor/actions/workflows/ci.yml/badge.svg)](https://github.com/Chengy257/glm-conductor/actions/workflows/ci.yml)
 
 **A strong model plans and accepts; a Flash workflow implements.**
 
@@ -50,7 +51,7 @@ Each block is one deliverable with a spec, the files it may touch, and optionall
 - **One final review, bound to facts.** `glm-reviewer` runs once per task, after the last block has landed and you have accepted. The verdict is bound to the Git delivery facts it reviewed — a commit or any other Git-visible change afterwards stales it — and fix rounds are capped.
 - **A completion guard that checks real things.** When the main session ends a turn, the Stop hook walks the recorded facts in order: the repository write reservation, a cancellation still waiting for your confirmation, batches reserved but never submitted or submitted with an unknown outcome, changes outside the declared block scope, acceptance that covers every landed batch and still matches the delivery, and the final review. The first miss blocks the turn with one reason; all pass, and the task is completed.
 - **Resume after a quota stop that counts correctly.** The wake line carries a carrier id: only the timer the task armed counts a resume, so a stale timer or a duplicate completion notification is not billed. The timer never fires inside a peak window (by default Monday to Friday, 14:00 to 18:00 UTC+8, when the provider counts usage twice); it waits until the window ends.
-- **Confirm once per repository.** The default `conductor` tier approves a workflow submission only when the script is exactly the one the task holding this repository's reservation compiled, and only in a workspace you confirmed once. Your user-level setting is the ceiling; a repository file can only tighten it.
+- **Confirm once per repository.** The default `conductor` tier approves a workflow submission only when the script is exactly the one recorded by a reserved batch of an unfinished task in this repository's ledger, and only in a workspace you confirmed once. Your user-level setting is the ceiling; a repository file can only tighten it.
 - **Cost by default, override when needed.** Workers run on `GLM-5.3-Flash` at the `max` reasoning level. `--model <provider/model[$level]>` or `conductor config set worker_model <id>` picks any model your ZCode account can address.
 - **A cheap scout for wide reads.** During analysis the main session can hand one bounded question to `conductor-scout`, a read-only `GLM-5.3-Flash` agent that answers with `file:line` citations, writes nothing and runs no command.
 - **Zero third-party dependencies.** Python 3.7+ standard library only, hardened for Windows and POSIX.
@@ -136,7 +137,7 @@ Defaults live in the plugin. Override them per user (`~/.glm-conductor/config.js
 
 ### Models
 
-The worker's model comes from `worker_model` (or a one-off `--model` when a task starts); the main session passes it to the host explicitly when it submits the workflow. The scout and the reviewer have no per-dispatch model parameter. What actually runs is decided in this order: the model override in ZCode's agent settings, then `.zcode/agents/<agent>.md` in your repository, then the `model` in the plugin's agent file, then the session model. The task card and `conductor status` show each role's requested → effective model and where it came from.
+The worker's model comes from `worker_model` (or a one-off `--model` when a task starts); the main session passes it to the host explicitly when it submits the workflow. The scout and the reviewer have no per-dispatch model parameter. What actually runs is decided in this order: the model override in ZCode's agent settings, then `.zcode/agents/<agent>.md` in your repository, then the `model` in the plugin's agent file, then the session model. When both a host override and a repository copy exist, which one wins was not verified; the task card reports the repository copy and says so. The task card and `conductor status` show each role's requested → effective model and where it came from.
 
 To change the reviewer's or the scout's model for one repository: copy the plugin's agent file (for example `agents/glm-reviewer.md`) into `<repo>/.zcode/agents/` and change only `model` and `thoughtLevel`. A pinned `model` must come with a reasoning level (`thoughtLevel` or a `$level` suffix), otherwise ZCode refuses to start the agent. Restart ZCode; the copy takes precedence over the plugin's file for sessions started afterwards.
 
@@ -168,7 +169,7 @@ The task card and every `compile` output list every gate command before the run 
 
 ### The first submission asks once
 
-The first workflow submission in a repository shows a confirmation card. Once you confirm it, the repository root is recorded in your user-level `trusted_workspaces`, and the default `conductor` tier approves a submission without a card only when the script is exactly the one the task holding this repository's write reservation compiled. To un-trust a repository, tell the main session to run `conductor config trust off` — or run it yourself. The four tiers of `auto_approve_workflow`: `off` always asks; `conductor` is the default above; `path` approves any script file inside the repository; `all` approves every submission. Your user-level setting is the ceiling — a repository file can only tighten it, and a user-level `off` always asks, whatever the repository file says.
+The first workflow submission in a repository shows a confirmation card. Once you confirm it, the repository root is recorded in your user-level `trusted_workspaces`, and the default `conductor` tier approves a submission without a card only when the script is exactly the one recorded by a reserved batch of an unfinished task in this repository's ledger. To un-trust a repository, tell the main session to run `conductor config trust off` — or run it yourself. The four tiers of `auto_approve_workflow`: `off` always asks; `conductor` is the default above; `path` approves any script file inside the repository; `all` approves every submission. Your user-level setting is the ceiling — a repository file can only tighten it, and a user-level `off` always asks, whatever the repository file says.
 
 ### Honest boundaries
 
@@ -188,7 +189,10 @@ The `conductor` tier check runs only when the host actually raises the confirmat
 ```bash
 PYTHONUTF8=1 python3 -m unittest discover -s tests -p "test_*.py"
 ruff check .
+python scripts/smoke_plugin_load.py
 ```
+
+CI (`.github/workflows/ci.yml`) runs the same three steps on ubuntu (Python 3.7 / 3.12) and windows (Python 3.7). CI does not cover acceptance inside the real ZCode host.
 
 ## License
 

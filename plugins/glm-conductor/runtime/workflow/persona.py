@@ -51,10 +51,10 @@ Execution discipline:
 Return contract:
 - Complete, partially complete, or blocked, always return the structured implementation result exactly as the ask instructs; a completion claim without evidence is invalid."""
 
-# 每块门尝试次数的缺省值（块未声明 max_attempts 时生效；块显式值
-# 优先，但不超过编译入口传入的 max_gate_attempts 上限——persona 与
-# compiler 共用同一缺省值来源）。
-GATE_DEFAULT_ATTEMPTS = 5
+# 每块门尝试次数的缺省值（块未声明 max_attempts 时生效，v3.1 起为
+# 2；块显式值优先，但不超过编译入口传入的 max_gate_attempts 上限
+# ——persona 与 compiler 共用同一缺省值来源）。
+GATE_DEFAULT_ATTEMPTS = 2
 
 # 门重试提问三段文本模板（build_retry_ask 的唯一出处；确定性常量）。
 GATE_RETRY_PREFIX_TEMPLATE = (

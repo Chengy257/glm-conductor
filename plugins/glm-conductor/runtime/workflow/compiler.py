@@ -29,7 +29,7 @@ v3.2 编排约束：
        / 超时）→ gate "error"、块 failed，不生成假成功；非零退出时把
        输出尾部交回同一个 worker 做有界重试；耗尽后 gate "failed"、
        块 failed；通过则 gate "passed"、gate_attempts 记通过序号；
-       每块尝试次数 = min(块显式 max_attempts（缺省 5），编译入口
+       每块尝试次数 = min(块显式 max_attempts（缺省 2），编译入口
        max_gate_attempts)；工作流内部没有任何 reviewer 角色。
 
 编译管线（顺序固定）：
@@ -692,7 +692,7 @@ def compile_workflow(nodes, task_context, *, max_gate_attempts=None) -> str:
       worker 的约束，逐条出现在每块 ask 文本末尾；多余键忽略，向前
       兼容）；
       max_gate_attempts：None 或 1–5 的 int（bool 不算）——每块门尝试
-      次数的上限；每块尝试次数 = min(块显式 max_attempts 或缺省 5，
+      次数的上限；每块尝试次数 = min(块显式 max_attempts 或缺省 2，
       max_gate_attempts)，块显式值优先，但不超过这个上限；
     - 确定性：同一输入两次调用返回逐字节相同的字符串；
     - 错误：形状 / 图 / task_context / max_gate_attempts / 门命令名
