@@ -248,10 +248,13 @@ def next_action(task_state) -> str:
       6. 有批次 submit == "unknown" → verify_submit；
       7. 活预约里有批次的 run 为 None（已预约未提交）→ await_submit；
       8. 没有任何带 run 的批次 → await_submit；
-      9. validation 缺失或 status != "passed" → await_accept；
-      10. 有带 run 的批次号不在 validation.batches 里（验收之后又有
+      9. cancel 非空且 confirmed_at 为 None（取消已请求未确认；走到
+         这里已无在途 run、无未知提交、无活预约、有过 run——唯一该
+         做的是收尾）→ ready_to_finish；
+      10. validation 缺失或 status != "passed" → await_accept；
+      11. 有带 run 的批次号不在 validation.batches 里（验收之后又有
           新 run）→ await_accept；
-      11. policy.final_review 为真：
+      12. policy.final_review 为真：
           - review 缺失 → await_review；
           - ship：交付与验收一致 → ready_to_finish，不一致 →
             await_review（终审之后交付又变了）；
@@ -259,7 +262,7 @@ def next_action(task_state) -> str:
             await_review，一致 → await_submit（修复未落地）；
           - rethink → await_submit（回分析重写块规格）；
           - 其它 → await_review；
-      12. ready_to_finish。
+      13. ready_to_finish。
     非 dict（不可能形状）→ await_submit（保守兜底）。
     """
     if not isinstance(task_state, dict):
@@ -296,6 +299,12 @@ def next_action(task_state) -> str:
     # 从未提交过实施工作流
     if not any(isinstance(batch.get("run"), dict) for batch in batch_list):
         return NEXT_ACTION_AWAIT_SUBMIT
+    # 取消已请求且未确认（走到这里已无在途 run、无未知提交、无活预约，
+    # 且有过 run——恢复面唯一该指的是收尾：`finish <task> cancel`）
+    cancel_raw = task_state.get("cancel")
+    if cancel_raw is not None \
+            and _section(cancel_raw).get("confirmed_at") is None:
+        return NEXT_ACTION_READY_TO_FINISH
     validation = _section(task_state.get("validation"))
     if validation.get("status") != "passed":
         return NEXT_ACTION_AWAIT_ACCEPT

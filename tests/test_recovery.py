@@ -9,10 +9,12 @@
     - next_action：恰十一值各有正例 + 顺序边界（review_pending 先于
       running；unknown 先于 running；running 先于 verify_submit；
       verify_submit 先于 await_submit；有批次但从未提交 run → 第 8 步
-      先于第 9 步；验收之后又有新 run → await_accept 被接走（第 10 步
-      先于终审面）；fix-first 交付未变 → await_submit / 交付已变 →
-      await_review；ship 交付已变 → await_review；final_review 假 +
-      验收通过 → ready_to_finish；非 dict → await_submit 保守兜底）；
+      先于验收面；取消已请求未确认 → 第 9 步短路 ready_to_finish，
+      在途 run / 活预约仍先于短路；验收之后又有新 run → await_accept
+      被接走（验收覆盖检查先于终审面）；fix-first 交付未变 →
+      await_submit / 交付已变 → await_review；ship 交付已变 →
+      await_review；final_review 假 + 验收通过 → ready_to_finish；
+      非 dict → await_submit 保守兜底）；
     - build_recovery_summary：条目恰十三键；batches 逐批字段 / 批号升
       序 / run None → run_id / state None；cancel_requested 真假两例；
       policy 恰两键投影 + max_fix_rounds；resume 原样透传；goal 截断
@@ -309,6 +311,35 @@ class TestNextAction(TempRepoCase):
                         "max_fix_rounds": 2})),
             recovery.NEXT_ACTION_READY_TO_FINISH)
 
+    def test_ready_to_finish_cancel_requested_no_validation(self):
+        # 取消已请求未确认 + run 已终结 + 验收缺失 → ready_to_finish
+        # （不再按验收事实判 await_accept）
+        self.assertEqual(
+            recovery.next_action(base_state("t", batches=[
+                make_batch(1, submit="accepted", run=make_run())],
+                cancel={"requested_at": TS, "confirmed_at": None})),
+            recovery.NEXT_ACTION_READY_TO_FINISH)
+
+    def test_ready_to_finish_cancel_requested_validation_failed(self):
+        # 取消已请求未确认 + 验收 failed → ready_to_finish
+        self.assertEqual(
+            recovery.next_action(base_state("t", batches=[
+                make_batch(1, submit="accepted", run=make_run())],
+                validation=make_validation("failed"),
+                cancel={"requested_at": TS, "confirmed_at": None})),
+            recovery.NEXT_ACTION_READY_TO_FINISH)
+
+    def test_ready_to_finish_cancel_requested_with_fix_first(self):
+        # 取消已请求未确认 + 验收通过 + 终审 fix-first → ready_to_finish
+        # （不再按终审事实判 await_submit / await_review）
+        self.assertEqual(
+            recovery.next_action(base_state("t", batches=[
+                make_batch(1, submit="accepted", run=make_run())],
+                validation=make_validation("passed", delivery_head=HEAD_A),
+                review=make_review("fix-first", delivery_head=HEAD_A),
+                cancel={"requested_at": TS, "confirmed_at": None})),
+            recovery.NEXT_ACTION_READY_TO_FINISH)
+
     def test_review_pending(self):
         # 第 3 步：pending → 终审面进行中（无 interrupted 派遣事实）
         self.assertEqual(
@@ -375,15 +406,56 @@ class TestNextActionOrdering(TempRepoCase):
             recovery.NEXT_ACTION_VERIFY_SUBMIT)
 
     def test_no_run_beats_missing_validation(self):
-        # 第 8 步先于第 9 步：有批次但从未提交过 run → await_submit，
+        # 第 8 步先于验收面：有批次但从未提交过 run → await_submit，
         # 不进验收面（validation 也缺失）
         self.assertEqual(
             recovery.next_action(base_state("t", batches=[
                 make_batch(1, reservation="released")])),
             recovery.NEXT_ACTION_AWAIT_SUBMIT)
 
+    def test_cancel_requested_with_in_flight_run_is_running(self):
+        # 在途判定先于取消短路：取消已请求但在途 run 未终结 → running
+        self.assertEqual(
+            recovery.next_action(base_state("t", batches=[
+                make_batch(1, run=make_run(run_state="running"))],
+                cancel={"requested_at": TS, "confirmed_at": None})),
+            recovery.NEXT_ACTION_RUNNING)
+
+    def test_cancel_requested_with_live_reservation_is_await_submit(self):
+        # 预约面先于取消短路：取消已请求但有活预约未提交 → await_submit
+        self.assertEqual(
+            recovery.next_action(base_state("t", batches=[
+                make_batch(1, reservation="reserved")],
+                cancel={"requested_at": TS, "confirmed_at": None})),
+            recovery.NEXT_ACTION_AWAIT_SUBMIT)
+
+    def test_cancel_requested_no_run_at_all_is_await_submit(self):
+        # 第 8 步先于取消短路（插入点锚定）：取消已请求但从未提交过
+        # run → await_submit，不进取消短路
+        self.assertEqual(
+            recovery.next_action(base_state("t", batches=[
+                make_batch(1, reservation="released")],
+                cancel={"requested_at": TS, "confirmed_at": None})),
+            recovery.NEXT_ACTION_AWAIT_SUBMIT)
+
+    def test_cancel_confirmed_judged_by_other_facts(self):
+        # 取消已确认（confirmed_at 非空）→ 短路不触发，按其它事实判定
+        # （验收缺失 → await_accept；ship 交付一致 → ready_to_finish）
+        self.assertEqual(
+            recovery.next_action(base_state("t", batches=[
+                make_batch(1, submit="accepted", run=make_run())],
+                cancel={"requested_at": TS, "confirmed_at": TS})),
+            recovery.NEXT_ACTION_AWAIT_ACCEPT)
+        self.assertEqual(
+            recovery.next_action(base_state("t", batches=[
+                make_batch(1, submit="accepted", run=make_run())],
+                validation=make_validation("passed", delivery_head=HEAD_A),
+                review=make_review("ship", delivery_head=HEAD_A),
+                cancel={"requested_at": TS, "confirmed_at": TS})),
+            recovery.NEXT_ACTION_READY_TO_FINISH)
+
     def test_new_run_after_validation_is_await_accept(self):
-        # 第 10 步先于第 11 步：验收之后又有新 run（批 2 不在
+        # 验收覆盖检查先于终审面：验收之后又有新 run（批 2 不在
         # validation.batches）→ await_accept，不是 await_review
         self.assertEqual(
             recovery.next_action(base_state("t", batches=[
@@ -830,6 +902,20 @@ class TestRender(TempRepoCase):
         text = self.render()
         self.assertIn("Next action: ready_to_finish", text)
         self.assertIn("Hint: Run `finish rec-pipe-1a complete`.", text)
+
+    def test_full_pipeline_cancel_requested_hint(self):
+        # 盘面 → 摘要 → 渲染整链：取消已请求（验收缺失）→
+        # ready_to_finish + 取消提示（不再指向验收 / 终审）
+        self.start("rec-pipe-3c", batches=[
+            make_batch(1, submit="accepted", run=make_run())],
+            cancel={"requested_at": TS, "confirmed_at": None})
+        text = self.render()
+        self.assertIn("Next action: ready_to_finish", text)
+        self.assertIn(
+            "Hint: " + recovery.ACTION_HINT_READY_TO_FINISH_CANCEL.replace(
+                "<task_id>", "rec-pipe-3c"), text)
+        self.assertNotIn("await_accept", text)
+        self.assertNotIn("await_review", text)
 
     def test_full_pipeline_legacy_only_still_renders_note(self):
         # 只有旧账本盘面 → 无任务小节，但 NOTE 行仍输出
