@@ -8,16 +8,16 @@ The Stop hook blocks the turn with one reason, and the reason names the first fa
 
 | Reason | Cause | What to do |
 |---|---|---|
-| write reservation held by another task | Another task in this repository still holds the write reservation | Finish or cancel that task with `conductor finish <task> cancel`; the reservation is released with it |
-| missing writer reservation | The task still has reserved batches but nobody holds the reservation | `conductor status` shows the batches; re-take it with `conductor reserve <task> --batch <k>` |
+| write reservation held by another task | Another task in this repository still holds the write reservation | Finish or cancel that task with `conductor finish <task> cancel`; the reservation is released with it. When the holding task has already ended (no in-flight run, no unknown submission), the next `conductor reserve` in this repository clears its leftover record automatically |
+| missing writer reservation | The task still has reserved batches but nobody holds the reservation | `conductor status` shows the batches; re-take it with `conductor reserve <task> --batch <k>` (that works again). While the task is waiting for you (`waiting_user`), resume it first with `conductor wake <task> --resume` |
 | cancellation waiting for your confirmation | A cancellation was requested but not confirmed, and batches are still out (running, unsubmitted, or unknown outcome) | Stop the running workflow, record every run's terminal fact with `conductor result`, then `conductor finish <task> cancel` again to confirm; nothing completes while the request is unconfirmed |
 | a run has no state fact | A run was recorded as `unknown` — the submission's result never arrived | Verify with the host (`GetWorkflowRun` / `ListWorkflowRuns`), then record what you saw: `conductor result <task> --batch <k> --run <run_id> --state <s> --source host_observed` |
 | batches reserved but never submitted | A batch holds a reservation with no run | Submit the batch, or give the reservation up: `conductor reserve <task> --batch <k> --release` |
-| submission outcome unknown | A batch's `submit` is `unknown` and has not been verified | Look for the run with `ListWorkflowRuns`; bind the run you find with `conductor launch <task> <run_id> --batch <k>`, or release once you are sure none was started |
+| submission outcome unknown | A batch's `submit` is `unknown` and has not been verified | Look for the run with `ListWorkflowRuns`; bind the run you find with `conductor launch <task> <run_id> --batch <k>`, or release once you are sure none was started — releasing clears the unknown outcome. `conductor finish <task> fail|cancel` is refused while any batch's outcome is unknown: verify first |
 | changed path outside the blocks | A file changed that no block owns | Move the change into a block's ownership with `conductor compile` and a revised block file, or revert it. The guard compares Git facts across the committed, index, worktree and untracked layers, so a change that was already committed counts too — and files you were already changing before the task started are exempt, because the baseline was recorded at start |
 | no workflow run recorded | The task has no implementation run | Hand the implementation to a workflow: `conductor compile`, `conductor reserve`, `CreateWorkflow`, `conductor launch` |
 | validation missing, stale, or not covering every landed batch | No acceptance record, a Git-visible change after it (a commit, a rename, a mode flip), or a batch with a run that the acceptance does not cover | Read the diff, re-run the verification, `conductor validate <task> passed` — the record binds to the delivery facts observed now and covers the batches landed so far |
-| review missing, interrupted, not `ship`, or stale | `final_review` is on and there is no fresh `ship` verdict over the current delivery | No verdict yet: `conductor review <task> glm-reviewer pending`, dispatch `glm-reviewer` once. The pending dispatch was cut: re-record with `--interrupted` and dispatch again. `fix-first`: write fix blocks, a new workflow, accept again, then a **new** `glm-reviewer`. `rethink`: back to analysis. Stale: review again |
+| review missing, interrupted, not `ship`, or stale | `final_review` is on and there is no fresh `ship` verdict over the current delivery | No verdict yet: `conductor review <task> glm-reviewer pending`, dispatch `glm-reviewer` once. The pending dispatch was cut: re-record `conductor review <task> glm-reviewer pending --interrupted` and dispatch again. `fix-first`: write fix blocks, a new workflow, accept again, then a **new** `glm-reviewer`. `rethink`: back to analysis. A `ship` recorded on the same delivery as an earlier `fix-first` / `rethink` verdict is refused: implement the fixes, accept again, then dispatch the new reviewer first. Stale: review again |
 
 - **Stale** means the Git delivery facts changed after the record was written — the record is bound to the repository state including HEAD and branch. Commit before `validate`, or after the task is complete. Otherwise accept again, and review again when the task has a final review.
 - A block that came back `skipped_dependency` (its upstream did not finish `complete` with the gate passed) needs the upstream batch re-delivered; once it lands as a real run, the new batch must be accepted and reviewed again before the task can finish.
@@ -29,7 +29,7 @@ The hook could not evaluate: not a git repository, a git failure, a configuratio
 
 ## A write reservation nobody holds
 
-`conductor status` lists a holder whose task directory no longer exists. Confirm that no workflow is running in the repository, then delete `<repo>/.glm-conductor/writer_guard.json`.
+`conductor status` lists a holder whose task directory no longer exists, or a record that belongs to a task that has already ended. When the ended task leaves no in-flight run and no unknown submission, the next `conductor reserve` in this repository clears the record automatically. Otherwise confirm that no workflow is running in the repository, then delete `<repo>/.glm-conductor/writer_guard.json`.
 
 ## The workflow
 
@@ -40,6 +40,7 @@ The hook could not evaluate: not a git repository, a git failure, a configuratio
 | `stopped`, reason `user` | The user cancelled it | Record it the same way; resume only when the user asks |
 | `superseded` | Another run replaced this one | Record the old run as stopped with that reason; keep working with the new run |
 | paused by a usage cap | The workflow hit the 5-hour cap | Nothing to do: ZCode resumes it by itself a minute after the reset |
+| `reserve` refused: the task is waiting for the user | A paused or parked (`waiting_user`) task dispatches nothing | `conductor wake <task> --resume` (or record the granted extra round) returns the task to `active`, then `reserve` again |
 | blocks came back `partial` or `blocked`, or `gate_failures` is not empty | The spec was not sufficient | Read the report card, refine the specs, reserve and submit a new workflow |
 | blocks came back `skipped_dependency` | Their upstream did not finish `complete` with the gate passed | Fix the upstream block first; the dependency runs again once its upstream lands properly |
 
@@ -56,7 +57,7 @@ The hook could not evaluate: not a git repository, a git failure, a configuratio
 
 ## A confirmation card still appears for the workflow
 
-With the default `conductor` tier, a card appears the first time a repository submits a workflow, or when the script differs from the one the reserving task compiled, or in a workspace you have not confirmed. Confirming once records the repository root in your user-level `trusted_workspaces`. Check the tier with `conductor config get auto_approve_workflow`, and the trust list with `conductor config trust list`. To stop trusting a repository: `conductor config trust off`. Hooks run from the installed plugin cache, so a configuration change takes effect in a new session after the cache is refreshed; a card in a session that predates the change is expected. Under `path` an inline script is still confirmed: submit by `path`.
+With the default `conductor` tier, a card appears the first time a repository submits a workflow, or when the script differs from the one the reserving task compiled, or in a workspace you have not confirmed. Confirming once records the workspace directory you have open — usually the repository root — in your user-level `trusted_workspaces`. Check the tier with `conductor config get auto_approve_workflow`, and the trust list with `conductor config trust list`. To stop trusting a repository: `conductor config trust off`. Hooks run from the installed plugin cache, so a configuration change takes effect in a new session after the cache is refreshed; a card in a session that predates the change is expected. Under `path` an inline script is still confirmed: submit by `path`. Two further causes: the workspace you have open is not the repository root — trust and the ledger are anchored to the opened workspace directory; and on Windows with Python 3.7 under the `path` tier, a script whose path goes through a directory link or junction is refused approval, so the card appears.
 
 ## A task created by 3.1 or earlier shows read-only
 
@@ -68,7 +69,7 @@ Entries in the `/` menu that the plugin no longer ships (or a model named in the
 
 ## The task card shows a different model than requested for `glm-reviewer` or `conductor-scout`
 
-The card shows each role's requested → effective model and its source. When the effective model differs, something overrides the plugin's agent file, in this order: a model override in ZCode's agent settings, then a same-name agent file in the repository's `.zcode/agents/` directory, then the plugin's frontmatter, then the session model. `conductor doctor` lists the overrides it can see; remove the one you do not want in the host's agent settings, or edit the `.zcode/agents/` copy.
+The card shows each role's requested → effective model and its source. When the effective model differs, something overrides the plugin's agent file, in this order: a model override in ZCode's agent settings, then a same-name agent file in the repository's `.zcode/agents/` directory, then the plugin's frontmatter, then the session model. When a host override and a repository copy coexist, which one actually wins was not verified on a real host — the task card reports the one it can see, with a note when both are present. `conductor doctor` lists the overrides it can see; remove the one you do not want in the host's agent settings, or edit the `.zcode/agents/` copy.
 
 ## `No reasoning level selected` when dispatching `glm-reviewer` or `conductor-scout`
 

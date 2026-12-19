@@ -51,10 +51,10 @@ GLM Conductor 是一个 ZCode 插件：主会话（强模型）只做分析、�
 - **只审一次，且按事实绑定。** 最后一个块落地、你完成验收之后，`glm-reviewer` 做唯一的一次终审。裁决绑定到它审过的 Git 交付事实——之后再有一次提交或任何 Git 可见变化，记录即失效——修复轮数有上限。
 - **完成守卫查的是真东西。** 主会话结束回合时，Stop 钩子按序核对已记账的事实：仓库写预约、仍在等你确认的取消、已预约但未提交或提交结果未知的批次、越出声明块范围的改动、覆盖每个已落地批次且仍与交付一致的验收、终审。缺第一项就拦下回合并给出唯一原因；全部通过，任务自动完成。
 - **额度中断后的续跑，计数不出错。** 唤醒行带载体标识：只有任务自己武装的计时器计入续跑次数，旧计时器和重复的完成通知都不计费。计时器默认不落进高峰窗口（默认周一至周五 14:00–18:00 UTC+8，用量按两倍计），等到窗口结束才触发。
-- **每个仓库确认一次。** 默认 `conductor` 档只放行「与本仓库账本里某个未结束任务的已预约批次所登记的那份脚本完全一致」的脚本，而且只在你确认过一次的工作区里。你的用户级设置是上限；仓库文件只能收紧。
+- **每个仓库确认一次。** 默认 `conductor` 档只放行「与本仓库账本里某个未结束任务的已预约批次——该批次不在途、其任务也不在等待用户——所登记的那份脚本完全一致」的脚本，而且只在你确认过一次的工作区里。你的用户级设置是上限；仓库文件只能收紧。
 - **默认省钱，需要时可覆盖。** worker 运行在 `GLM-5.3-Flash` 的 `max` 推理档。`--model <provider/model[$level]>` 或 `conductor config set worker_model <id>` 可以指定你的 ZCode 账号能寻址的任何模型。
 - **大范围阅读交给廉价的侦察员。** 分析阶段主会话可以把一个有界的问题交给 `conductor-scout`：一个只读的 `GLM-5.3-Flash` 子智能体，用 `file:line` 引用作答，不写文件、不执行命令。
-- **零第三方依赖。** 只用 Python 3.7+ 标准库，针对 Windows 与 POSIX 做过加固。
+- **零第三方依赖。** 只用 Python 3.7+ 标准库，在 Windows 与 POSIX 上经过测试。
 
 ---
 
@@ -149,7 +149,7 @@ worker 的模型来自 `worker_model`（或启动任务时一次性的 `--model`
 |---|---|
 | `start <task> "<goal>" --blocks <file> [--assure strict] [--no-review] [--model <id>] [--models <path>] [--max-resumes N] [--no-resume] [--spec <path>] [--worktree]` | 建任务、冻结政策与角色、武装续跑计时器、输出任务卡。`--spec` 用规格文件驱动任务；`--worktree` 把交付隔离进独立的 Git worktree，仅在你明确要求隔离时使用——门命令仍在会话工作区执行 |
 | `compile <blocks.json> --task <task> [--out <path>] [--kind implement\|fix]` | 为该文件里的块写出确定性工作流脚本；输出列出每一条门命令 |
-| `reserve <task> --batch <k> [--release\|--unknown]` | 在提交任何东西之前先取仓库写预约；`--release` 在明确的未提交后释放，`--unknown` 在提交结果核实期间保留预约 |
+| `reserve <task> --batch <k> [--release\|--unknown\|--rejected]` | 在提交任何东西之前先取仓库写预约；`--release` 在明确的未提交后释放，`--unknown` 在提交结果核实期间保留预约，`--rejected` 记下被宿主或用户拒绝的提交并释放预约 |
 | `launch <task> <run_id> --batch <k>` | 把宿主 run 绑定到已预约的批次 |
 | `result <task> --batch <k> --run <run_id> --state <s> [--stop-reason <r>] --source <src> [--blocks <file>]` | 登记运行的事实：状态、停止原因、事实出处、每个块的 `status` 与 `gate` |
 | `validate <task> passed\|failed [--summary <s>] [--commands "<exit_code> <command>"]... [--evidence run\|static_only\|not_run]` | 记录你的验收，绑定到 Git 交付事实 |
@@ -169,7 +169,11 @@ worker 的模型来自 `worker_model`（或启动任务时一次性的 `--model`
 
 ### 首次提交确认一次
 
-一个仓库的首次工作流提交会看到确认卡。确认之后，该仓库根会记入你的用户级 `trusted_workspaces`，默认 `conductor` 档只在「脚本是本仓库账本里某个未结束任务的已预约批次所登记的那份脚本」时无需确认卡放行。要撤销对一个仓库的信任，让主会话执行 `conductor config trust off`——或自己运行它。`auto_approve_workflow` 的四个档位：`off` 永远询问；`conductor` 即上述默认；`path` 放行仓库内的任何脚本文件；`all` 放行所有提交。你的用户级设置是上限——仓库文件只能收紧，而用户级的 `off` 无论仓库文件怎么写都永远询问。
+一个仓库的首次工作流提交会看到确认卡。确认之后，你打开的工作区目录（通常即仓库根）会记入你的用户级 `trusted_workspaces`。请把仓库根作为工作区打开——信任与账本都以你打开的工作区目录为锚点。默认 `conductor` 档只在「脚本是本仓库账本里某个未结束任务的已预约批次——该批次不在途、其任务也不在等待用户——所登记的那份脚本」时无需确认卡放行。要撤销对一个仓库的信任，让主会话执行 `conductor config trust off`——或自己运行它。`auto_approve_workflow` 的四个档位：`off` 永远询问；`conductor` 即上述默认；`path` 放行仓库内的任何脚本文件；`all` 放行所有提交。你的用户级设置是上限——仓库文件只能收紧，而用户级的 `off` 无论仓库文件怎么写都永远询问。
+
+### `path` 档的一个已知限制
+
+在 Windows + Python 3.7（包括 Microsoft Store 解释器）上，解释器无法解析目录符号链接与 junction，仓库内一个指向仓库外的链接可能通过「严格位于仓库内」的检查。因此在这种环境下，钩子对路径经过这类链接的脚本一律拒绝放行，你会看到确认卡。默认的 `conductor` 档比对的是登记脚本的精确路径，不受影响。Python 3.8 或更新版本上链接会被解析，检查是精确的。
 
 ### 如实的边界
 

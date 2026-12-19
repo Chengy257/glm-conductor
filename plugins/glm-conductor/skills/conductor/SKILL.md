@@ -60,7 +60,7 @@ Report to the user in their language: necessary progress, real results, failure 
 
 ## First-submit confirmation
 
-When the workspace is untrusted, the first CreateWorkflow makes the host show one confirmation card; tell the user in one sentence before submitting. After the user approves on the card and the run id is registered, run `<cli> config trust on --repo <repo root>` and tell the user that `<cli> config trust off` revokes it. Never record trust before the card has appeared. When the effective `auto_approve_workflow` is `off`, every submission prompts - say so. The task card and `<cli> status` show the trust state.
+When the workspace is untrusted, the first CreateWorkflow makes the host show one confirmation card; tell the user in one sentence before submitting. After the user approves on the card and the run id is registered, run `<cli> config trust on` in the workspace — it records the current directory by default, which is the workspace directory the hook compares (usually the repository root) — and tell the user that `<cli> config trust off` revokes it. Never record trust before the card has appeared. When the effective `auto_approve_workflow` is `off`, every submission prompts - say so. The task card and `<cli> status` show the trust state.
 
 ## [1] Analyze
 
@@ -78,11 +78,12 @@ When the workspace is untrusted, the first CreateWorkflow makes the host show on
 
 ## [3] Implement
 
+- A task that waits for the user (`waiting_user` — paused, or parked at the fix-round cap) dispatches nothing: `reserve` is refused. Bring it back to `active` first with `<cli> wake <task_id> --resume` (or record the authorized `--extra-round`).
 - `<cli> compile <blocks.json> --task <task_id> [--kind fix]` registers the batch and prints `batch`, `out`, `gates` and `stale_downstream`. Show `gates` to the user. `stale_downstream` lists the blocks delivered in earlier batches that must be delivered again because a block they depend on was revised after their last delivery.
 - Take the write reservation first: `<cli> reserve <task_id> --batch <k>`; nothing may be submitted without it.
 - Load the `dynamic-workflows` skill (reload it after a context compaction), then `CreateWorkflow(path=<out>, name=<short label>, subagent_model=<roles.worker_model>)`; pass `max_concurrency` only when the task's `policy.max_parallel_workers` is not null. Submit by `path` only.
 - As soon as the run id exists: `<cli> launch <task_id> <run_id> --batch <k>`, then end the turn; the host wakes you with the completion notification.
-- The submission returned no run id (error, interruption): `<cli> reserve <task_id> --batch <k> --unknown`; then verify with `ListWorkflowRuns` - bind the run you find with `launch`, and only after confirming none was started release with `reserve --release`. Never re-dispatch first.
+- The submission returned no run id (error, interruption): `<cli> reserve <task_id> --batch <k> --unknown`; then verify with `ListWorkflowRuns` - bind the run you find with `launch`, and only after confirming none was started release with `reserve --release`. Never re-dispatch first. A submission the host or the user refused (the card declined, a `429`, script validation failed), with no run: `<cli> reserve <task_id> --batch <k> --rejected`; `--release` is only for a reservation that was never submitted.
 - Record facts, never guesses. The completion notification carries structured results: write each block's `{status, gate}` to a JSON file and `<cli> result <task_id> --batch <k> --run <run_id> --state completed --source workflow_reported --blocks <file>`. Read the state yourself from `GetWorkflowRun`? Use `--source host_observed`. The host stopped the run: `--state stopped --stop-reason <the value the host gave>`. No facts at all: `--state unknown --source unknown`. Never presume a result.
 - A block that returns `partial` or `blocked` is a spec problem: find the cause, refine that block's spec, hand it to a new workflow. Do not compare blocks with each other and do not call a reviewer here.
 
@@ -98,7 +99,7 @@ When the workspace is untrusted, the first CreateWorkflow makes the host show on
 - When the verdict is back: `<cli> review <task_id> glm-reviewer <ship|fix-first|rethink> --findings "<findings>"`.
 - The reviewer was interrupted: `<cli> review <task_id> glm-reviewer pending --interrupted --dispatch <agent id>`, then continue it with `SendMessage` or read its transcript; record the verdict once when found; re-dispatch only after confirming there is none.
 - `fix-first`: write fix blocks, go back to [3], accept again, then dispatch a **new** `glm-reviewer`. `rethink`: go back to [1]. Both consume a fix round (cap: `policy.max_fix_rounds`).
-- The CLI refused at the cap and parked the task in `waiting_user`: tell the user, get explicit consent, record the round with `<cli> review <task_id> glm-reviewer fix-first --extra-round` (same for `rethink`), then `<cli> wake <task_id> --resume`.
+- The CLI refused at the cap and parked the task in `waiting_user`: tell the user, get explicit consent, record the round with `<cli> review <task_id> glm-reviewer fix-first --extra-round` (same for `rethink`). Recording it returns the task to `active` in the same transaction — go straight back to [3] with the fix blocks; do not run `wake --resume` (with resume budget left it would burn an automatic resume for nothing, without it the task re-parks at once).
 - Never report completion on `fix-first` or `rethink`.
 
 ## [6] Close

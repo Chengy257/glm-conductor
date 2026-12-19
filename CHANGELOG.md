@@ -15,6 +15,11 @@ All notable changes to GLM Conductor are documented here. The 2.x history is pre
 ### Changed
 
 - The write reservation is taken before the submission, not at launch. `conductor reserve` reserves the batch; the submission then ends in exactly one recorded outcome — `accepted`, `rejected` or, when the result never arrived, `unknown` to verify before anything else; `conductor launch` only binds the run afterwards.
+- `conductor reserve ... --rejected` records a submission the host or the user refused (no run exists); `--release` now clears a previously unknown outcome.
+- `conductor finish fail|cancel` is refused while a batch's submission outcome is unknown.
+- A task that waits for the user (`waiting_user`) dispatches nothing: `reserve` is refused and the hook does not approve its reserved scripts.
+- A verdict recorded on the same delivery as an earlier `fix-first` / `rethink` is refused.
+- The `path` tier refuses scripts reached through a directory link or junction on Windows with Python 3.7.
 - Acceptance and the final review are bound to a Git delivery identity: HEAD, branch and the committed, index, worktree and untracked layers as Git-native facts. A change that leaves the declared block scope is now caught even after it was committed, and any Git-visible change — a commit, a mode flip, a rename — stales the record.
 - The completion guard decides on facts. A run with no state fact (`unknown`) is never treated as finished; a stopped run must carry its real stop reason; an unconfirmed cancellation with batches still out is blocked. Timestamps are display and diagnostics only.
 - `rethink` counts toward the fix-round budget like `fix-first` (redoing the analysis is not free). When the cap is hit the task parks for you, and `conductor review ... --extra-round` is the explicit authorization that buys one more round.
@@ -34,6 +39,10 @@ All notable changes to GLM Conductor are documented here. The 2.x history is pre
 - `conductor start` and `compile` reject `.glm-conductor/specs/...` references in an objective that point at nonexistent files (the message names the node and the path).
 - The default stage label cuts the objective at a word boundary within the first 40 characters.
 - The skill text now states the model-id quoting rule, the final-review dispatch order, the reservation release scope on cancel and the gate scope of parallel blocks.
+- The writer guard: re-running `conductor reserve` restores a missing reservation; a leftover record of an ended task is cleared by the next `reserve`; the guard is released before the closing journal event is appended.
+- The permission hook reads its input as UTF-8 (non-ASCII workspace or script paths no longer force a card on Windows) and does not approve the script of a batch whose run is in flight.
+- The task card reports trust against the opened workspace directory (the root the hook compares).
+- `compile` refuses to overwrite a script path an earlier batch already uses; the handoff's Roles section says "inherits the session model (not pinned)" for unpinned roles; the worker's ask text states the attempt count after the policy cap.
 
 ### Removed
 
