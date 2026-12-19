@@ -2,7 +2,7 @@
 
 All notable changes to GLM Conductor are documented here. The 2.x history is preserved on the `archive/v2-docs` branch. In the entries below, `conductor` stands for the plugin's CLI, `python3 <plugin>/runtime/cli.py`.
 
-## 3.2.0 - 2026-12-18
+## 3.2.0 - 2026-12-19
 
 ### Added
 
