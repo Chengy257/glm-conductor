@@ -6,7 +6,6 @@
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![ZCode Plugin](https://img.shields.io/badge/ZCode-plugin-green.svg)
 ![Python](https://img.shields.io/badge/python-3.7%2B-blue.svg)
-[![CI](https://github.com/Chengy257/glm-conductor/actions/workflows/ci.yml/badge.svg)](https://github.com/Chengy257/glm-conductor/actions/workflows/ci.yml)
 
 **强模型负责规划与验收，Flash 工作流负责实施。**
 
@@ -54,7 +53,7 @@ GLM Conductor 是一个 ZCode 插件：主会话（强模型）只做分析、�
 - **每个仓库确认一次。** 默认 `conductor` 档只放行「与本仓库账本里某个未结束任务的已预约批次——该批次不在途、提交结果并非未知、其任务也不在等待用户——所登记的那份脚本完全一致」的脚本，而且只在你确认过一次的工作区里。你的用户级设置是上限；仓库文件只能收紧。
 - **默认省钱，需要时可覆盖。** worker 运行在 `GLM-5.3-Flash` 的 `max` 推理档。`--model <provider/model[$level]>` 或 `conductor config set worker_model <id>` 可以指定你的 ZCode 账号能寻址的任何模型。
 - **大范围阅读交给廉价的侦察员。** 分析阶段主会话可以把一个有界的问题交给 `conductor-scout`：一个只读的 `GLM-5.3-Flash` 子智能体，用 `file:line` 引用作答，不写文件、不执行命令。
-- **零第三方依赖。** 只用 Python 3.7+ 标准库，在 Windows 与 POSIX 上经过测试。
+- **零第三方依赖。** 只用 Python 3.7+ 标准库，针对 Windows 与 POSIX 做过加固。
 
 ---
 
@@ -196,7 +195,7 @@ ruff check .
 python scripts/smoke_plugin_load.py
 ```
 
-CI（`.github/workflows/ci.yml`）在 ubuntu（Python 3.7 / 3.12）与 windows（Python 3.7）上运行同样三步（Ruff、冒烟、unittest）。CI 不覆盖真实 ZCode 宿主内的验收。
+仓库不设托管 CI——推送前请自己在本地跑上面三条命令。它们不覆盖真实 ZCode 宿主内的验收。
 
 ## 许可证
 

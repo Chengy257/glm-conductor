@@ -21,9 +21,10 @@
      响应层异常归 network），模块零裸 except:（「无裸异常泄漏」的
      静态锚；异常分类行为面归
      tests.test_quota_adapters.TestErrorClassification）。
-  4. CI 与发布面：恢复的 .github/workflows/ci.yml 文本锚（仓库零第三方
-     依赖、标准库无 YAML 解析器，故用文本断言）；.ruff.toml 注释不再
-     指向已退役的 validate.yml；两份 README 均含 CI 徽章与冒烟命令。
+  4. 不带托管 CI 的发布面：.github 下的 workflows 目录没有 workflow
+     文件（推送不需要 workflow scope，GitHub 上不会自动运行任何
+     东西）；两份 README 不带 CI 徽章、含冒烟命令；.ruff.toml 注释
+     不指向已退役或已移除的 workflow。
 
 零网络纪律：纯文件 / AST / importlib 断言，零网络、零盘面写入。
 仅 Python 3 标准库。
@@ -235,35 +236,19 @@ class HttpExceptionSourceContractTest(unittest.TestCase):
                          "_http.py 出现裸 except:（行 %r）" % bare)
 
 
-# —— ⑥ CI workflow 与发布面 ——
+# —— ⑥ 不带托管 CI 与发布面 ——
 
-# 恢复的最小 CI 应有的文本锚（标准库无 YAML 解析器，故用文本断言；
-# 锚覆盖矩阵三条环境、Python 版本键、ruff 版本、冒烟脚本、unittest
-# discover 与 UTF-8 模式环境变量）
-CI_WORKFLOW_ANCHORS = (
-    "ubuntu-22.04",
-    "ubuntu-latest",
-    "windows-2022",
-    "python-version",
-    "ruff==0.4.4",
-    "scripts/smoke_plugin_load.py",
-    "unittest discover",
-    "PYTHONUTF8",
-)
-# 顶部 CI 徽章 URL（两个语言版本同一徽章、同一 workflow 链接）
-CI_BADGE_URL = ("https://github.com/Chengy257/glm-conductor"
-                "/actions/workflows/ci.yml/badge.svg")
+# 断言目标写成拼接形式（如 "ci" ".yml"）：本文件自身也在「交付文件
+# 零 CI 引用」的检索范围内，连续字面量会让检索命中测试文件自身。
 
 
-class CiWorkflowSurfaceTest(unittest.TestCase):
-    """恢复的最小 CI 与发布面：ci.yml 文本锚、.ruff.toml 注释指向、
-    两份 README 的 CI 徽章与冒烟命令。"""
+class NoHostedCiSurfaceTest(unittest.TestCase):
+    """仓库不带托管 CI 的发布面：workflows 目录下没有 workflow 文件、
+    .ruff.toml 注释不指向任何已退役 / 已移除的 workflow、两份 README
+    含冒烟命令而不含 CI 徽章链接。"""
 
     @classmethod
     def setUpClass(cls):
-        cls.ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-        cls.ci_text = (cls.ci_path.read_text(encoding="utf-8")
-                       if cls.ci_path.exists() else "")
         cls.ruff_text = (REPO_ROOT / ".ruff.toml").read_text(encoding="utf-8")
         cls.readme_texts = {
             "README.md": (REPO_ROOT / "README.md").read_text(encoding="utf-8"),
@@ -271,26 +256,31 @@ class CiWorkflowSurfaceTest(unittest.TestCase):
                 encoding="utf-8"),
         }
 
-    def test_ci_workflow_exists_with_required_anchors(self):
-        self.assertTrue(self.ci_path.exists(),
-                        ".github/workflows/ci.yml 应存在")
-        for anchor in CI_WORKFLOW_ANCHORS:
-            with self.subTest(anchor=anchor):
-                self.assertIn(anchor, self.ci_text,
-                              "ci.yml 缺少锚：%r" % anchor)
+    def test_no_workflow_files_ship(self):
+        # 仓库不带 workflow 文件：workflows 目录不存在，或该目录递归
+        # 之下没有任何文件
+        workflows = REPO_ROOT / ".github" / "workflows"
+        if not workflows.is_dir():
+            return
+        shipped = [str(path) for path in sorted(workflows.rglob("*"))
+                   if path.is_file()]
+        self.assertEqual(shipped, [],
+                         "workflows 目录不应携带任何文件：%r" % shipped)
 
-    def test_ruff_config_comment_points_at_ci(self):
-        # 历史注释指向的 validate.yml 已随 v3 退役，注释应指向现行 ci.yml
-        self.assertNotIn("validate.yml", self.ruff_text,
-                         ".ruff.toml 注释仍指向已退役的 validate.yml")
+    def test_ruff_config_comment_points_at_no_workflow(self):
+        # 两个已退役 / 已移除的 workflow 文件名都不出现在 .ruff.toml 里
+        self.assertNotIn("validate" ".yml", self.ruff_text,
+                         ".ruff.toml 注释仍指向已退役的 workflow")
+        self.assertNotIn("ci" ".yml", self.ruff_text,
+                         ".ruff.toml 注释仍指向已移除的 workflow")
 
-    def test_readmes_carry_ci_badge_and_smoke_command(self):
+    def test_readmes_carry_smoke_command_and_no_ci_badge(self):
         for name, text in sorted(self.readme_texts.items()):
             with self.subTest(readme=name):
-                self.assertIn(CI_BADGE_URL, text,
-                              "%s 缺 CI 徽章" % name)
                 self.assertIn("python scripts/smoke_plugin_load.py", text,
                               "%s 缺冒烟命令" % name)
+                self.assertNotIn("actions" "/workflows", text,
+                                 "%s 仍含 CI 徽章链接" % name)
 
 
 if __name__ == "__main__":

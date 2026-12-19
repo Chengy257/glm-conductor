@@ -6,7 +6,6 @@
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![ZCode Plugin](https://img.shields.io/badge/ZCode-plugin-green.svg)
 ![Python](https://img.shields.io/badge/python-3.7%2B-blue.svg)
-[![CI](https://github.com/Chengy257/glm-conductor/actions/workflows/ci.yml/badge.svg)](https://github.com/Chengy257/glm-conductor/actions/workflows/ci.yml)
 
 **A strong model plans and accepts; a Flash workflow implements.**
 
@@ -54,7 +53,7 @@ Each block is one deliverable with a spec, the files it may touch, and optionall
 - **Confirm once per repository.** The default `conductor` tier approves a workflow submission only when the script is exactly the one recorded by a reserved batch of an unfinished task — one whose run is not in flight, whose submission outcome is not unknown, and whose task is not waiting for the user — in this repository's ledger, and only in a workspace you confirmed once. Your user-level setting is the ceiling; a repository file can only tighten it.
 - **Cost by default, override when needed.** Workers run on `GLM-5.3-Flash` at the `max` reasoning level. `--model <provider/model[$level]>` or `conductor config set worker_model <id>` picks any model your ZCode account can address.
 - **A cheap scout for wide reads.** During analysis the main session can hand one bounded question to `conductor-scout`, a read-only `GLM-5.3-Flash` agent that answers with `file:line` citations, writes nothing and runs no command.
-- **Zero third-party dependencies.** Python 3.7+ standard library only, tested on Windows and POSIX.
+- **Zero third-party dependencies.** Python 3.7+ standard library only, hardened for Windows and POSIX.
 
 ---
 
@@ -196,7 +195,7 @@ ruff check .
 python scripts/smoke_plugin_load.py
 ```
 
-CI (`.github/workflows/ci.yml`) runs the same three steps on ubuntu (Python 3.7 / 3.12) and windows (Python 3.7). CI does not cover acceptance inside the real ZCode host.
+There is no hosted CI — run the three commands above yourself before pushing. They do not cover acceptance inside the real ZCode host.
 
 ## License
 
