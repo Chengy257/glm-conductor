@@ -320,14 +320,15 @@ def scope_report(facts, scopes, dirty_at_start):
 
 # —— 编译期阶段规划 ——
 #
-# 背景（W0 F9）：宿主对同一文件的并发写是 silent last-writer-wins，
+# 背景：宿主对同一文件的并发写是 silent last-writer-wins，
 # 启动前这道编译期检查是唯一冲突屏障。本节只做确定性规划：
 #   - 同一阶段（组）内成员的 ownership scope 两两不相交，可安全并行；
 #   - scope 重叠的候选被确定性串行（排进同层级的后续组），绝不猜测；
 #   - 歧义或非法 pattern 直接抛 OwnershipConflictError，编译期失败。
-# 不引入任何锁、租约、运行时预约（仓库级写守卫是 U5 的独立设施），
-# 不新建 per-node 锁——产物是纯静态的阶段列表，供 U4 Workflow 编译器
-# 按组展开为 phase / Promise.all。
+# 不引入任何锁、租约、运行时预约（仓库级写预约 task.reserve /
+# runtime.writer_guard 是另一套设施），不新建 per-node 锁——产物是
+# 纯静态的阶段列表，供 runtime/workflow/compiler.py 按组展开为
+# phase / Promise.all。
 
 class OwnershipConflictError(Exception):
     """ownership 编译期冲突 / 歧义错误（规划拒绝，绝不猜测）。

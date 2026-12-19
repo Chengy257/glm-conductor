@@ -61,7 +61,7 @@
     阻断会话；模块顶层不导入 runtime——runtime 只在函数内导入，
     导入失败由 __main__ 的 fail-open 外壳兜住（stderr 一行
     "ENFORCEMENT DEGRADED"，退出码 0））。求值期结构性错误（非 git 仓库 / git 故障的
-    ChangeIdError、非法 scope 模式的 OwnershipError 等）按任务隔离
+    DeliveryError、非法 scope 模式的 OwnershipError 等）按任务隔离
     降级：stderr 一行 "ENFORCEMENT DEGRADED: ..." 报告后放行该任务
     （基础设施故障不是完成证据，沿用 fail-open 契约；前缀与
     session_start 一致，兑现 troubleshooting 的既有降级报文契约）。

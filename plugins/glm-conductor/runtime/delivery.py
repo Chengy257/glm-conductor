@@ -29,7 +29,7 @@
 
 依赖：
     仅 Python 3 标准库（os / subprocess / stat / time / datetime），
-    零第三方依赖，`python3 -S` 可运行。风格对齐 runtime/change_id.py。
+    零第三方依赖，`python3 -S` 可运行。
 
 比较口径：
     交付身份 = head + branch + facts 清单相等（compare）；验收、终

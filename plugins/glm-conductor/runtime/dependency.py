@@ -5,8 +5,8 @@
 职责：
     静态节点（runtime.work_unit）的依赖构成有向无环图，本模块提供
     纯函数层的图校验与确定性排序（零 I/O、零网络、零第三方依赖），
-    是编译期设施——供 U4 workflow 编译器把 DAG 编译为 Workflow
-    拓扑，不再服务运行时就绪推导：
+    是编译期设施——供 runtime/workflow/compiler.py 把 DAG 编译为
+    Workflow 拓扑，不再服务运行时就绪推导：
       - 校验：graph_errors() 报重复 id / 缺失依赖（depends_on 引用
         不存在的 id）/ 自依赖 / 环（DFS 检测，报出全部环成员），
         聚合全部错误不短路；

@@ -134,7 +134,7 @@ def _run_state_of(batch) -> str:
     return run.get("state") if run is not None else None
 
 
-# —— 派生助手（recovery 等后续块复用） ——
+# —— 派生助手（recovery / completion 复用） ——
 
 def live_reservation_batches(st) -> list:
     """活预约批次：reservation == "reserved" 且（run 为 None 或
@@ -514,7 +514,7 @@ def record_batch(repo_root, task_id, blocks, script, kind="implement",
       对路径的正斜杠形式，且不得等于本任务任何既有批次的 script
       （已提交或仍有效的批次源码不被覆盖）；
     - depends_on_batches 只做形状校验（都是小于本批号的正 int）；成
-      功依赖的语义检查归后续块；
+      功依赖的语义检查归 dependency.graph_errors（start / compile 共用闸）；
     - 追加批次记录（reservation none / submit not_submitted / run
       None）→ journal batch_compiled（payload：batch / blocks / kind）。
     """
@@ -1800,7 +1800,7 @@ def _finish(repo_root, task_id, terminal_status, outcome, *,
 def complete(repo_root, task_id) -> dict:
     """完成任务（→ completed + task_finished 事件 + 释放写者守卫）。
 
-    完成判定本身归 completion.evaluate（后续块）；本函数不加在途闸
+    完成判定本身归 completion.evaluate；本函数不加在途闸
     （complete 不变）。
     """
     return _finish(repo_root, task_id, "completed", "completed",

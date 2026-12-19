@@ -32,7 +32,7 @@
       - 发现：discover_tasks() 对 tasks_root 全部子目录五分类
         (active / terminal / corrupt / orphaned / needs_migration)；
         find_active_tasks() 保留为兼容 helper；
-      - 仓库根绑定（RB-2）：bind_repository_root() 写入 /
+      - 仓库根绑定：bind_repository_root() 写入 /
         new_task_state(repository=...) 构造期绑定 /
         bound_repository_root() 容错读 / resolve_repository_root()
         解析生效根（绑定优先，缺省回退账本根）。
@@ -1023,10 +1023,10 @@ def new_task_state(task_id, goal, *, repository, policy, roles, blocks=(),
     return st
 
 
-# —— 任务仓库根绑定（RB-2，签名不变） ——
+# —— 任务仓库根绑定（签名不变） ——
 
 def bind_repository_root(st, repo_root) -> dict:
-    """为任务绑定仓库根（RB-2），就地写入并返回同一 dict。
+    """为任务绑定仓库根，就地写入并返回同一 dict。
 
     - 归一口径：root 恒存为 str(Path(repo_root).resolve())（相对路径
       → 绝对路径；Windows 反斜杠原样保留，JSON 转义由落盘层负责）。
@@ -1055,7 +1055,7 @@ def bind_repository_root(st, repo_root) -> dict:
 
 
 def bound_repository_root(task_state):
-    """读取任务绑定的仓库根（RB-2），返回字符串或 None。
+    """读取任务绑定的仓库根，返回字符串或 None。
 
     合法绑定（repository.root 为非空 str）→ 返回该字符串；任务未绑定 /
     repository 缺失或非 dict / root 缺失或形状非法 → None。本函数是
@@ -1074,7 +1074,7 @@ def bound_repository_root(task_state):
 
 
 def resolve_repository_root(task_state, fallback_root) -> str:
-    """解析任务的生效仓库根（RB-2）：绑定优先，未绑定回退 fallback_root。
+    """解析任务的生效仓库根：绑定优先，未绑定回退 fallback_root。
 
     fallback_root 通常是账本根（任务账本所在目录）——未绑定任务在其上
     求值 git，行为与单仓时代完全一致；绑定任务返回其归一后的绑定根

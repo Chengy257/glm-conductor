@@ -259,7 +259,7 @@ def _load_block_nodes(path, graph_check=True):
     return nodes
 
 
-# 规格引用闸（item 5）：节点 objective 里 .glm-conductor/specs/...
+# 规格引用闸：节点 objective 里 .glm-conductor/specs/...
 # 引用的识别正则——空白与引号 / 逗号 / 分号 / 括号等定界符不算路径
 # 的一部分
 _SPEC_REFERENCE_RE = re.compile(r"\.glm-conductor/specs/[^\s\"'`,;)\]]+")
