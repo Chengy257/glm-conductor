@@ -18,6 +18,8 @@ All notable changes to GLM Conductor are documented here. The 2.x history is pre
 - `conductor reserve ... --rejected` records a submission the host or the user refused (no run exists); `--release` now clears a previously unknown outcome.
 - `conductor finish fail|cancel` is refused while a batch's submission outcome is unknown.
 - A task that waits for the user (`waiting_user`) dispatches nothing: `reserve` is refused and the hook does not approve its reserved scripts.
+- Re-running `conductor reserve` restores a lost writer guard: the task state is unchanged while the batch is still reserved, and this also works when the batch already carries a run; when the record is held by a task that has already ended, the next `reserve` clears the leftover automatically — also when the workspace is a subdirectory of the repository.
+- The default `conductor` tier no longer approves the script of a batch whose submission outcome is unknown: verify first — bind the run you find with `launch`, and release with `reserve --release` only after confirming none was started.
 - A verdict recorded on the same delivery as an earlier `fix-first` / `rethink` is refused.
 - The `path` tier refuses scripts reached through a directory link or junction on Windows with Python 3.7.
 - Acceptance and the final review are bound to a Git delivery identity: HEAD, branch and the committed, index, worktree and untracked layers as Git-native facts. A change that leaves the declared block scope is now caught even after it was committed, and any Git-visible change — a commit, a mode flip, a rename — stales the record.
