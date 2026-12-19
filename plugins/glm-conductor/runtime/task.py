@@ -595,8 +595,10 @@ def record_batch(repo_root, task_id, blocks, script, kind="implement",
 # —— 预约（写者守卫为跨进程互斥；补偿语义不留错误预约） ——
 
 def _ensure_reserve_invariants(record, task_id, number, st) -> None:
-    """reserve 的前置不变量（预检与锁内复核共用）：
-      - 该批次已有 run → TASK_RESERVE_ALREADY_BOUND；
+    """reserve 正常路径的前置不变量（预检与锁内复核共用）——本批次已
+    reserved 时 reserve 先走幂等路径（补回写者守卫），不到这里：
+      - 预约已释放（released / none）却带 run → TASK_RESERVE_ALREADY_
+        BOUND（已预约批次带 run 只补回守卫，不做这个拒绝）；
       - 同一任务另一批次持有活预约 → TASK_BATCH_LIVE_RESERVATION。"""
     if record.get("run") is not None:
         run = _run_of(record)
@@ -637,25 +639,59 @@ def _release_guard_if_unreserved(new_state, repo_root, task_id) -> None:
     writer_guard.release(root, task_id)
 
 
-def _holder_finished(root, holder) -> bool:
+def _holder_finished(ledger_root, root, holder) -> bool:
     """守卫持有者是否已结束且不可能还有 Worker 在执行（规格 3.7 的
-    清理条件）：任务终态、没有在途批次、没有提交结果未知的批次。
-    持有者状态读不出（缺失 / 损坏 / 结构非法）→ False：不猜，照常
-    冲突拒绝。"""
+    清理条件，一票否决）：任务终态、没有在途批次、没有提交结果未知
+    的批次，且两个账本根下没有任何否决。
+
+    持有者的账本未必在守卫记录挂靠的仓库根下：账本在持有者启动时的
+    账本根（调用方传入的 repo_root），工作区是 Git 仓库的子目录时两
+    者不同。依次在两个账本根下读持有者（先是调用方的账本根
+    ledger_root，再是仓库根 root）：任一账本根下读出持有者但不满足
+    结束条件（结构不是 dict / 非终态 / 有在途批次 / 有提交结果未知
+    的批次）→ 立即返回 False；读取抛异常（JSON 损坏等）→ 立即返回
+    False——只要有一处说明持有者可能还在，就不清理；读出 None（这
+    个账本根下没有它的账本）→ 看下一个。两个账本根都看完：至少一处
+    读到已结束且没有否决 → True；两处都没有账本 → False：不猜，照
+    常冲突拒绝。一票否决挡住的场景：调用方账本根下有同名未结束任务
+    并持有守卫而仓库根账本里另有同名已结束任务；一个账本根下持有者
+    账本 JSON 损坏而另一个账本根下有同名已结束任务。两个账本根是同
+    一路径时会重复读同一份账本，无害，不必特判。"""
     if not isinstance(holder, str) or holder == "":
         return False
-    try:
-        st = state.load_state(root, holder)
-    except Exception:
-        return False
-    if not isinstance(st, dict) \
-            or st.get("status") not in state.TERMINAL_STATUSES:
-        return False
-    if in_flight_batches(st):
-        return False
-    return not any(
-        isinstance(batch, dict) and batch.get("submit") == "unknown"
-        for batch in st.get("batches") or [])
+    finished = False
+    for candidate in (ledger_root, root):
+        try:
+            st = state.load_state(candidate, holder)
+        except Exception:
+            return False
+        if st is None:
+            continue
+        if not isinstance(st, dict) \
+                or st.get("status") not in state.TERMINAL_STATUSES:
+            return False
+        if in_flight_batches(st):
+            return False
+        if any(isinstance(batch, dict) and batch.get("submit") == "unknown"
+               for batch in st.get("batches") or []):
+            return False
+        finished = True
+    return finished
+
+
+def _acquire_writer_guard(root, task_id, ledger_root) -> dict:
+    """为 task_id 取得仓库根 root 的写者守卫（reserve 正常路径与幂等
+    路径共用）：acquire 冲突且持有者已结束（_holder_finished 的两账
+    本根清理条件）→ 清掉残留记录后再 acquire 一次；仍冲突原样返回，
+    调用方报 TASK_RESERVE_GUARD_CONFLICT。"""
+    outcome = writer_guard.acquire(root, task_id)
+    if outcome.get("ok"):
+        return outcome
+    holder = (outcome.get("conflict") or {}).get("task_id")
+    if _holder_finished(ledger_root, root, holder):
+        writer_guard.release(root, holder)
+        outcome = writer_guard.acquire(root, task_id)
+    return outcome
 
 
 def reserve(repo_root, task_id, batch) -> dict:
@@ -665,44 +701,53 @@ def reserve(repo_root, task_id, batch) -> dict:
       1. 读状态；终态拒绝；waiting_user（暂停 / 停泊）拒绝——暂停的
          任务不派发（先 wake <task> --resume 或授权追加修复轮回到
          active）；批次须存在；
-      2. 该批次已有 run → 拒绝；同一任务另一批次持有活预约 → 拒绝；
-         本批次已是 reserved 且无 run → 幂等路径：状态零变更，写者守
-         卫缺记录时由本任务补回（acquire 同任务幂等）；守卫被别的任
-         务持有 → 冲突拒绝（点名持有者）；
-      3. run 预算：冻结策略 policy.max_workflow_runs 非 None 且任务
+      2. 本批次已 reserved → 幂等路径（先于「已绑定 run」拒绝）：状
+         态零变更，写者守卫由本任务取得——缺记录补回（acquire 同任务
+         幂等），冲突且持有者已结束 → 清理后重取一次，仍冲突 → 冲突
+         拒绝（点名持有者）。带 run 的已预约批次也走这里：run 在途、
+         守卫记录丢失的形态（完成守卫的 missing-writer-reservation
+         指引「重跑 reserve 补回」）正是这条路径的用武之地；预约已释
+         放（released / none）却带 run 的批次到不了这里，照旧被第 3
+         步拒绝；
+      3. 该批次预约已释放（released / none）却带 run → 拒绝；同一任
+         务另一批次持有活预约 → 拒绝；
+      4. run 预算：冻结策略 policy.max_workflow_runs 非 None 且任务
          里 run 非 None 的批次数已达上限 → 不取预约，先把任务停泊进
          waiting_user（一次状态事务），再拒绝；
-      4. 锁外：prior = writer_guard.inspect(root)；acquire 冲突时，
+      5. 锁外：prior = writer_guard.inspect(root)；acquire 冲突时，
          持有者已终态、且没有在途批次、没有提交结果未知的批次 → 清
          掉残留记录后再 acquire 一次；仍冲突 → 拒绝（点名持有者
-         task_id）；
-      5. 锁内复核第 2 步的不变量，通过后置 reservation = "reserved"
+         task_id）——第 2 步与第 5 步共用 _acquire_writer_guard；
+      6. 锁内复核第 3 步的不变量，通过后置 reservation = "reserved"
          并把 submit 重置回 not_submitted（submit 恒描述「当前这次预
          约」的提交结果；该路径上的批次一定没有 run，不触碰「有 run
          必须 accepted」的状态校验）；
-      6. 补偿：第 5 步因复核失败或任何异常抛出，且本次是新取得守卫
+      7. 补偿：第 6 步因复核失败或任何异常抛出，且本次是新取得守卫
          （prior 不是本任务），先 writer_guard.release 再上抛——不留
          错误预约；
-      7. journal batch_reserved（payload：batch）。
+      8. journal batch_reserved（payload：batch）。
     """
     st = _load_task_state(repo_root, task_id)
     _ensure_not_terminal(st, "reserve")
     _ensure_not_waiting_user(st, task_id)
     number = _batch_arg_number(batch)
     record = _require_batch(st, task_id, number)
-    _ensure_reserve_invariants(record, task_id, number, st)
     root = state.resolve_repository_root(st, repo_root)
     if record.get("reservation") == "reserved":
-        # 幂等路径：批次已 reserved → 状态零变更；写者守卫缺记录时
-        # 由本任务补回（acquire 同任务幂等），被别的任务持有 → 冲突
-        # 拒绝（点名持有者），不改任何状态
-        outcome = writer_guard.acquire(root, task_id)
+        # 幂等路径（先于「已绑定 run」拒绝）：批次已 reserved → 状态
+        # 零变更；写者守卫由本任务取得——缺记录补回（acquire 同任务
+        # 幂等），冲突且持有者已结束 → 清理后重取一次，仍冲突 → 冲突
+        # 拒绝（点名持有者）。带 run 的已预约批次也走这里：run 在途、
+        # 守卫记录丢失时这正是唯一补救（完成守卫的指引「重跑 reserve
+        # 补回」），不改任何状态
+        outcome = _acquire_writer_guard(root, task_id, repo_root)
         if not outcome.get("ok"):
             conflict = outcome.get("conflict") or {}
             raise ValueError(
                 messages.TASK_RESERVE_GUARD_CONFLICT
                 % (conflict.get("task_id"), task_id, number))
         return st
+    _ensure_reserve_invariants(record, task_id, number, st)
     # run 预算（幂等路径之后追加）：冻结策略 max_workflow_runs 非
     # None 且任务里 run 非 None 的批次数已达上限 → 不取预约、不取写
     # 者守卫，先把任务停泊进 waiting_user（一次状态事务），再拒绝
@@ -720,15 +765,7 @@ def reserve(repo_root, task_id, batch) -> dict:
     prior = writer_guard.inspect(root)
     newly_acquired = not (
         isinstance(prior, dict) and prior.get("task_id") == task_id)
-    outcome = writer_guard.acquire(root, task_id)
-    if not outcome.get("ok"):
-        # 守卫残留的恢复规则：持有者已终态、且没有在途批次、没有提交
-        # 结果未知的批次 → 清掉残留记录后照常取得（持有者状态读不出
-        # 、未终态、仍有在途或未知提交 → 照常冲突拒绝，不猜）
-        holder = (outcome.get("conflict") or {}).get("task_id")
-        if _holder_finished(root, holder):
-            writer_guard.release(root, holder)
-            outcome = writer_guard.acquire(root, task_id)
+    outcome = _acquire_writer_guard(root, task_id, repo_root)
     if not outcome.get("ok"):
         conflict = outcome.get("conflict") or {}
         raise ValueError(
@@ -736,7 +773,7 @@ def reserve(repo_root, task_id, batch) -> dict:
             % (conflict.get("task_id"), task_id, number))
     try:
         def _mutate(current):
-            # 锁内复核第 2 步不变量（终态冻结、暂停不派发一并复核）
+            # 锁内复核第 3 步的不变量（终态冻结、暂停不派发一并复核）
             _ensure_not_terminal(current, "reserve")
             _ensure_not_waiting_user(current, task_id)
             fresh = _require_batch(current, task_id, number)

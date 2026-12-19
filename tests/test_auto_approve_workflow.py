@@ -113,9 +113,11 @@ class HookCase(unittest.TestCase):
     # —— 任务账本 fixture（自备最小装置：手写 state.json，零 git 依赖） ——
 
     @staticmethod
-    def reserved_batch(script, batch=1, reservation="reserved", run=None):
+    def reserved_batch(script, batch=1, reservation="reserved", run=None,
+                       submit="not_submitted"):
         """构造一条批次记录（恰九键，形状与 v3.2 合同一致）；run 可选附
-        run 事实 dict（在途批次口径用例），缺省 None，已有用例不受影响。"""
+        run 事实 dict（在途批次口径用例）、submit 可选覆写（未知提交
+        口径用例），缺省 not_submitted，已有用例不受影响。"""
         return {
             "batch": batch,
             "kind": "implement",
@@ -124,7 +126,7 @@ class HookCase(unittest.TestCase):
             "compiled_at": "2026-01-01T00:00:00Z",
             "depends_on_batches": [],
             "reservation": reservation,
-            "submit": "not_submitted",
+            "submit": submit,
             "run": run,
         }
 
@@ -727,6 +729,40 @@ class ConductorModeTest(HookCase):
                  "stop_reason": None})])
         self.assert_abstain(
             self.run_hook(self.event_path(script)), "script_not_reserved")
+
+    def test_unknown_submit_batch_script_abstains(self):
+        # reserved + submit == "unknown" + run None（提交结果未知——可能
+        # 正有一个未核实的 run 在写）→ 不算命中 → script_not_reserved
+        # （合同 2.9：未知提交按可能正在执行对待；修复前只看 run 在途，
+        # 未知提交且 run None 的批次仍被自动放行，两份 Worker 并发写同
+        # 一批文件）
+        self.prepare_trusted()
+        script = self.script_path(sub=("gen",))
+        self.write_ledger_task("task-a1b2c3", [self.reserved_batch(
+            script, batch=1, submit="unknown")])
+        self.assert_abstain(
+            self.run_hook(self.event_path(script)), "script_not_reserved")
+
+    def test_released_then_reserved_batch_allows(self):
+        # 未知提交的合法出口（核实到 run 就 launch 绑定；确认没有 run
+        # 就 reserve --release 复位 submit、重新 reserve）之后，同一脚
+        # 本再提交照旧放行——夹具按该顺序重写账本盘面：先 unknown
+        # （弃权），再释放复位后重新预约（reserved + not_submitted，
+        # 恢复命中）
+        self.prepare_trusted()
+        script = self.script_path(sub=("gen",))
+        self.write_ledger_task("task-a1b2c3", [self.reserved_batch(
+            script, batch=1, submit="unknown")])
+        self.assert_abstain(
+            self.run_hook(self.event_path(script)), "script_not_reserved")
+        # 确认没有 run：--release（submit 复位回 not_submitted）后重新
+        # reserve → 盘面回到 reserved + not_submitted
+        self.write_ledger_task(
+            "task-a1b2c3",
+            [self.reserved_batch(script, batch=1, submit="not_submitted")])
+        self.assert_allow(
+            self.run_hook(self.event_path(script)),
+            "conductor", "path", task_id="task-a1b2c3", batch=1)
 
     def test_terminal_run_batch_script_allows(self):
         # run 已终结（stopped）→ 照旧命中 → 放行（同一批次在前一个 run

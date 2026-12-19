@@ -1782,9 +1782,9 @@ class TestFinish(CliCase):
         self.assertEqual(p["status"], "cancelled")
 
     def test_finish_armed_timer_outputs_stop_on_cancel_and_fail(self):
-        # 计时器武装着收尾（FX-D）：wake 取自收尾之前的快照——armed
+        # 计时器武装着收尾：wake 取自收尾之前的快照——armed
         # → stop + 载体 id（主会话据此停掉后台计时器）；账本里
-        # wake_state 随终态清成 none（FX-A 第 2 项），carrier_id 保留
+        # wake_state 随终态清成 none，carrier_id 保留
         # 作历史
         blocks = self.owned_blocks_file()
         for outcome in ("cancel", "fail"):

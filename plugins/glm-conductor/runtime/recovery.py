@@ -142,7 +142,7 @@ ACTION_HINT_TEMPLATES = {
         "The task already ended (<status>): nothing to do.",
 }
 
-# await_submit 的三分叉基模板（<k> 占位），再加裁决分叉两个不带
+# await_submit 的分支模板（带 <k> 占位），再加裁决分叉两个不带
 # 占位的专模板（见下）；无 <k> 的裁决分叉直接渲染
 ACTION_HINT_AWAIT_SUBMIT_NO_BATCHES = (
     "No batch has been compiled yet: write the block specs, `compile` "
@@ -165,12 +165,22 @@ ACTION_HINT_AWAIT_SUBMIT_RETHINK = (
     "The previous verdict was rethink: go back to analysis and "
     "rewrite the block specs.")
 
-# 兜底分支（batches 在盘但全部已绑定 run、裁决也非 fix-first /
-# rethink 的病态形状）：仍指向最旧的未提交批次
-ACTION_HINT_AWAIT_SUBMIT_FALLBACK = (
-    "The compiled batch <k> is not submitted: submit its script with "
-    "CreateWorkflow and bind the run with `launch <task_id> <run_id> "
-    "--batch <k>`.")
+# 兜底分支按事实分两种（<k> 占位）：
+#   - 有批次既没有活预约（reservation != "reserved"）也没有 run →
+#     UNRESERVED：先取预约再提交（--release 会把 submit 复位，释放之
+#     后不先重新 reserve 就提交会弹卡并被 launch 拒绝）；
+#   - 全部批次都已带 run（病态形状）→ ALL_BOUND：登记 run 事实或编
+#     译新批次（批次号沿 _referenced_batch 取清单末项）
+ACTION_HINT_AWAIT_SUBMIT_UNRESERVED = (
+    "Batch <k> is neither reserved nor bound to a run: take the "
+    "reservation first with `reserve <task_id> --batch <k>`, then "
+    "submit its script with CreateWorkflow and bind the run with "
+    "`launch <task_id> <run_id> --batch <k>`.")
+
+ACTION_HINT_AWAIT_SUBMIT_ALL_BOUND = (
+    "Every compiled batch already carries a run: record the run facts "
+    "with `result <task_id> --batch <k> --run <run_id> --state <s> "
+    "--source <src>`, or `compile` a new batch.")
 
 # await_accept 的验收失败分叉（validation.status == "failed"）
 ACTION_HINT_AWAIT_ACCEPT_FAILED = (
@@ -484,7 +494,9 @@ def _await_submit_hint(entry):
     """await_submit 的提示分叉（返回 (模板, 批次号, None)）。
 
     分叉顺序（沿规格表）：无批次 → 已预约未提交 → fix-first →
-    rethink → 兜底（有批次但全部已绑定 run 的病态形状）。
+    rethink → 兜底按事实分两种：有批次既没有活预约也没有 run →
+    UNRESERVED（取清单里第一个这样的批次）；全部批次都已带 run（病
+    态形状）→ ALL_BOUND（批次号沿 _referenced_batch 取清单末项）。
     """
     batches = _entry_batches(entry)
     if not batches:
@@ -500,10 +512,11 @@ def _await_submit_hint(entry):
     if verdict == "rethink":
         return ACTION_HINT_AWAIT_SUBMIT_RETHINK, None, None
     for batch in batches:
-        if batch.get("run_id") is None:
-            return (ACTION_HINT_AWAIT_SUBMIT_FALLBACK,
+        if batch.get("reservation") != "reserved" \
+                and batch.get("run_id") is None:
+            return (ACTION_HINT_AWAIT_SUBMIT_UNRESERVED,
                     batch.get("batch"), None)
-    return (ACTION_HINT_AWAIT_SUBMIT_FALLBACK,
+    return (ACTION_HINT_AWAIT_SUBMIT_ALL_BOUND,
             _referenced_batch(entry, batches).get("batch"), None)
 
 

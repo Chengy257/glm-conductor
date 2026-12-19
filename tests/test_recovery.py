@@ -702,6 +702,40 @@ class TestRender(TempRepoCase):
         self.assertIn(
             "Hint: " + recovery.ACTION_HINT_AWAIT_SUBMIT_RETHINK, text)
 
+    def test_hint_await_submit_unreserved_fallback(self):
+        # 兜底分支一：有批次既没有活预约也没有 run（--release 之后、
+        # 重新预约之前的盘面）→ 先取预约再提交——释放之后不先重新
+        # reserve 就提交会弹卡并被 launch 拒绝（提示含 take the
+        # reservation first）
+        batches = [{"batch": 1, "kind": "implement",
+                    "reservation": "released", "submit": "not_submitted",
+                    "run_id": None, "state": None}]
+        text = render_entry(entry(recovery.NEXT_ACTION_AWAIT_SUBMIT,
+                                  batches=batches))
+        self.assertIn("take the reservation first", text)
+        self.assertIn(
+            "reserve " + HINT_TASK_ID + " --batch 1`, then", text)
+
+    def test_hint_await_submit_all_bound_fallback(self):
+        # 兜底分支二：全部批次都已带 run（病态形状）→ 登记 run 事实或
+        # 编译新批次（提示含 already carries a run；<k> 沿
+        # _referenced_batch 取清单末项 = 批 2）
+        batches = [
+            {"batch": 1, "kind": "implement", "reservation": "released",
+             "submit": "accepted", "run_id": "run-1",
+             "state": "completed"},
+            {"batch": 2, "kind": "implement", "reservation": "reserved",
+             "submit": "accepted", "run_id": "run-2",
+             "state": "completed"},
+        ]
+        text = render_entry(entry(recovery.NEXT_ACTION_AWAIT_SUBMIT,
+                                  batches=batches))
+        self.assertIn("already carries a run", text)
+        self.assertIn(
+            "result " + HINT_TASK_ID
+            + " --batch 2 --run <run_id> --state <s> --source <src>",
+            text)
+
     def test_hint_verify_submit(self):
         # <k> 取 submit == "unknown" 的批次号；命令文本逐字锚定
         batches = [{"batch": 1, "kind": "implement",

@@ -290,9 +290,11 @@ def _reserved_hit(root, real):
       hit          = (task_id, batch_number) 或 None——active 桶任务中
                      status 为 waiting_user 的整个跳过（暂停或停泊的任
                      务不派发，残留预约同样不放行）；任一批次
-                     reservation == "reserved" 且 run 不在途（没有 run
-                     或 run.state 已终结）且 realpath(script) 归一后与
-                     real 相同即命中；多个命中取批次号最小的；
+                     reservation == "reserved"、submit != "unknown"
+                     （提交结果未知 → 按可能正在执行对待，不放行）且
+                     run 不在途（没有 run 或 run.state 已终结）且
+                     realpath(script) 归一后与 real 相同即命中；多个
+                     命中取批次号最小的；
       error        = 读取 active 任务状态时捕获的异常或 None；
       corrupt_ids  = discovery["corrupt"] 桶中的损坏任务 id 列表。
     """
@@ -315,6 +317,12 @@ def _reserved_hit(root, real):
             if not isinstance(batch, dict):
                 continue
             if batch.get("reservation") != "reserved":
+                continue
+            if batch.get("submit") == "unknown":
+                # 提交结果未知（合同 2.9：按可能正在执行对待）——可能
+                # 正有一个未核实的 run 在写同一批文件，再放行同一脚本
+                # 会并发出两份 Worker；核实到 run 就 launch 绑定、确认
+                # 没有 run 就 --release 复位后重新 reserve，不经这里
                 continue
             run = batch.get("run")
             if isinstance(run, dict) \

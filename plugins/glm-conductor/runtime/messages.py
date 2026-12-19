@@ -406,8 +406,9 @@ TASK_BATCH_MISSING = "task %s has no batch %d"
 
 TASK_RESERVE_ALREADY_BOUND = (
     "reserve: batch %d of task %s already has a bound run "
-    "(run_id=%s); nothing may reserve a batch whose run is "
-    "already bound")
+    "(run_id=%s); a batch whose reservation was released cannot be "
+    "reserved again; an already reserved batch with a bound run only "
+    "restores the repository writer guard")
 TASK_BATCH_LIVE_RESERVATION = (
     "reserve: batch %d of task %s cannot reserve while batch %d "
     "holds the live reservation; release it first (at most one "

@@ -37,6 +37,7 @@
 仅 Python 3 标准库（unittest + tempfile），零第三方依赖。
 """
 
+import json
 import os
 import shutil
 import stat
@@ -179,6 +180,23 @@ class GitTaskCase(TempRepoCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(payload)
         return path
+
+    def patch_batch_field(self, field, value, task_id="t-main", number=1):
+        """绕过写入口直改盘上 state.json 某批次的单个字段（构造正门产生
+        不出来的盘面形状用——released + run 只能这样构造；改前必须已有
+        该批次，否则断言失败）。"""
+        path = state.state_path(self.repo, task_id)
+        with open(str(path), "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        changed = False
+        for batch in payload.get("batches") or []:
+            if batch.get("batch") == number:
+                batch[field] = value
+                changed = True
+        self.assertTrue(
+            changed, "patch_batch_field: no batch %s" % number)
+        with open(str(path), "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
 
     def journal_names(self, task_id="t-main"):
         """任务 journal 全部事件名的有序清单。"""
@@ -575,11 +593,19 @@ class TestReserve(GitTaskCase):
         self.assertEqual(self.journal_names().count("batch_reserved"), 1)
 
     def test_reserve_already_bound_rejected(self):
+        """预约已释放（released）却带 run 的批次仍被拒绝——这条拒绝只
+        落在该形状上（正门产生不出来，直改盘面构造）；已预约批次带 run
+        走幂等路径补守卫，不再被这条拒绝拦截（另见
+        test_reserve_bound_run_restores_missing_guard）。"""
         self.start()
         self.run_batch(run_id="run-1", run_state="completed")
+        self.patch_batch_field("reservation", "released")
+        before = self.state_bytes("t-main")
         with self.assertRaises(ValueError) as cm:
             task.reserve(self.repo, "t-main", 1)
         self.assertIn("already has a bound run", str(cm.exception))
+        self.assertIn("reservation was released", str(cm.exception))
+        self.assertEqual(self.state_bytes("t-main"), before)
 
     def test_reserve_live_reservation_conflict(self):
         self.start()
@@ -838,6 +864,54 @@ class TestReserve(GitTaskCase):
                          guard_before)
         writer_guard.release(self.canonical(), "t-other")
 
+    def test_reserve_bound_run_restores_missing_guard(self):
+        """已预约批次带 run（run 在途）且守卫记录丢失 → reserve 走幂等
+        路径补回守卫：状态逐字节不变、守卫持有者回到本任务。"""
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        task.bind_run(self.repo, "t-main", 1, "run-1")
+        self.assertEqual(
+            state.load_state(self.repo, "t-main")["batches"][0]["run"]
+            ["state"], "running")
+        record_path = writer_guard.record_path(self.repo)
+        self.assertTrue(os.path.isfile(record_path))
+        os.remove(record_path)
+        self.assertIsNone(writer_guard.inspect(self.canonical()))
+        before = self.state_bytes("t-main")
+        st = task.reserve(self.repo, "t-main", 1)
+        # 状态零变更（幂等，逐字节）；守卫记录回来且持有者是本任务
+        self.assertEqual(self.state_bytes("t-main"), before)
+        self.assertEqual(st["batches"][0]["reservation"], "reserved")
+        self.assertIsNotNone(st["batches"][0]["run"])
+        holder = writer_guard.inspect(self.canonical())
+        self.assertEqual(holder["task_id"], "t-main")
+
+    def test_reserve_bound_run_guard_conflict_finished_holder_cleared(self):
+        """已预约批次带 run 且守卫被已结束任务持有 → 幂等路径与正常路
+        径共用 _acquire_writer_guard 的清理规则：清理后由本任务取得，
+        状态逐字节不变。"""
+        self.start("t-a")
+        self.make_batch(task_id="t-a")
+        task.reserve(self.repo, "t-a", 1)
+        task.fail(self.repo, "t-a")
+        # 模拟 journal 写失败留下的残留：终态任务仍持有守卫
+        writer_guard.acquire(self.canonical(), "t-a")
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        task.bind_run(self.repo, "t-main", 1, "run-1")
+        # 夹具：守卫记录被终态的 t-a 持有（t-main 已取过一次守卫，释放
+        # 后转给 t-a 构造冲突）
+        writer_guard.release(self.canonical(), "t-main")
+        writer_guard.acquire(self.canonical(), "t-a")
+        before = self.state_bytes("t-main")
+        task.reserve(self.repo, "t-main", 1)
+        # 清理规则生效：t-a 的残留记录被清、守卫回到 t-main
+        self.assertEqual(self.state_bytes("t-main"), before)
+        self.assertEqual(writer_guard.inspect(self.canonical())
+                         ["task_id"], "t-main")
+
     def test_reserve_clears_finished_holder_guard(self):
         """已终态持有者的守卫残留恢复规则（规格 3.7）：任务 A 已
         failed 但守卫仍被它持有（夹具：fail 之后重建记录）→ 任务 B
@@ -877,8 +951,8 @@ class TestReserve(GitTaskCase):
                          guard_before)
 
     def test_reserve_conflict_with_missing_holder(self):
-        """持有者任务目录不存在（状态读不出）→ 不猜，照常冲突拒绝，
-        守卫记录原样。"""
+        """持有者任务目录不存在（状态两个账本根都读不出）→ 不猜，照常
+        冲突拒绝，守卫记录原样。"""
         self.start("t-b")
         self.make_batch(task_id="t-b")
         writer_guard.acquire(self.canonical(), "t-ghost")
@@ -886,6 +960,93 @@ class TestReserve(GitTaskCase):
         with self.assertRaises(ValueError) as cm:
             task.reserve(self.repo, "t-b", 1)
         self.assertIn("held by task t-ghost", str(cm.exception))
+        self.assertEqual(writer_guard.inspect(self.canonical()),
+                         guard_before)
+
+    def test_reserve_clears_finished_holder_ledger_in_subdir(self):
+        """守卫残留的自动清理要找对账本（工作区是 Git 仓库的子目录）：
+        持有者 t-a 的账本在子目录 ws/ 的 .glm-conductor/tasks/ 下且已终
+        态，仓库根的守卫记录被它持有 → 在子目录里 reserve 成功（清理
+        先在调用方的账本根找到持有者账本）。清理只看仓库根时这条路径
+        照常冲突拒绝，与「下一次 reserve 自动清理」的承诺不符。"""
+        ws = os.path.join(self.repo, "ws")
+        os.makedirs(ws)
+        options = {"policy": valid_policy(), "roles": valid_roles(),
+                   "resume": None}
+        task.start_task(ws, "t-a", "子目录账本持有者", [], options)
+        task.record_batch(ws, "t-a", [self.node("b1")],
+                          self.script_for("t-a", 1))
+        task.reserve(ws, "t-a", 1)
+        self.assertEqual(writer_guard.inspect(self.canonical())
+                         ["task_id"], "t-a")
+        task.fail(ws, "t-a")
+        # 模拟 journal 写失败留下的残留：终态任务仍持有守卫
+        writer_guard.acquire(self.canonical(), "t-a")
+        # 新任务同样在子目录账本根下 reserve：清理找到 t-a 的子目录账本
+        task.start_task(ws, "t-b", "子目录账本新任务", [], options)
+        task.record_batch(ws, "t-b", [self.node("b1")],
+                          self.script_for("t-b", 1))
+        st = task.reserve(ws, "t-b", 1)
+        self.assertEqual(st["batches"][0]["reservation"], "reserved")
+        self.assertEqual(
+            writer_guard.inspect(self.canonical())["task_id"], "t-b")
+
+    def test_reserve_guard_veto_unfinished_same_name_holder(self):
+        """清理的一票否决（同名任务）：仓库根账本里另有一个已终态的同
+        名 t-a，但调用方账本根（子目录 ws）下的同名 t-a 读出且未结束
+        （active）→ 一票否决，不清理：t-b reserve 冲突拒绝，守卫记录
+        仍属 t-a。"""
+        self.start("t-a")
+        self.make_batch(task_id="t-a")
+        task.reserve(self.repo, "t-a", 1)
+        task.fail(self.repo, "t-a")
+        ws = os.path.join(self.repo, "ws")
+        os.makedirs(ws)
+        options = {"policy": valid_policy(), "roles": valid_roles(),
+                   "resume": None}
+        # 子目录账本根下的同名 t-a：reserve 取得守卫，任务保持 active
+        task.start_task(ws, "t-a", "子目录同名持有者", [], options)
+        task.record_batch(ws, "t-a", [self.node("b1")],
+                          self.script_for("t-a", 1))
+        task.reserve(ws, "t-a", 1)
+        self.assertEqual(writer_guard.inspect(self.canonical())
+                         ["task_id"], "t-a")
+        task.start_task(ws, "t-b", "子目录新任务", [], options)
+        task.record_batch(ws, "t-b", [self.node("b1")],
+                          self.script_for("t-b", 1))
+        guard_before = writer_guard.inspect(self.canonical())
+        with self.assertRaises(ValueError) as cm:
+            task.reserve(ws, "t-b", 1)
+        self.assertIn("held by task t-a", str(cm.exception))
+        self.assertEqual(writer_guard.inspect(self.canonical()),
+                         guard_before)
+
+    def test_reserve_guard_veto_corrupt_holder_ledger(self):
+        """清理的一票否决（账本损坏）：调用方账本根（子目录 ws）下的
+        t-a 的 state.json 被写成损坏的 JSON → 读取抛异常即否决，不
+        清理（仓库根账本里另有已终态的同名 t-a 也不能救）：t-b
+        reserve 冲突拒绝，守卫记录原样。"""
+        self.start("t-a")
+        self.make_batch(task_id="t-a")
+        task.reserve(self.repo, "t-a", 1)
+        task.fail(self.repo, "t-a")
+        ws = os.path.join(self.repo, "ws")
+        os.makedirs(ws)
+        options = {"policy": valid_policy(), "roles": valid_roles(),
+                   "resume": None}
+        task.start_task(ws, "t-a", "子目录同名持有者", [], options)
+        task.record_batch(ws, "t-a", [self.node("b1")],
+                          self.script_for("t-a", 1))
+        task.reserve(ws, "t-a", 1)
+        # 直接落盘损坏的 state.json（绕过全部写入口）
+        state.state_path(ws, "t-a").write_bytes(b"{ not json")
+        task.start_task(ws, "t-b", "子目录新任务", [], options)
+        task.record_batch(ws, "t-b", [self.node("b1")],
+                          self.script_for("t-b", 1))
+        guard_before = writer_guard.inspect(self.canonical())
+        with self.assertRaises(ValueError) as cm:
+            task.reserve(ws, "t-b", 1)
+        self.assertIn("held by task t-a", str(cm.exception))
         self.assertEqual(writer_guard.inspect(self.canonical()),
                          guard_before)
 
