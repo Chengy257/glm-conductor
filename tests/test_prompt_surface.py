@@ -419,6 +419,10 @@ class ContinuitySurfaceTest(unittest.TestCase):
          "Once the reviewer runs again, record"),
         ("pre-task line names the task after take-over",
          "Its output names a `task_id` when `start` had taken that timer over"),
+        ("patrol during the review checks the reviewer",
+         "when the reviewer's completion or failure notice has arrived"),
+        ("task timer after a pre-task listing",
+         "a task without a timer gets its own"),
     )
     RUNBOOK_ANCHORS = (
         ("armed verifies the process", "`verify_carrier`"),
@@ -445,6 +449,24 @@ class ContinuitySurfaceTest(unittest.TestCase):
         ("review_verify row records the dispatch again",
          "Once the reviewer runs again, record"),
         ("waiting_user row has no timer", "No timer is armed here"),
+        ("wake-turn intro runs the line verbatim",
+         "run it verbatim - it books the wake, answers `resume` or `patrol`"),
+        ("review_pending row checks the reviewer",
+         "A reviewer whose completion or failure notice has arrived is no longer in flight"),
+        ("enforced bullet states the probe budget",
+         "on a repository where the git observation is slow it judges by the ledger alone"),
+        ("restart hold states the condition",
+         "while a timer can still be planned; when the plan answers `none` the turn ends instead"),
+        ("await_accept row names both cases",
+         "Woken without a wake line: `<cli> wake <task> --resume`, continue at [4]. The task timer's wake line: run it verbatim - it already counted - and continue at [4]"),
+        ("await_review row names both cases",
+         "The task timer's wake line: run it verbatim - it already counted - and continue at [5]"),
+        ("review_verify row names both cases",
+         "Woken without a wake line: `<cli> wake <task> --resume` first. Either way:"),
+        ("a finished task's timer line is refused",
+         "its line is refused - the task is finished - so reply with one line"),
+        ("pre-task listing gives a task its own timer",
+         "a task without a timer gets its own (`<cli> wake <task>` gives it as `rearm`)"),
     )
 
     def test_skill_md_has_continuity_anchors(self):

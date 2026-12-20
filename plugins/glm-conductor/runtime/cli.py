@@ -1811,8 +1811,9 @@ def _cmd_wake(args):
     不带载体同口径——只有给主会话派活时才计数，否则 patrol 不记账；
     waiting_user 的「继续」不消耗自动预算；active 的 auto 任务预算用
     完时停泊进 waiting_user 并给出停计时器的 stop 指令）/
-    武装回执登记（--armed + --wake-at；auto 模式的任务登记前核实载体
-    进程）。另有任务前计时器三形态（wake --pre-task，无 <task_id>）：
+    武装回执登记（--armed + --wake-at；auto 模式、且不在等用户也未终
+    结的任务登记前核实载体进程）。另有任务前计时器三形态（wake
+    --pre-task，无 <task_id>）：
     plan（单独给出）/ register（--armed + --wake-at）/ fired（
     --carrier；载体已被某未完成任务收编时按该任务的 wake <task_id>
     --resume --carrier <id> 应答，输出多带 line: "pre_task" 键）。
@@ -1922,19 +1923,25 @@ def _cmd_wake(args):
         raise ValueError(messages.CLI_WAKE_FLAGS_EXCLUSIVE)
 
     # 形态 4：--armed <carrier_id> --wake-at <iso>（武装回执登记）：
-    # 先看任务（缺任务 / 手动模式报自己的错，探针先不发起），auto 模
-    # 式才核实载体进程真的在跑（verify_carrier 开启时；absent → 拒绝
-    # 登记，先照 wake 计划的 command 把后台命令跑起来）
+    # 先看任务（缺任务 / 手动模式 / 等用户 / 终态报自己的错，探针先不
+    # 发起），auto 模式、且不在等用户也未终结的任务才核实载体进程真的
+    # 在跑（verify_carrier 开启时；absent → 拒绝登记，先照 wake 计划的
+    # command 把后台命令跑起来）
     if armed is not None:
         st = state.load_state(repo, task_id)
         if st is None:
             raise ValueError(messages.CLI_TASK_MISSING % (task_id, repo))
         block_pre = st.get("resume") if isinstance(st.get("resume"), dict) \
             else {}
-        # 只有 auto 模式的任务登记计时器：手动模式 / 等用户的任务直接交给
-        # task.arm_wake 报它自己的原因，不先发起进程探针
+        # 只有 auto 模式、且不在等用户也未终结的任务登记计时器：手动模式 /
+        # 等用户 / 终态的任务直接交给 task.arm_wake 报它自己的原因，不先发
+        # 起进程探针（等用户期间计时器已被 --wait 清掉；终态不再登记）
+        status_pre = st.get("status")
         liveness = (_verify_carrier(repo, armed)
-                    if block_pre.get("mode") == "auto" else None)
+                    if block_pre.get("mode") == "auto"
+                    and status_pre != "waiting_user"
+                    and status_pre not in state.TERMINAL_STATUSES
+                    else None)
         st = task.arm_wake(repo, task_id, armed, wake_at)
         _emit({"task_id": task_id, "resume": st.get("resume"),
                "liveness": liveness})
@@ -1980,9 +1987,10 @@ def _cmd_wake(args):
         if carrier is not None:
             # 带载体：唤醒到点时任务的下一步动作决定计数档（WORK_
             # ACTIONS 派活动作 → resume 计数）或巡视档（其余 → patrol
-            # 零消耗）；一致性校验与计数一并落账（waiting_user 转
-            # active 由领域层的事务内完成）；随后的 rearm 与输出取
-            # 提交后的 resume 块
+            # 零消耗）；一致性校验与计数一并落账；随后的 rearm 与输出
+            # 取提交后的 resume 块。等用户的任务没有已武装的载体
+            # （--wait 已清掉），带旧载体 id 到点会被判为载体过期而拒
+            # 绝——record_wake_fired 不做任何状态迁移
             counted = recovery.next_action(st) in continuity.WORK_ACTIONS
             st = task.record_wake_fired(repo, task_id, carrier,
                                         counted=counted)

@@ -117,8 +117,9 @@ evaluate_completion(repo_root, task_id) 契约：
 依赖：
     仅 Python 3 标准库 + runtime.completion（判定本体单源）+
     runtime.delivery（main 的预算与观测共享注册面）+ runtime.continuity
-    （main 的进程探针截止期注册面；探针余量不足保留量时自动跳过；预
-    算与共享的单一实现在 delivery，ownership 原名再导出仅供旧消费者）。
+    （main 的进程探针截止期注册面；探针连自身超时加保留量放不进剩余
+    预算时自动跳过；预算与共享的单一实现在 delivery，ownership 原名
+    再导出仅供旧消费者）。
     runtime 不
     在模块顶层导入：evaluate_completion / _run_guard / main 各自在函
     数内 import，导入失败被 __main__ 的 fail-open 外壳兜住（stderr 一
@@ -320,9 +321,9 @@ def main():
     的单行 JSON 外不向 stdout 写任何内容，一切提示只走 stderr。
     守卫启动（main 进入）即建共享单调截止期（模块 docstring「守卫总
     预算」）并只经 runtime.delivery 注册 git 截止期、经
-    runtime.continuity 注册进程探针截止期（同一时刻值——探针余量不足
-    保留量时自动跳过，绝不击穿钩子预算），同回合开启观测共享；finally
-    恒注销，进程内不残留全局状态。
+    runtime.continuity 注册进程探针截止期（同一时刻值——探针连自身超时加
+    保留量放不进剩余预算时自动跳过，绝不击穿钩子预算），同回合开启
+    观测共享；finally 恒注销，进程内不残留全局状态。
     """
     deadline = time.monotonic() + _git_observation_budget_seconds()
     # runtime 模块在函数内 import（模块顶层不导入 runtime）：其上的
@@ -330,8 +331,9 @@ def main():
     # 壳捕获（stderr 一行 ENFORCEMENT DEGRADED 后 exit 0）
     from runtime import continuity, delivery
     delivery.set_git_deadline(deadline)
-    # 进程探针共享同一单调截止期（探针余量不足 1 秒保留量时自动跳过，
-    # 绝不击穿钩子总预算；runtime.continuity.set_probe_deadline）
+    # 进程探针共享同一单调截止期（探针连自身超时加 1 秒保留量放不进剩余
+    # 预算时自动跳过、只看账本，绝不击穿钩子总预算；
+    # runtime.continuity.set_probe_deadline）
     continuity.set_probe_deadline(deadline)
     delivery.begin_status_sharing()
     try:

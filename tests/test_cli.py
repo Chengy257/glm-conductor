@@ -3185,6 +3185,48 @@ class TestContinuityGate(CliCase):
         self.assertIn("set verify_carrier to false",
                       messages.TASK_ARM_CARRIER_NOT_RUNNING)
 
+    def test_wake_armed_waiting_task_skips_probe(self):
+        # 27) --armed 对等用户的任务不发起探针：--wait 置 waiting_user 后
+        #     登记 → 直接交给 task.arm_wake 报等用户的原因（退出码 2），
+        #     探针未发起（等用户期间计时器已被清掉，探针只会白跑）
+        self.real_gate()
+        probe_mock = self.probe(self.RUNNING)
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--wait", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        code, p = self.run_cli("wake", "t-1", "--armed", "bg-x",
+                               "--wake-at", EXPECTED_WAKE_AT,
+                               "--repo", self.repo)
+        self.assertEqual(code, 2, p)
+        self.assertEqual(p["error"], messages.TASK_ARM_WAITING_USER % "t-1")
+        probe_mock.assert_not_called()
+
+    def test_wake_armed_terminal_task_skips_probe(self):
+        # 28) --armed 对终态任务不发起探针：finish cancel 收尾任务（无
+        #     在途批次 → 直接进 cancelled）后登记 → 直接交给
+        #     task.arm_wake 报终态冻结的原因（退出码 2），探针未发起
+        #     （终态不再登记，探针只会白跑）
+        self.real_gate()
+        probe_mock = self.probe(self.RUNNING)
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        code, p = self.run_cli("finish", "t-1", "cancel", "--repo",
+                               self.repo)
+        self.assertEqual(code, 0, p)
+        code, p = self.run_cli("wake", "t-1", "--armed", "bg-x",
+                               "--wake-at", EXPECTED_WAKE_AT,
+                               "--repo", self.repo)
+        self.assertEqual(code, 2, p)
+        st = state.load_state(self.repo, "t-1")
+        self.assertEqual(
+            p["error"],
+            messages.TASK_TERMINAL_FROZEN
+            % ("arm_wake", "t-1", st.get("status")))
+        probe_mock.assert_not_called()
+
 
 class TestConfig(CliCase):
 

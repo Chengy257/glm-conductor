@@ -372,6 +372,10 @@ class ContinuityDocsTest(unittest.TestCase):
         self.assertIn(
             "the turn is held: work outstanding and no resume timer armed",
             text)
+        self.assertIn("a task without a timer gets its own", text)
+        self.assertIn(
+            "holds the turn until a new timer is armed, while a timer can "
+            "still be planned", text)
 
     def test_architecture_states_the_enforcement(self):
         text = (REPO_ROOT / "docs" / "architecture.md").read_text(
@@ -380,7 +384,10 @@ class ContinuityDocsTest(unittest.TestCase):
                        "closed vocabulary of thirteen events",
                        "dispatches nothing and ends no turn",
                        "not exercised on a live host",
-                       "takes that timer over; from then on the same line"):
+                       "takes that timer over; from then on the same line",
+                       "A manual task asks none of this",
+                       "judges by the ledger",
+                       "while a timer can still be planned"):
             with self.subTest(anchor=anchor):
                 self.assertIn(anchor, text)
 
