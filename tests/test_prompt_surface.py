@@ -423,6 +423,10 @@ class ContinuitySurfaceTest(unittest.TestCase):
          "when the reviewer's completion or failure notice has arrived"),
         ("task timer after a pre-task listing",
          "a task without a timer gets its own"),
+        ("resume once per wake on an active task",
+         "`wake <task_id> --resume` on an active task counts like a wake: run it once per wake, not twice."),
+        ("budget exhausted is told, not re-parked after a continue",
+         "A continue they ask for then brings it back with no timer - the work goes on without one; do not park it again."),
     )
     RUNBOOK_ANCHORS = (
         ("armed verifies the process", "`verify_carrier`"),
@@ -458,15 +462,21 @@ class ContinuitySurfaceTest(unittest.TestCase):
         ("restart hold states the condition",
          "while a timer can still be planned; when the plan answers `none` the turn ends instead"),
         ("await_accept row names both cases",
-         "Woken without a wake line: `<cli> wake <task> --resume`, continue at [4]. The task timer's wake line: run it verbatim - it already counted - and continue at [4]"),
+         "Not yet resumed - woken without a wake line, or after a restart: `<cli> wake <task> --resume` once, then continue at [4]. The task timer's wake line: run it verbatim - it already counted; arm its `rearm` - and continue at [4]"),
         ("await_review row names both cases",
-         "The task timer's wake line: run it verbatim - it already counted - and continue at [5]"),
+         "Not yet resumed - woken without a wake line, or after a restart: `<cli> wake <task> --resume` once, then continue at [5]. The task timer's wake line: run it verbatim - it already counted; arm its `rearm` - and continue at [5]"),
         ("review_verify row names both cases",
-         "Woken without a wake line: `<cli> wake <task> --resume` first. Either way:"),
+         "Not yet resumed - woken without a wake line, or after a restart: `<cli> wake <task> --resume` once. The task timer's wake line: run it verbatim - it already counted; arm its `rearm`. Either way:"),
         ("a finished task's timer line is refused",
          "its line is refused - the task is finished - so reply with one line"),
         ("pre-task listing gives a task its own timer",
          "a task without a timer gets its own (`<cli> wake <task>` gives it as `rearm`)"),
+        ("a resumed task does not resume again",
+         "a task that was already resumed - by a wake line, or by a continue - does not run `--resume` again: on an automatic-resume task a repeat counts a resume when the next action hands the main session work, or parks the task once the budget is spent."),
+        ("restart paragraph resumes once",
+         "run `wake <task_id> --resume` once (it is the continue the wake-turn row for its `next_action` names - do not run it again)"),
+        ("budget bullet says what a continue counts",
+         "A continue that brings a task back from `waiting_user` never counts; `<cli> wake <task_id> --resume` on an active task counts like a wake, so run it once per wake."),
     )
 
     def test_skill_md_has_continuity_anchors(self):

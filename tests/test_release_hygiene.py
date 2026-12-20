@@ -377,6 +377,58 @@ class ContinuityDocsTest(unittest.TestCase):
             "holds the turn until a new timer is armed, while a timer can "
             "still be planned", text)
 
+        self.assertIn(
+            "once the reviewer's completion or failure notice has arrived", text)
+
+    def test_readmes_state_what_a_continue_counts(self):
+        # 「手动继续不计」只对等待中的任务成立：进行中的任务跑不带载体的
+        # --resume 会像唤醒一样计数——两份 README 的配置行都按这个口径写
+        self.assertIn(
+            "a resume counts only when it hands the main session work; a "
+            "continue that brings a waiting task back never does",
+            (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertIn(
+            "只有给主会话派了活的续跑才计一次；把等待中的任务续起来不计",
+            (REPO_ROOT / "README.zh-CN.md").read_text(encoding="utf-8"))
+        # 命令表的 wake 行与特性条目按同一个规则写：给主会话派了活才计数——
+        # 任务计时器的唤醒行，或对进行中的任务不带载体的 --resume
+        for anchor in ("a resume counts only when it hands the main session work",
+                       "the task's timer's wake line, or `--resume` without "
+                       "`--carrier` on an active task",
+                       "only the timer the task armed can book a wake",
+                       "a wake counts as a resume only when it hands the "
+                       "main session work"):
+            with self.subTest(anchor=anchor):
+                self.assertIn(
+                    anchor,
+                    (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
+        for anchor in ("只有给主会话派了活的续跑才计一次",
+                       "只有任务自己武装的计时器才能记一次唤醒",
+                       "唤醒只有真的给主会话派了活才算一次续跑",
+                       "任务计时器的唤醒行，或对进行中的任务不带 "
+                       "`--carrier` 的 `--resume`"):
+            with self.subTest(anchor=anchor):
+                self.assertIn(
+                    anchor,
+                    (REPO_ROOT / "README.zh-CN.md").read_text(
+                        encoding="utf-8"))
+        # 被终审否掉的旧说法不许回来：续跑不再只认任务武装的载体
+        for retired in ("a resume counts only when the carrier the task armed",
+                        "only the timer the task armed counts, and only a wake",
+                        "only a wake that hands the main session work counts;"):
+            with self.subTest(retired=retired):
+                self.assertNotIn(
+                    retired,
+                    (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
+        for retired in ("只有任务武装的载体唤醒时",
+                        "只有任务自己武装的计时器才计入",
+                        "只有唤醒给主会话派了活才计一次"):
+            with self.subTest(retired=retired):
+                self.assertNotIn(
+                    retired,
+                    (REPO_ROOT / "README.zh-CN.md").read_text(
+                        encoding="utf-8"))
+
     def test_architecture_states_the_enforcement(self):
         text = (REPO_ROOT / "docs" / "architecture.md").read_text(
             encoding="utf-8")
@@ -387,7 +439,8 @@ class ContinuityDocsTest(unittest.TestCase):
                        "takes that timer over; from then on the same line",
                        "A manual task asks none of this",
                        "judges by the ledger",
-                       "while a timer can still be planned"):
+                       "while a timer can still be planned",
+                       "`record_wake_resumed`"):
             with self.subTest(anchor=anchor):
                 self.assertIn(anchor, text)
 
