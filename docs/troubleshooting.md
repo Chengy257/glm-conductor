@@ -44,6 +44,20 @@ The hook could not evaluate: not a git repository, a git failure, a configuratio
 | blocks came back `partial` or `blocked`, or `gate_failures` is not empty | The spec was not sufficient | Read the report card, refine the specs, reserve and submit a new workflow |
 | blocks came back `skipped_dependency` | Their upstream did not finish `complete` with the gate passed | Fix the upstream block first; the dependency runs again once its upstream lands properly |
 
+## The reply asks for a message that starts with `/workflow`
+
+The session has no workflow tools - `CreateWorkflow` is neither in the tool list nor among the tools a tool search can load. A ZCode host may keep its workflow tools out of a session until the user asks for a workflow: the `onDemand` value of the host's `dynamicWorkflowMode`. Only a user message that starts with `/workflow` makes the host register them; nothing the plugin runs can do it for you. The plugin therefore stops before it analyzes anything and hands you one line:
+
+```text
+/workflow /glm-conductor <your request>
+```
+
+Send it as it is. The host registers the tools before the main session reads the message - read in the host's 4.2.1 code. Seen in a live Source Server session: the session without the tools, the host's note, and a plugin reply that asked for a message starting with `/workflow`. Whether the main session then takes the request into `/glm-conductor` as usual has not been verified in a live session: the text the host writes for that message asks for a hand-written workflow, and this plugin's rule to the contrary is in play only when its skill is already loaded. If the reply starts designing a workflow of its own instead, interrupt it and send `/glm-conductor <your request>` again as a plain message (the tools are registered by then); or send `/glm-conductor continue` when the plugin had already started a task for that request, which sits parked in `waiting_user` meanwhile and comes back at no resume budget (`conductor wake <task> --resume`).
+
+To skip the extra line, the host's `dynamicWorkflowMode` has to be `alwaysOn`. A ZCode Source Server - the remote end of a WSL or SSH workspace - reads that key from its **own** `~/.zcode/v2/setting.json`, not from the desktop's settings: add `"dynamicWorkflowMode": "alwaysOn"` there and restart that server so it reads the file again; sessions created afterwards start with the tools. This workaround was read from the host's code and has not been exercised on a live host. The plugin never changes a host setting.
+
+When the reply says workflows are disabled for the host instead, the same key is `disabled` there: nothing can be dispatched until it is changed.
+
 ## The session was cut by a quota stop
 
 - A resume timer was armed: the background command exits shortly after the reset and wakes the session with a line starting `[glm-conductor wake]`. The line is a full command — run it verbatim; it carries `--resume` and the carrier id. A resume counts only when the carrier id matches the one the task armed, so a stale timer from a previous arming or a duplicate completion notification is not billed.

@@ -1,6 +1,6 @@
 ---
 name: conductor
-description: GLM Conductor v3.2. /glm-conductor is the only entry - hand it a goal or a spec path, or ask for status, continue, pause, cancel, handoff, config or help. The main session analyzes, decides, records facts and accepts; Flash workflows implement.
+description: GLM Conductor v3.2. /glm-conductor is the only entry - hand it a goal or a spec path, or ask for status, continue, pause, cancel, handoff, config or help; a request sent after the host's /workflow is the same entry. The main session analyzes, decides, records facts and accepts; Flash workflows implement.
 ---
 
 # GLM Conductor
@@ -52,7 +52,7 @@ ZCode owns execution (workflow runs, subagent lifecycle, scheduling); Conductor 
 | change config (incl. role models) | `<cli> config get|set` (project file, or `--user` for the user-level file); role models take effect only through host-proven abilities - report requested and effective exactly as the task card / `<cli> status` show them; never modify host-global settings |
 | help | List the real usage, configuration and diagnostics concisely; start nothing |
 
-Three routing rules: with several candidate tasks and no unique resolution, ask once which task and never switch implicitly; "start another task" - check the reservation and worktree policy first, never default to concurrent writes; enter this flow only when the user explicitly invokes it, when continuing inside a task, or on an explicit request to use this plugin. Auto-resume notices count only from real carrier/run facts; ordinary text is never a system resume.
+Four routing rules: with several candidate tasks and no unique resolution, ask once which task and never switch implicitly; "start another task" - check the reservation and worktree policy first, never default to concurrent writes; enter this flow only when the user explicitly invokes it, when continuing inside a task, or on an explicit request to use this plugin. Auto-resume notices count only from real carrier/run facts; ordinary text is never a system resume. A turn that opens with `Run custom command /workflow.` is the host's built-in `/workflow` command: what follows `design and launch a dynamic workflow for this request:` is a `/glm-conductor` request written after `/workflow`, so route it exactly as the row it matches - the loop is the workflow that command asks for and `compile` writes its script; never hand-write one.
 
 ## Reporting
 
@@ -61,6 +61,15 @@ Report to the user in their language: necessary progress, real results, failure 
 ## First-submit confirmation
 
 When the workspace is untrusted, the first CreateWorkflow makes the host show one confirmation card; tell the user in one sentence before submitting. After the user approves on the card and the run id is registered, run `<cli> config trust on` in the workspace — it records the current directory by default, which is the workspace directory the hook compares (usually the repository root) — and tell the user that `<cli> config trust off` revokes it. Never record trust before the card has appeared. When the effective `auto_approve_workflow` is `off`, every submission prompts - say so. The task card and `<cli> status` show the trust state.
+
+## Workflow tools first
+
+Implementation is dispatched with the host's workflow tools, and a host may keep them out of a session until the user asks for a workflow. At the top of [1] and again at the top of [3], before anything else in that step, look at your own tool list: is `CreateWorkflow` in it, directly or among the tools a tool search can load?
+
+- It is: go on.
+- It is not: load the `dynamic-workflows` skill once and read the note the host puts in front of it.
+  - The note says the workflow tools were not enabled in this session and appear after a message that starts with `/workflow`: that message is the only way they arrive - no tool call, hook or subagent of yours can send it, and `Agent` is no stand-in. Do not analyze, `start`, write specs or reserve. When the task you are working on is already `active`, park it first: release a reservation that was never submitted (`<cli> reserve <task_id> --batch <k> --release`), then `<cli> wake <task_id> --wait` - the Stop guard then lets the turn end and nothing can be reserved; stop the timer its output names, as for pause. Reply in the user's language with one line to paste, `/workflow /glm-conductor <request>` (the original request verbatim, or `continue` for a parked task), say that the message makes the host register the tools and carries the request, and end the turn.
+  - No such note, or the skill cannot be loaded, and still no `CreateWorkflow`: workflows are disabled for this host (its `dynamicWorkflowMode` is `disabled`), and nothing can be dispatched here. Park an `active` task the same way first (`<cli> wake <task_id> --wait`, so the Stop guard lets the turn end), say so, name that setting, and end the turn; never change a host setting yourself.
 
 ## [1] Analyze
 
@@ -82,6 +91,7 @@ When the workspace is untrusted, the first CreateWorkflow makes the host show on
 - `<cli> compile <blocks.json> --task <task_id> [--kind fix]` registers the batch and prints `batch`, `out`, `gates` and `stale_downstream`. Show `gates` to the user. `stale_downstream` lists the blocks delivered in earlier batches that must be delivered again because a block they depend on was revised after their last delivery.
 - Take the write reservation first: `<cli> reserve <task_id> --batch <k>`; nothing may be submitted without it.
 - Load the `dynamic-workflows` skill (reload it after a context compaction), then `CreateWorkflow(path=<out>, name=<short label>, subagent_model=<roles.worker_model>)`; pass `max_concurrency` only when the task's `policy.max_parallel_workers` is not null. Submit by `path` only.
+- The skill arrived with the host's note that the workflow tools are not enabled in this session: do not submit and do not stand in with `Agent`. Release the reservation (`<cli> reserve <task_id> --batch <k> --release`), park the task (`<cli> wake <task_id> --wait`) and reply with the `/workflow /glm-conductor <request>` line, as under *Workflow tools first*.
 - As soon as the run id exists: `<cli> launch <task_id> <run_id> --batch <k>`, then end the turn; the host wakes you with the completion notification.
 - The submission returned no run id (error, interruption): `<cli> reserve <task_id> --batch <k> --unknown`; then verify with `ListWorkflowRuns` - bind the run you find with `launch`, and only after confirming none was started release with `reserve --release`. Never re-dispatch first. A submission the host or the user refused (the card declined, a `429`, script validation failed), with no run: `<cli> reserve <task_id> --batch <k> --rejected`; `--release` is only for a reservation that was never submitted.
 - Record facts, never guesses. The completion notification carries structured results: write each block's `{status, gate}` to a JSON file and `<cli> result <task_id> --batch <k> --run <run_id> --state completed --source workflow_reported --blocks <file>`. Read the state yourself from `GetWorkflowRun`? Use `--source host_observed`. The host stopped the run: `--state stopped --stop-reason <the value the host gave>`. No facts at all: `--state unknown --source unknown`. Never presume a result.

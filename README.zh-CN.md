@@ -60,6 +60,7 @@ GLM Conductor 是一个 ZCode 插件：主会话（强模型）只做分析、�
 ## 环境要求
 
 - **ZCode 4.2 或更新版本**（动态工作流、后台命令与 `PermissionRequest` 钩子在 4.2.1 上验证过）。
+- **会话里有工作流工具。** ZCode 宿主可能把工作流工具挡在会话之外，直到你提出要用工作流，也可能把它们整个关掉。插件会在分析任何东西之前发现这一点：工具只是按需提供时，它交给你一行可直接发送的消息，`/workflow /glm-conductor <你的请求>`；工具被整个关掉时，回复会点名那个宿主设置，因为发任何一行消息都没有用。宿主会在主会话读到这条消息之前注册工具；请求随后是否按同一入口处理，尚未在真实会话里验证。由 ZCode Source Server（WSL、SSH）托管的工作区跟随该服务器自己的 `dynamicWorkflowMode` 设置，而不是桌面端的设置；见[故障排查](./docs/troubleshooting.md)。
 - 一个配置了 GLM 模型的 ZCode 账号（GLM Coding Plan 开箱即用）。
 - **Python 3.7+**，且 `python3` 在 `PATH` 上。Windows 上如果只有 `python.exe`，请新建一个 `python3.exe` 别名；见[故障排查](./docs/troubleshooting.md)。
 
@@ -181,7 +182,7 @@ worker 的模型来自 `worker_model`（或启动任务时一次性的 `--model`
 ## 文档
 
 - [架构](./docs/architecture.md)：模块、任务状态、交付身份、守卫、续跑载体。
-- [故障排查](./docs/troubleshooting.md)：回合被拦、预约、工作流暂停、额度中断、信任、agent 模型。
+- [故障排查](./docs/troubleshooting.md)：回合被拦、预约、按需工作流工具、工作流暂停、额度中断、信任、agent 模型。
 - [决策记录](./docs/decisions/ADR-001-v3-scope.md)：v3.0 为什么移除路由体系。
 - [决策记录](./docs/decisions/ADR-002-v3.1-roles-and-peak.md)：3.1 为什么退役视觉角色、恢复侦察员并跳过高峰时段。
 - [决策记录](./docs/decisions/ADR-003-v3.2-single-entry-and-trust.md)：3.2 为什么只有一个入口、按仓库信任、以事实判完成。

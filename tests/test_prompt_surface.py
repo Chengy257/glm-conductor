@@ -317,5 +317,74 @@ class EntryCommandTests(unittest.TestCase):
         self.assertIn("glm-conductor:conductor", self.entry_body)
 
 
+class WorkflowToolSurfaceTest(unittest.TestCase):
+    """工作流工具面(按需宿主):技能在 [1] / [3] 开头检查 CreateWorkflow,
+    缺失时停泊任务并交一行 /workflow 入口;经宿主 /workflow 命令到达的请求
+    按同一入口路由(机械锚 = 宿主命令提示首行);运行手册有对应的停泊说明
+    与排障行。"""
+
+    SKILL_ANCHORS = (
+        # (语义, SKILL.md 里必须出现的关键字锚)
+        ("entry after /workflow in the description",
+         "a request sent after the host's /workflow is the same entry"),
+        ("check section", "## Workflow tools first"),
+        ("checked before analyze and before dispatch",
+         "At the top of [1] and again at the top of [3]"),
+        ("deferred tools count as present",
+         "among the tools a tool search can load"),
+        ("host note recognized",
+         "appear after a message that starts with `/workflow`"),
+        ("park the task", "`<cli> wake <task_id> --wait`"),
+        ("one line to paste", "`/workflow /glm-conductor <request>`"),
+        ("disabled host named", "`dynamicWorkflowMode` is `disabled`"),
+        ("routing rule count", "Four routing rules:"),
+        ("host command prompt anchor", "Run custom command /workflow."),
+        ("host command body anchor",
+         "design and launch a dynamic workflow for this request:"),
+        ("no analysis before the tools are there",
+         "Do not analyze, `start`, write specs or reserve"),
+        ("never hand-write the host's workflow", "never hand-write one"),
+        ("[3] backstop", "as under *Workflow tools first*"),
+        ("disabled host parks too", "Park an `active` task the same way first"),
+        ("no Agent stand-in", "`Agent` is no stand-in"),
+        ("never change a host setting",
+         "never change a host setting yourself"),
+        ("[3] backstop prohibition",
+         "do not submit and do not stand in with `Agent`"),
+        ("what the reply may promise",
+         "makes the host register the tools and carries the request"),
+    )
+    RUNBOOK_ANCHORS = (
+        ("parked explanation", "Parked for want of the workflow tools"),
+        ("trouble row", "No `CreateWorkflow` in the session at all"),
+    )
+
+    def test_skill_md_has_workflow_tool_surface_anchors(self):
+        text = _read("skills/conductor/SKILL.md")
+        for semantic, anchor in self.SKILL_ANCHORS:
+            with self.subTest(semantic=semantic):
+                self.assertIn(
+                    anchor, text,
+                    "SKILL.md 缺工作流工具面锚 %r(语义 %s)" % (anchor, semantic))
+
+    def test_runbook_has_workflow_tool_surface_anchors(self):
+        text = _read("skills/conductor/references/runbook.md")
+        for semantic, anchor in self.RUNBOOK_ANCHORS:
+            with self.subTest(semantic=semantic):
+                self.assertIn(
+                    anchor, text,
+                    "runbook.md 缺工作流工具面锚 %r(语义 %s)" % (anchor, semantic))
+
+    def test_runbook_on_demand_row_has_two_cells(self):
+        # 排障表是两列表(Symptom | Action):按需工作流这一行必须恰为两格
+        # (三个竖线),多出的格会被 Markdown 渲染器丢弃
+        text = _read("skills/conductor/references/runbook.md")
+        rows = [line for line in text.splitlines()
+                if line.startswith("| No `CreateWorkflow` in the session at all")]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0].count("|"), 3,
+                         "该行应恰为两格(三个竖线): %r" % rows[0])
+
+
 if __name__ == "__main__":
     unittest.main()

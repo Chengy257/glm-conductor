@@ -283,5 +283,59 @@ class NoHostedCiSurfaceTest(unittest.TestCase):
                                  "%s 仍含 CI 徽章链接" % name)
 
 
+class WorkflowOnDemandDocsTest(unittest.TestCase):
+    """按需工作流工具的文档面:两份 README 的环境要求、故障排查与架构文档
+    都写到 /workflow 入口行与宿主设置键 dynamicWorkflowMode。"""
+
+    ENTRY_LINE = "/workflow /glm-conductor <"
+
+    def test_readmes_carry_the_workflow_entry_line(self):
+        for name in ("README.md", "README.zh-CN.md"):
+            text = (REPO_ROOT / name).read_text(encoding="utf-8")
+            with self.subTest(doc=name):
+                self.assertIn(self.ENTRY_LINE, text,
+                              "%s 缺 /workflow 入口行" % name)
+                self.assertIn("`dynamicWorkflowMode`", text,
+                              "%s 缺宿主设置键" % name)
+
+    def test_troubleshooting_explains_on_demand_workflows(self):
+        text = (REPO_ROOT / "docs" / "troubleshooting.md").read_text(
+            encoding="utf-8")
+        self.assertIn(
+            "## The reply asks for a message that starts with `/workflow`", text)
+        self.assertIn('"dynamicWorkflowMode": "alwaysOn"', text)
+
+    def test_architecture_states_the_host_fact(self):
+        text = (REPO_ROOT / "docs" / "architecture.md").read_text(
+            encoding="utf-8")
+        self.assertIn("The workflow tools are not guaranteed to be in a session",
+                      text)
+        self.assertIn("/workflow /glm-conductor <request>", text)
+
+    def test_docs_state_what_is_not_verified_live(self):
+        # 证据级别必须写在给出操作步骤的地方:经 /workflow 到达的请求能否
+        # 进入同一入口、在服务器上设置该键,都未在活体宿主上验证
+        trouble = (REPO_ROOT / "docs" / "troubleshooting.md").read_text(
+            encoding="utf-8")
+        self.assertIn("has not been verified in a live session", trouble)
+        self.assertIn("has not been exercised on a live host", trouble)
+        arch = (REPO_ROOT / "docs" / "architecture.md").read_text(
+            encoding="utf-8")
+        self.assertIn("Not verified on a live host", arch)
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("has not been verified in a live session yet", readme)
+        readme_zh = (REPO_ROOT / "README.zh-CN.md").read_text(
+            encoding="utf-8")
+        self.assertNotIn("默认就是这样", readme_zh)
+        # 中文版 README 的证据级别句与禁用情形同样钉住;首次请求的恢复步骤
+        # (重发 /glm-conductor <请求>)和"活体所见/代码所读"的分开表述也钉住
+        self.assertIn("尚未在真实会话里验证", readme_zh)
+        self.assertIn("也可能把它们整个关掉", readme_zh)
+        self.assertIn("no line would help", readme)
+        self.assertIn(
+            "Read in the host's 4.2.1 code: the registration of the tools", arch)
+        self.assertIn("send `/glm-conductor <your request>` again", trouble)
+
+
 if __name__ == "__main__":
     unittest.main()

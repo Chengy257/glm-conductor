@@ -41,6 +41,8 @@ The sleep is gone. The session-start hook lists unfinished tasks with a `next_ac
 
 `<cli> wake <task_id> --wait` moves an active task to `waiting_user`, the only state in which you may end a turn with work outstanding; when a timer is armed it also clears it and reports `wake.action: stop`, so stop the background task you started for that carrier. `<cli> wake <task_id> --resume` moves the task back and never counts against the resume budget; it is the single continue entry for every assurance level.
 
+Parked for want of the workflow tools: the session had no `CreateWorkflow` because the host keeps its workflow tools on demand (*Workflow tools first* in the skill). After the user's `/workflow /glm-conductor ...` message the tools are in the session and the task is still `waiting_user`: `<cli> wake <task_id> --resume` brings it back to `active` and costs no resume budget, then continue from repository facts as after any continue. Until that message arrives nothing is dispatched.
+
 ## Commit timing
 
 The acceptance and review records are bound to the delivery facts they observed, including HEAD. Commit before `validate` (when the user asks for a commit), or after the task is complete. A commit in between makes the observed delivery stale, and the guard blocks the turn. Never commit between acceptance and the end of the task.
@@ -73,6 +75,7 @@ Any change to an owned file after acceptance makes the record stale: accept agai
 | Submission outcome unknown (`verify_submit`) | `ListWorkflowRuns`; bind the run you find with `launch`; `reserve --release` only after confirming none was started; never re-dispatch. Releasing clears the unknown outcome; while any batch's outcome is unknown, `finish fail|cancel` is refused - verify first |
 | Submission refused (the card was declined, a `429`, script validation failed) | `<cli> reserve <task> --batch <k> --rejected` - the host or the user refused it and no run exists; the reservation is released |
 | `reserve` refused: the task is waiting for the user | A paused or parked (`waiting_user`) task dispatches nothing. `<cli> wake <task> --resume` (or record the authorized `--extra-round`) brings it back to `active`, then reserve again |
+| No `CreateWorkflow` in the session at all - the host keeps its workflow tools on demand, or has them disabled | *Workflow tools first* in the skill: park with `<cli> wake <task> --wait` first, then tell which case it is. On demand, hand the user one `/workflow /glm-conductor ...` line - only the user's own `/workflow` message makes the host register the tools. Disabled (`dynamicWorkflowMode` is `disabled`): that setting has to change first, no line helps, and the plugin never changes a host setting |
 | Blocks came back `partial` or `blocked`, or `gate_failures` is not empty | Read the report card, refine the specs, submit a new workflow |
 | A block left no result because the run died | The notification carries every reported result; treat unreported blocks as not done |
 | `status` shows a write reservation held by a task that no longer exists | If the holding task has ended (no in-flight run, no unknown submission), the next `<cli> reserve` in this repository clears the leftover record automatically; otherwise confirm no workflow is running, then delete `<repo>/.glm-conductor/writer_guard.json` |

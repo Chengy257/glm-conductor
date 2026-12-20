@@ -60,6 +60,7 @@ Each block is one deliverable with a spec, the files it may touch, and optionall
 ## Requirements
 
 - **ZCode 4.2 or newer** (dynamic workflows, background commands and the `PermissionRequest` hook were verified on 4.2.1).
+- **Workflow tools in the session.** A ZCode host may keep its workflow tools out of a session until you ask for a workflow, or switch them off. The plugin notices before it analyzes anything: when the tools are only on demand it hands you one line to send, `/workflow /glm-conductor <your request>`; when they are switched off, the reply names the host setting, because no line would help. The host registers the tools before the main session reads that message; whether the request is then handled as the same entry has not been verified in a live session yet. A workspace served by a ZCode Source Server (WSL, SSH) follows that server's own `dynamicWorkflowMode` setting, not the desktop's; see [troubleshooting](./docs/troubleshooting.md).
 - A ZCode account with GLM models configured (a GLM Coding Plan works out of the box).
 - **Python 3.7+** with `python3` on `PATH`. On Windows, when only `python.exe` exists, create a `python3.exe` alias; see [troubleshooting](./docs/troubleshooting.md).
 
@@ -181,7 +182,7 @@ The `conductor` tier check runs only when the host actually raises the confirmat
 ## Documentation
 
 - [Architecture](./docs/architecture.md): modules, task state, delivery identity, the guard, the resume carrier.
-- [Troubleshooting](./docs/troubleshooting.md): blocked turns, reservations, paused workflows, quota stops, trust, agent models.
+- [Troubleshooting](./docs/troubleshooting.md): blocked turns, reservations, on-demand workflow tools, paused workflows, quota stops, trust, agent models.
 - [Decision record](./docs/decisions/ADR-001-v3-scope.md): why v3.0 removed the routing system.
 - [Decision record](./docs/decisions/ADR-002-v3.1-roles-and-peak.md): why 3.1 retired the visual roles, restored the scout and skips peak hours.
 - [Decision record](./docs/decisions/ADR-003-v3.2-single-entry-and-trust.md): why 3.2 has one entry, per-repository trust and fact-driven completion.
