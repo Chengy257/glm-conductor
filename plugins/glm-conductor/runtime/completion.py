@@ -4,10 +4,11 @@
 
 职责：
     把「一个 v3.2 任务能否结束」的全部判定放在运行时：对单个任务按序做
-    六查加两放行，返回结构化判定记录，供 Stop 守卫外壳（hooks/stop_
-    gate.py）与生命周期 API 侧（CLI 的 finish complete、主会话自检）共
-    用同一套检查。本模块只做判定，不做任何进程或 stdin/stdout 操作：不
-    读 stdin、不写 stdout、不写 stderr——一切提示与决策输出归调用外壳。
+    六查、延续性 hold 与两放行，返回结构化判定记录，供 Stop 守卫外壳
+    （hooks/stop_gate.py）与生命周期 API 侧（CLI 的 finish complete、
+    主会话自检）共用同一套检查。本模块只做判定，不做任何进程或
+    stdin/stdout 操作：不读 stdin、不写 stdout、不写 stderr——一切提
+    示与决策输出归调用外壳。
 
 判定序（按序，首败即返；首个失败决定返回值）：
       0. 任务缺失（无 state.json）→ ValueError（load_state 不静默）；
@@ -28,10 +29,15 @@
       3. submit（无状态事实）：有 run 的 state == "unknown" → block
          {batches, run_ids, unknown_run: true}（没有证据不得推定为成功 /
          终结）。
-      4. 在途放行（不是一查，不进 COMPLETION_CHECKS）：task.in_flight_
-         batches 非空 → pass 不完成任务；detail 带批次号 / run_id（按批
-         次序）与 out_of_scope（可能为空的越界路径清单），提示归调用外
-         壳。
+      4. 在途放行（不是一查，不进 COMPLETION_CHECKS）：先问延续性
+         （_continuity，本块新增）：自动续跑任务有活干而计时器没武装
+         好（unarmed / expired / 载体进程不在）→ block continuity
+         （hold；detail 恰 {timer, carrier_id, reason} 三键）；评估不
+         出（配置坏 / 文件读不出）→ 绝不拦。task.in_flight_batches 非
+         空 → pass 不完成任务；detail 带批次号 / run_id（按批次序）与
+         out_of_scope（可能为空的越界路径清单），自动续跑任务再带
+         continuity 键（{state, reason, liveness}；手动档 off / 终态
+         not_applicable 不带），提示归调用外壳。
       4. submit：已预约未提交的批次 → block {batches}；submit == "unknown"
          的批次 → block {batches, unknown: true}（先核实再处置，不重派）。
       5. ownership：scope_report 的 out_of_scope 桶非空 → block
@@ -46,11 +52,15 @@
          → block {stale: true}。
       8. review（policy.final_review 为真时）：无记录 → block（点名缺
          失）；pending 且 dispatch.state == "interrupted" → block
-         {pending_interrupted: true}；pending → 交付一致 → pass 放行等
-         结果（detail {review_pending, reviewer}），不一致 → block
-         {verdict, stale: true}；fix-first / rethink → block（各自专模
-         板）；ship 且交付一致 → 通过，不一致 → block {verdict, stale:
-         true}；final_review 为 False 时跳过本步。
+         {pending_interrupted: true}——重录 `review <task> <reviewer>
+         pending --dispatch <agent id>` 把中断的终审放回在途（终审在
+         途时回合可结束）；pending → 交付一致 → 先问延续性
+         （同第 4 步的 hold，block continuity 可拦）→ pass 放行等结果
+         （detail {review_pending, reviewer}，自动续跑任务再带
+         continuity 键），不一致 → block {verdict, stale: true}；
+         fix-first / rethink → block（各自专模板）；ship 且交付一致 →
+         通过，不一致 → block {verdict, stale: true}；final_review 为
+         False 时跳过本步。
       全部通过 → task.complete（completed + 释放写者守卫 + journal
       task_finished 事件）→ allow。这是本模块唯一的写操作。
 
@@ -71,8 +81,9 @@
 
 依赖：
     runtime.state / runtime.delivery / runtime.task /
-    runtime.ownership / runtime.writer_guard；仅 Python 3 标准库，3.7
-    兼容语法（注解引号形式）。
+    runtime.ownership / runtime.writer_guard / runtime.continuity（延
+    续性判定面，函数内 import）；仅 Python 3 标准库，3.7 兼容语法（注
+    解引号形式）。
 """
 
 from runtime import delivery, ownership, state, task, writer_guard
@@ -85,10 +96,11 @@ DECISION_ALLOW = "allow"
 DECISION_PASS = "pass"
 DECISION_BLOCK = "block"
 
-# 六查词汇（按严重序排列；结果 check 字段的取值；在途放行与终审进行中
-# 放行不是一查，不进去）
+# 判定词汇（按严重序排列；结果 check 字段的取值；在途放行与终审进行
+# 中放行不是一查，不进去；continuity 是两个放行之前的延续性 hold，
+# check 名一样进本词汇表并排在末位）
 COMPLETION_CHECKS = ("writer_guard", "cancel", "submit", "ownership",
-                     "validation", "review")
+                     "validation", "review", "continuity")
 
 # —— 英文理由模板（集中定义：block 理由 / ValueError 消息的唯一出
 # —— 处；本模块不写任何流，全部模板只进返回记录） ——
@@ -257,14 +269,17 @@ REVIEW_MISSING_REASON_TEMPLATE = (
     "completion.")
 
 # 查 8 失败理由：pending 被中断——先续接审查者或读其转录，找到裁决
-# 就登记一次，确无裁决才重派
+# 就登记一次，确无裁决才重派；重录 `pending --dispatch <agent id>`
+# 把中断的终审放回在途（终审在途时回合可结束）
 REVIEW_PENDING_INTERRUPTED_REASON_TEMPLATE = (
     "Completion blocked: the final review of task %s is pending but "
     "its dispatch was interrupted.\n"
     "Continue the reviewer with SendMessage or read its transcript "
     "to recover the verdict; record it once if found (`review %s "
     "<reviewer> <verdict>`); redispatch only after confirming no "
-    "verdict exists, then request completion again.")
+    "verdict exists. Once the reviewer runs again, record `review %s "
+    "<reviewer> pending --dispatch <agent id>` - the turn may then end "
+    "while it works.")
 
 # 查 8 失败理由：fix-first 专模板——先写修复块走新工作流、重新验收，
 # 再派新审查者（不在未修复代码上重派 glm-reviewer）
@@ -290,6 +305,26 @@ REVIEW_STALE_REASON_TEMPLATE = (
     "Re-record a passed validation (`validate %s passed`) and the "
     "final review (`review %s <reviewer> <verdict>`), then request "
     "completion again.")
+
+# 放行前延续性 hold 的理由（check 名 "continuity"）：自动续跑任务有活
+# 干而计时器没武装好——配额一停任务就搁浅；理由给 wake → rearm 的完整
+# 重武装路径（rearm.action == "none" 时如实说明无计时器可武装）
+CONTINUITY_REASON_TEMPLATE = (
+    "Completion blocked: task %s has work outstanding and no resume "
+    "timer is armed - a quota stop would leave the task stranded.\n"
+    "- Timer: %s\n"
+    "Run `wake %s` (read-only); when its `rearm.action` is `background`, "
+    "start `rearm.command` with Bash in background mode and register it "
+    "(`wake %s --armed <rearm.carrier_id> --wake-at <rearm.wake_at>`), "
+    "then end the turn again. When `rearm.action` is `none`, its "
+    "`reason` says why no timer can be armed: nothing to arm.")
+
+# 载体进程不在时的附加说明：宿主进程表不显示命令行 → 核实无从做起，
+# 出路是配置键 verify_carrier（doctor 的 timer_probe 检查会指出来）
+CARRIER_TABLE_NOTE = (
+    " If `conductor doctor` reports that this host's process table does"
+    " not show command lines, set `verify_carrier` to `false`: the timer"
+    " is then not checked.")
 
 # evaluate 的 ValueError 消息（任务缺失）
 TASK_MISSING_MESSAGE_TEMPLATE = (
@@ -482,13 +517,75 @@ def _review_missing_reason(task_id, verdict) -> str:
 
 
 def _review_pending_interrupted_reason(task_id) -> str:
-    """查 8 失败理由（pending 被中断）：先续接 / 读转录，确无裁决才重派。"""
-    return REVIEW_PENDING_INTERRUPTED_REASON_TEMPLATE % (task_id, task_id)
+    """查 8 失败理由（pending 被中断）：先续接 / 读转录，找到裁决就登
+    记一次，确无裁决才重派；重录 `pending --dispatch <agent id>` 把
+    中断的终审放回在途（终审在途时回合可结束）。"""
+    return REVIEW_PENDING_INTERRUPTED_REASON_TEMPLATE % (
+        task_id, task_id, task_id)
 
 
 def _review_stale_reason(task_id) -> str:
     """查 8 失败理由（过期分支）：评审后交付又变了（重新验收、重新终审）。"""
     return REVIEW_STALE_REASON_TEMPLATE % (task_id, task_id, task_id)
+
+
+# —— 延续性 hold（两个放行之前的延续性判定；check 名 "continuity"） ——
+
+def _continuity(repo_root, st, task_id) -> "tuple":
+    """放行前的延续性判定 → (hold | None, verdict) 二元组。
+
+    runtime.continuity 在函数体内 import（判定模块的运行时依赖不进模
+    块顶部）；continuity.evaluate_task 的任何异常（配置坏 / 文件读不
+    出）一律折算为 not_required(STATE_WAIVED, "config_error")——闸门
+    绝不因评估不出而拦截。verdict["required"] 为真 → 返回 (block,
+    verdict)：hold 的 check 恒 "continuity"，detail 恰 {timer,
+    carrier_id, reason} 三键（timer 文案按 verdict 的 reason 分叉：
+    expired → "expired at <wake_at>"；carrier_not_running → "carrier
+    <id> is not running"；其余 → "not armed"）；其余 → (None, verdict)。
+    """
+    from runtime import continuity
+    try:
+        verdict = continuity.evaluate_task(repo_root, st)
+    except Exception:
+        verdict = continuity.not_required(continuity.STATE_WAIVED,
+                                          "config_error")
+    if verdict.get("required"):
+        reason = verdict.get("reason")
+        if reason == continuity.REASON_EXPIRED:
+            timer = "expired at %s" % verdict.get("wake_at")
+        elif reason == continuity.REASON_CARRIER_NOT_RUNNING:
+            timer = ("carrier %s is not running"
+                     % verdict.get("carrier_id"))
+        else:
+            timer = "not armed"
+        reason_text = CONTINUITY_REASON_TEMPLATE % (task_id, timer, task_id,
+                                                    task_id)
+        if reason == continuity.REASON_CARRIER_NOT_RUNNING:
+            # 载体进程不在的 hold 追加宿主进程表 / verify_carrier 的出
+            # 路说明；其余 reason 的理由保持逐字不变
+            reason_text = reason_text + CARRIER_TABLE_NOTE
+        return _block(
+            "continuity",
+            {"timer": timer, "carrier_id": verdict.get("carrier_id"),
+             "reason": reason},
+            reason_text), verdict
+    return None, verdict
+
+
+def _continuity_detail(verdict) -> "dict | None":
+    """verdict → pass detail 的 continuity 键（None = 不带该键）。
+
+    off / not_applicable → None（手动档与终态 / 等用户的任务没有计时
+    器问题，pass detail 保持原形状）；其余状态 → 恰 {state, reason,
+    liveness} 三键（armed / unarmed / waived）。
+    """
+    from runtime import continuity
+    if verdict.get("state") in (continuity.STATE_OFF,
+                                continuity.STATE_NOT_APPLICABLE):
+        return None
+    return {"state": verdict.get("state"),
+            "reason": verdict.get("reason"),
+            "liveness": verdict.get("liveness")}
 
 
 def _block(check, detail, reason) -> dict:
@@ -529,10 +626,11 @@ def evaluate(repo_root, task_id) -> dict:
 
     六查全过 → runtime.task.complete 后返回 allow——这是本函数唯一的写
     操作；在途放行返回 pass 且 detail 恒为 {"in_flight": True,
-    "batches": [...], "run_ids": [...], "out_of_scope": [...]}；终审进行
-    中（查 8 的 pending 分支）返回 pass 且 detail 为 {"review_pending":
-    True, "reviewer": ...}；任何一查失败 → 返回 block（不落盘、不改状
-    态、不动守卫）。
+    "batches": [...], "run_ids": [...], "out_of_scope": [...]}（自动续
+    跑任务再带 continuity 键）；终审进行中（查 8 的 pending 分支）返
+    回 pass 且 detail 为 {"review_pending": True, "reviewer": ...}（自
+    动续跑任务同样再带 continuity 键）；任何一查失败 → 返回 block（不
+    落盘、不改状态、不动守卫）。
     """
     st = state.load_state(repo_root, task_id)
     if st is None:
@@ -612,15 +710,25 @@ def evaluate(repo_root, task_id) -> dict:
                                 _run_ids(unknown_batches)))
 
     # 4a. 在途放行（不是一查）：running 的 run 在后台，放行等完成通知；
-    #     unknown 已在第 3 步接走，这里只剩 running
+    #     放行前先问延续性（_continuity）：自动续跑任务有活干而计时器
+    #     没武装好（unarmed / expired / 载体进程不在）→ continuity hold
+    #     拦截；评估不出（配置坏 / 文件读不出）→ 绝不拦。unknown 已在
+    #     第 3 步接走，这里只剩 running
     in_flight = task.in_flight_batches(st)
     if in_flight:
-        return _pass({
+        hold, verdict = _continuity(repo_root, st, task_id)
+        if hold is not None:
+            return hold
+        detail = {
             "in_flight": True,
             "batches": _numbers(in_flight),
             "run_ids": _run_ids(in_flight),
             "out_of_scope": list(report["out_of_scope"]),
-        })
+        }
+        continuity_detail = _continuity_detail(verdict)
+        if continuity_detail is not None:
+            detail["continuity"] = continuity_detail
+        return _pass(detail)
 
     # 4b. submit：已预约未提交 / 提交结果未知
     not_submitted = [
@@ -710,10 +818,19 @@ def evaluate(repo_root, task_id) -> dict:
             recorded_review = review.get("delivery")
             if isinstance(recorded_review, dict) \
                     and delivery.compare(observed, recorded_review):
-                return _pass({
+                # 放行前先问延续性（同第 4 步的 hold）：自动续跑任务
+                # 有活干而计时器没武装好 → continuity hold 拦截
+                hold, verdict = _continuity(repo_root, st, task_id)
+                if hold is not None:
+                    return hold
+                detail = {
                     "review_pending": True,
                     "reviewer": review.get("reviewer"),
-                })
+                }
+                continuity_detail = _continuity_detail(verdict)
+                if continuity_detail is not None:
+                    detail["continuity"] = continuity_detail
+                return _pass(detail)
             return _block(
                 "review", {"verdict": verdict, "stale": True},
                 _review_stale_reason(task_id))

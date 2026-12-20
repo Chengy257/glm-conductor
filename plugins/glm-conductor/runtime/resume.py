@@ -68,6 +68,14 @@ WAKE_MESSAGE_TEMPLATE = (
     " wake {task_id} --resume --carrier {carrier_id} --repo {repo_root}"
 )
 
+# 任务前计时器的唤醒消息模板（规格逐字模板）：任何分析开始之前主会话
+# 就先武装一条计时器（wake --pre-task），它在任务不存在时到点唤醒——
+# 唤醒行自带 carrier_id，主会话照消息执行 wake --pre-task --carrier <id>
+PRE_TASK_WAKE_MESSAGE_TEMPLATE = (
+    "[glm-conductor wake] pre-task timer: run python3 {cli_path}"
+    " wake --pre-task --carrier {carrier_id} --repo {repo_root}"
+)
+
 
 def parse_iso_utc(value):
     """ISO8601 字符串 → aware datetime（UTC）；失败 → None。
@@ -281,6 +289,123 @@ def decide(status, resume_block) -> str:
     return ACTION_BUDGET_EXHAUSTED
 
 
+def plan_timer(now, reset_at, grace_minutes, peak=None) -> "tuple":
+    """arm_instruction 第 6-9 步的规划核心 → (planned, reason)。
+
+    可武装 → (plan_wake 的决策 dict, None)；否则 (None, 原因码)，
+    原因码 ∈ {no_reset_at, peak_window_unresolved, reset_too_far}。
+    判定序与 arm_instruction 的第 6-9 步完全一致：
+      6. plan_wake(now, reset_at, grace_minutes, peak=peak) 为 None →
+         no_reset_at；
+      7. planned 带 peak_unresolved 标记 → peak_window_unresolved；
+      8. reset_delay = planned.get("reset_delay_seconds",
+         planned["delay_seconds"])；reset_delay > MAX_WAKE_DELAY_
+         SECONDS → reset_too_far（六小时上限按「到重置的距离」判定，
+         高峰推迟不计入）；
+      9. planned["delay_seconds"] > MAX_WAKE_DELAY_WITH_PEAK_SECONDS →
+         同样 reset_too_far（推迟后的睡眠另设三十小时绝对上限）。
+    """
+    if not isinstance(now, datetime):
+        raise ValueError(
+            "plan_timer: now must be a datetime, got %r" % (now,))
+    if not _is_plain_int(grace_minutes) or grace_minutes < 0:
+        raise ValueError(
+            "plan_timer: grace_minutes must be an int >= 0, got %r"
+            % (grace_minutes,))
+    planned = plan_wake(now, reset_at, grace_minutes, peak=peak)
+    if planned is None:
+        return None, REASON_NO_RESET_AT
+    if planned.get(PEAK_UNRESOLVED_KEY):
+        return None, REASON_PEAK_WINDOW_UNRESOLVED
+    reset_delay = planned.get("reset_delay_seconds", planned["delay_seconds"])
+    if reset_delay > MAX_WAKE_DELAY_SECONDS:
+        return None, REASON_RESET_TOO_FAR
+    if planned["delay_seconds"] > MAX_WAKE_DELAY_WITH_PEAK_SECONDS:
+        return None, REASON_RESET_TOO_FAR
+    return planned, None
+
+
+def _background_carrier(message, planned) -> "dict":
+    """构造后台睡眠载体对象（arm_instruction 与 pre_task_instruction
+    共用的同一构造面）。
+
+    planned 是 plan_timer 给出的可武装决策 dict；message 是「载体 id →
+    唤醒消息」的回调——载体 id 由本助手 mint（uuid.uuid4().hex），而
+    唤醒消息必须携带它，故先 mint 再以回调格式化消息。返回恰六键
+    {"action": "background", "carrier_id", "delay_seconds", "wake_at",
+    "command", "message"}；command 恰为 "sleep %d; echo %s" %
+    (delay_seconds, shell_single_quote(message))。高峰跳过启用且唤醒
+    被推迟时额外带 "skipped_peak": True；未推迟（或 peak 未启用）时
+    不带这个键。
+    """
+    carrier_id = uuid.uuid4().hex
+    delay_seconds = planned["delay_seconds"]
+    text = message(carrier_id) if callable(message) else str(message)
+    instruction = {
+        "action": "background",
+        "carrier_id": carrier_id,
+        "delay_seconds": delay_seconds,
+        "wake_at": planned["wake_at"],
+        "command": "sleep %d; echo %s" % (delay_seconds,
+                                          shell_single_quote(text)),
+        "message": text,
+    }
+    if planned.get("skipped_peak"):
+        instruction["skipped_peak"] = True
+    return instruction
+
+
+def pre_task_instruction(cli_path, repo_root, *, now, reset_at, grace_minutes,
+                         peak=None, auto=True, max_resumes=3) -> "dict":
+    """任务不存在时的「任务前计时器」规划（决策链，首中即返）。
+
+    与 arm_instruction 同一个规划核心（plan_timer）与同一个载体构造面
+    （_background_carrier），但没有任务状态可判——决策链只剩预算与
+    规划两关：
+      1. auto 不为真 → {"action": "none", "reason": "manual"}；
+      2. max_resumes <= 0 → {"action": "none", "reason": "budget_zero"}；
+      3. plan_timer(...) 给出原因码 → {"action": "none", "reason":
+         <原因>}；
+      4. 否则后台睡眠载体对象，message 用 PRE_TASK_WAKE_MESSAGE_
+         TEMPLATE 填 cli_path / 载体 id / repo_root——键形状与
+         arm_instruction 的对象相同（含条件性 skipped_peak 键）。
+    now、reset_at、grace_minutes 与 peak 的校验与 plan_wake 完全一致：
+    非 datetime 的 now 或非法的 grace_minutes → ValueError（英文）。
+    """
+    if not isinstance(now, datetime):
+        raise ValueError(
+            "pre_task_instruction: now must be a datetime, got %r" % (now,))
+    if not _is_plain_int(grace_minutes) or grace_minutes < 0:
+        raise ValueError(
+            "pre_task_instruction: grace_minutes must be an int >= 0,"
+            " got %r" % (grace_minutes,))
+    if not auto:
+        return {"action": "none", "reason": REASON_MANUAL}
+    if max_resumes <= 0:
+        return {"action": "none", "reason": REASON_BUDGET_ZERO}
+    planned, reason = plan_timer(now, reset_at, grace_minutes, peak=peak)
+    if planned is None:
+        return {"action": "none", "reason": reason}
+    return _background_carrier(
+        lambda carrier_id: PRE_TASK_WAKE_MESSAGE_TEMPLATE.format(
+            cli_path=cli_path, carrier_id=carrier_id, repo_root=repo_root),
+        planned)
+
+
+def armed_line(cli_path, task_id, carrier_id, wake_at, *, pre_task=False) -> str:
+    """登记计时器的命令行（纯字符串拼接，零校验）。
+
+    pre_task=False → "python3 <cli_path> wake <task_id> --armed <id>
+    --wake-at <iso>"；pre_task=True → 任务前计时器的登记形态
+    "python3 <cli_path> wake --pre-task --armed <id> --wake-at <iso>"。
+    """
+    if pre_task:
+        return ("python3 %s wake --pre-task --armed %s --wake-at %s"
+                % (cli_path, carrier_id, wake_at))
+    return ("python3 %s wake %s --armed %s --wake-at %s"
+            % (cli_path, task_id, carrier_id, wake_at))
+
+
 def arm_instruction(task_id, goal, status, resume_block, repo_root,
                     cli_path, *, now, reset_at, grace_minutes, peak=None):
     """按序判定续跑再武装决策（命中即短路的决策链）。
@@ -318,7 +443,9 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root,
       - 高峰跳过启用且唤醒被推迟时额外带 "skipped_peak": True；未
         推迟（或 peak 未启用）时不带这个键（现有输出形状不变）。
     goal 参数不再参与决策（后台睡眠载体没有提示词面），保留在签名中
-    以维持调用方兼容。
+    以维持调用方兼容。第 6-9 步经 plan_timer 实现（与 pre_task_
+    instruction 共用的规划核心），后台对象经 _background_carrier 构造
+    （与 pre_task_instruction 共用的载体构造面）。
     """
     mode = "manual"
     count = 0
@@ -337,29 +464,10 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root,
         return {"action": "none", "reason": REASON_BUDGET_ZERO}
     if count >= max_resumes:
         return {"action": "none", "reason": REASON_BUDGET_EXHAUSTED}
-    planned = plan_wake(now, reset_at, grace_minutes, peak=peak)
+    planned, reason = plan_timer(now, reset_at, grace_minutes, peak=peak)
     if planned is None:
-        return {"action": "none", "reason": REASON_NO_RESET_AT}
-    if planned.get(PEAK_UNRESOLVED_KEY):
-        return {"action": "none", "reason": REASON_PEAK_WINDOW_UNRESOLVED}
-    reset_delay = planned.get("reset_delay_seconds", planned["delay_seconds"])
-    if reset_delay > MAX_WAKE_DELAY_SECONDS:
-        return {"action": "none", "reason": REASON_RESET_TOO_FAR}
-    if planned["delay_seconds"] > MAX_WAKE_DELAY_WITH_PEAK_SECONDS:
-        return {"action": "none", "reason": REASON_RESET_TOO_FAR}
-    delay_seconds = planned["delay_seconds"]
-    wake_at = planned["wake_at"]
-    carrier_id = uuid.uuid4().hex
-    message = wake_message(task_id, repo_root, cli_path, carrier_id)
-    instruction = {
-        "action": "background",
-        "carrier_id": carrier_id,
-        "delay_seconds": delay_seconds,
-        "wake_at": wake_at,
-        "command": "sleep %d; echo %s" % (delay_seconds,
-                                          shell_single_quote(message)),
-        "message": message,
-    }
-    if planned.get("skipped_peak"):
-        instruction["skipped_peak"] = True
-    return instruction
+        return {"action": "none", "reason": reason}
+    return _background_carrier(
+        lambda carrier_id: wake_message(task_id, repo_root, cli_path,
+                                        carrier_id),
+        planned)

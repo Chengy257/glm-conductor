@@ -29,7 +29,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
-from runtime import cli, state  # noqa: E402
+from runtime import cli, continuity, state  # noqa: E402
 
 RESET_AT = "2027-06-01T00:00:00Z"
 FIXED_WINDOW = {
@@ -85,6 +85,35 @@ class CompileCase(unittest.TestCase):
             return_value=dict(FIXED_WINDOW))
         window.start()
         self.addCleanup(window.stop)
+        # 延续性闸与载体探针的夹具旁路（legacy 面）：延续性判定一律
+        # off（无计时器可要求）、探针一律 unknown（零真实进程表查询）
+        # ——遗留用例照测 compile 行为；测试可经 real_gate() 提前放行
+        self._gate_live = True
+        self.gate_patch = mock.patch(
+            "runtime.continuity.evaluate_task",
+            return_value=continuity.not_required(continuity.STATE_OFF))
+        self.gate_patch.start()
+        self.probe_patch = mock.patch(
+            "runtime.timer_probe.running",
+            return_value={"state": "unknown", "method": "none",
+                          "pids": []})
+        self.probe_patch.start()
+
+    def real_gate(self):
+        """停掉两个夹具补丁（若仍在）→ 返回探针补丁的目标名。"""
+        if self._gate_live:
+            self.gate_patch.stop()
+            self.probe_patch.stop()
+            self._gate_live = False
+        return "runtime.timer_probe.running"
+
+    def tearDown(self):
+        # 夹具补丁收尾：旗标收口——real_gate 提前停过的第二次 stop 是
+        # no-op（对未启动的 mock 补丁再 stop 会炸）
+        if getattr(self, "_gate_live", False):
+            self.gate_patch.stop()
+            self.probe_patch.stop()
+            self._gate_live = False
 
     def run_cli(self, *args):
         """进程内调用 cli.main 并捕获 stdout → (code, payload dict)。"""

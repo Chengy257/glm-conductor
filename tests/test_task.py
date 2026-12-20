@@ -45,12 +45,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 
-from runtime import completion, journal, recovery, state, task, writer_guard  # noqa: E402
+from runtime import completion, continuity, journal, recovery, state, task, writer_guard  # noqa: E402
 from runtime.durable_io import atomic_write_json, LockBusyError  # noqa: E402
 from runtime.work_unit import new_node  # noqa: E402
 
@@ -106,6 +107,15 @@ def valid_roles():
         "sources": {"worker": "task", "scout": "default",
                     "reviewer": "default"},
     }
+
+
+def wake_at_iso(offset_seconds):
+    """相对当前 UTC 时刻偏移 offset_seconds 秒的 ISO 串（+00:00 形式）。
+
+    正数 = 未来时刻（武装计时器用），负数 = 过去时刻（expired 构造用）。
+    """
+    moment = datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)
+    return moment.isoformat()
 
 
 class TempRepoCase(unittest.TestCase):
@@ -195,6 +205,18 @@ class GitTaskCase(TempRepoCase):
                 changed = True
         self.assertTrue(
             changed, "patch_batch_field: no batch %s" % number)
+        with open(str(path), "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+
+    def patch_resume_field(self, field, value, task_id="t-main"):
+        """绕过写入口直改盘上 state.json 的 resume 块单个字段（构造正
+        门产生不出来的盘面形状用——armed 任务撤掉计时器只能这样构造
+        ；改前必须已有 resume 块，否则断言失败）。"""
+        path = state.state_path(self.repo, task_id)
+        with open(str(path), "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        self.assertIn("resume", payload)
+        payload["resume"][field] = value
         with open(str(path), "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False)
 
@@ -1902,6 +1924,59 @@ class TestRecordReview(GitTaskCase):
                                "ship", interrupted=True)
         self.assertIn("interrupted", str(cm.exception))
 
+    def test_review_interrupted_resumed_by_pending_dispatch(self):
+        """被中断的终审重新登记在途：interrupted 记录上再登记 pending
+        且给了 dispatch_agent（不带 interrupted）→ 照常写入，dispatch
+        回到 {"agent_id": <传入值>, "state": "dispatched"}，第二次
+        review_recorded，next_action 回 review_pending。"""
+        self.start()
+        self.validated_task()
+        st = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                "pending", dispatch_agent="agent-8",
+                                interrupted=True)
+        self.assertEqual(st["review"]["dispatch"],
+                         {"agent_id": "agent-8",
+                          "state": "interrupted"})
+        resumed = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                     "pending", dispatch_agent="agent-8")
+        self.assertEqual(resumed["review"]["dispatch"],
+                         {"agent_id": "agent-8", "state": "dispatched"})
+        self.assertEqual(self.journal_names().count("review_recorded"), 2)
+        self.assertEqual(recovery.next_action(resumed), "review_pending")
+
+    def test_review_interrupted_pending_without_agent_idempotent(self):
+        """被中断的记录上 pending 不带 dispatch_agent → 仍是重复登记
+        （幂等）：review 原样（dispatch 仍 interrupted）、零新事件。"""
+        self.start()
+        self.validated_task()
+        st = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                "pending", dispatch_agent="agent-8",
+                                interrupted=True)
+        again = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                   "pending")
+        self.assertEqual(again["review"], st["review"])
+        self.assertEqual(self.journal_names().count("review_recorded"), 1)
+
+    def test_review_dispatched_repeat_pending_idempotent(self):
+        """已在途（dispatched）的 pending 记录重复登记同一裁决 → 幂等
+        （回到 dispatched 后再登记不再写入）：记录原样、零新事件。"""
+        self.start()
+        self.validated_task()
+        st = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                "pending", dispatch_agent="agent-8",
+                                interrupted=True)
+        self.assertEqual(st["review"]["dispatch"],
+                         {"agent_id": "agent-8",
+                          "state": "interrupted"})
+        resumed = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                     "pending", dispatch_agent="agent-8")
+        self.assertEqual(resumed["review"]["dispatch"],
+                         {"agent_id": "agent-8", "state": "dispatched"})
+        again = task.record_review(self.repo, "t-main", "glm-reviewer",
+                                   "pending", dispatch_agent="agent-8")
+        self.assertEqual(again["review"], resumed["review"])
+        self.assertEqual(self.journal_names().count("review_recorded"), 2)
+
     def test_review_shape_gates(self):
         self.start()
         self.validated_task()
@@ -2197,6 +2272,261 @@ class TestWakeAndStatus(GitTaskCase):
         task.arm_wake(self.repo, "t-auto", "carrier-bg-2", "w2")
         st = task.set_status(self.repo, "t-auto", "active")
         self.assertEqual(st["resume"]["wake_state"], "armed")
+
+
+class TestContinuityGate(GitTaskCase):
+    """reserve 的延续性闸（ContinuityRefused / _ensure_continuity）。
+
+    自动任务夹具照既有 resume 测试的构造：start_task 的 options 带
+    resume={"mode": "auto", "max": N}，arm_wake 用未来时刻武装（过去
+    时刻构造 expired）。
+    """
+
+    def test_reserve_refuses_unarmed_auto_without_verdict(self):
+        self.start(task_id="t-auto", resume={"mode": "auto", "max": 3})
+        self.make_batch("t-auto")
+        with self.assertRaises(task.ContinuityRefused) as cm:
+            task.reserve(self.repo, "t-auto", 1)
+        verdict = cm.exception.verdict
+        self.assertEqual(sorted(verdict.keys()),
+                         sorted(continuity.VERDICT_KEYS))
+        self.assertIs(verdict["required"], True)
+        self.assertEqual(verdict["state"], "unarmed")
+        self.assertEqual(verdict["reason"], "not_armed")
+        self.assertIsNone(verdict["carrier_id"])
+        self.assertIsNone(verdict["wake_at"])
+        self.assertIsNone(verdict["liveness"])
+        self.assertIsNone(verdict["wake"])
+        # 拒绝零副作用：预约未取得、守卫未持有、无 batch_reserved 事件
+        st = state.load_state(self.repo, "t-auto")
+        self.assertEqual(st["batches"][0]["reservation"], "none")
+        self.assertIsNone(writer_guard.inspect(self.canonical()))
+        self.assertEqual(self.journal_names("t-auto"),
+                         ["task_started", "batch_compiled"])
+
+    def test_reserve_armed_future_passes_gate(self):
+        self.start(task_id="t-auto", resume={"mode": "auto", "max": 3})
+        task.arm_wake(self.repo, "t-auto", "carrier-bg-1", wake_at_iso(3600))
+        self.make_batch("t-auto")
+        st = task.reserve(self.repo, "t-auto", 1)
+        self.assertEqual(st["batches"][0]["reservation"], "reserved")
+        holder = writer_guard.inspect(self.canonical())
+        self.assertEqual(holder["task_id"], "t-auto")
+        self.assertEqual(self.journal_names("t-auto")[-1], "batch_reserved")
+
+    def test_reserve_expired_wake_refused(self):
+        self.start(task_id="t-auto", resume={"mode": "auto", "max": 3})
+        wake_at = wake_at_iso(-3600)
+        task.arm_wake(self.repo, "t-auto", "carrier-bg-1", wake_at)
+        self.make_batch("t-auto")
+        with self.assertRaises(task.ContinuityRefused) as cm:
+            task.reserve(self.repo, "t-auto", 1)
+        verdict = cm.exception.verdict
+        self.assertIs(verdict["required"], True)
+        self.assertEqual(verdict["state"], "unarmed")
+        self.assertEqual(verdict["reason"], "expired")
+        self.assertEqual(verdict["carrier_id"], "carrier-bg-1")
+        self.assertEqual(verdict["wake_at"], wake_at)
+        # 拒绝零副作用：预约未取得、守卫未持有、无 batch_reserved 事件
+        self.assertEqual(
+            state.load_state(self.repo, "t-auto")["batches"][0]["reservation"],
+            "none")
+        self.assertIsNone(writer_guard.inspect(self.canonical()))
+        self.assertEqual(self.journal_names("t-auto")[-1], "batch_compiled")
+
+    def test_reserve_required_verdict_refused_with_same_object(self):
+        self.start(task_id="t-auto", resume={"mode": "auto", "max": 3})
+        self.make_batch("t-auto")
+        verdict = {
+            "required": True,
+            "state": "unarmed",
+            "reason": "carrier_not_running",
+            "carrier_id": "carrier-bg-1",
+            "wake_at": None,
+            "liveness": "absent",
+            "wake": None,
+        }
+        self.assertTrue(continuity.verdict_ok(verdict))
+        with self.assertRaises(task.ContinuityRefused) as cm:
+            task.reserve(self.repo, "t-auto", 1, continuity=verdict)
+        self.assertIs(cm.exception.verdict, verdict)
+        self.assertIn("unarmed", str(cm.exception))
+        self.assertIn("carrier_not_running", str(cm.exception))
+
+    def test_reserve_malformed_verdict_plain_value_error(self):
+        self.start(task_id="t-auto", resume={"mode": "auto", "max": 3})
+        self.make_batch("t-auto")
+        base = {
+            "required": True,
+            "state": "unarmed",
+            "reason": "not_armed",
+            "carrier_id": None,
+            "wake_at": None,
+            "liveness": None,
+            "wake": None,
+        }
+        missing = dict(base)
+        del missing["wake"]
+        not_bool = dict(base)
+        not_bool["required"] = 1
+        wrong_required = dict(base)
+        wrong_required["required"] = False
+        for bad in (missing, not_bool, wrong_required):
+            with self.assertRaises(ValueError) as cm:
+                task.reserve(self.repo, "t-auto", 1, continuity=bad)
+            self.assertNotIsInstance(cm.exception, task.ContinuityRefused)
+            self.assertIn("verdict", str(cm.exception))
+        # 拒绝零副作用：预约未取得
+        self.assertEqual(
+            state.load_state(self.repo, "t-auto")["batches"][0]["reservation"],
+            "none")
+
+    def test_reserve_waived_verdict_passes(self):
+        self.start(task_id="t-auto", resume={"mode": "auto", "max": 3})
+        self.make_batch("t-auto")
+        waived = continuity.not_required(continuity.STATE_WAIVED,
+                                         "budget_exhausted")
+        st = task.reserve(self.repo, "t-auto", 1, continuity=waived)
+        self.assertEqual(st["batches"][0]["reservation"], "reserved")
+        self.assertEqual(writer_guard.inspect(self.canonical())["task_id"],
+                         "t-auto")
+
+    def test_reserve_manual_mode_not_gated(self):
+        self.start(task_id="t-manual")
+        self.make_batch("t-manual")
+        st = task.reserve(self.repo, "t-manual", 1)
+        self.assertEqual(st["batches"][0]["reservation"], "reserved")
+
+    def test_reserve_idempotent_path_gated_after_disarm(self):
+        self.start(task_id="t-auto", resume={"mode": "auto", "max": 3})
+        task.arm_wake(self.repo, "t-auto", "carrier-bg-1", wake_at_iso(3600))
+        self.make_batch("t-auto")
+        task.reserve(self.repo, "t-auto", 1)
+        # 直改盘面撤掉计时器（武装过的任务没有「撤计时器」正门入口）
+        self.patch_resume_field("wake_state", "none", task_id="t-auto")
+        with self.assertRaises(task.ContinuityRefused) as cm:
+            task.reserve(self.repo, "t-auto", 1)
+        self.assertEqual(cm.exception.verdict["reason"], "not_armed")
+        # 拒绝零副作用：预约与守卫原样保留（闸在守卫补回之前把关）
+        self.assertEqual(
+            state.load_state(self.repo, "t-auto")["batches"][0]["reservation"],
+            "reserved")
+        self.assertEqual(
+            writer_guard.inspect(self.canonical())["task_id"], "t-auto")
+
+    def test_release_and_mark_submit_not_gated(self):
+        # release_reservation：armed 任务 reserve 后撤计时器，释放照常
+        self.start(task_id="t-rel", resume={"mode": "auto", "max": 3})
+        task.arm_wake(self.repo, "t-rel", "carrier-bg-1", wake_at_iso(3600))
+        self.make_batch("t-rel")
+        task.reserve(self.repo, "t-rel", 1)
+        self.patch_resume_field("wake_state", "none", task_id="t-rel")
+        st = task.release_reservation(self.repo, "t-rel", 1)
+        self.assertEqual(st["batches"][0]["reservation"], "released")
+        self.assertIsNone(writer_guard.inspect(self.canonical()))
+        # mark_submit：unknown 保留预约、rejected 释放预约——均不问计时器
+        self.start(task_id="t-sub", resume={"mode": "auto", "max": 3})
+        task.arm_wake(self.repo, "t-sub", "carrier-bg-2", wake_at_iso(3600))
+        self.make_batch("t-sub")
+        task.reserve(self.repo, "t-sub", 1)
+        self.patch_resume_field("wake_state", "none", task_id="t-sub")
+        st = task.mark_submit(self.repo, "t-sub", 1, "unknown")
+        self.assertEqual(st["batches"][0]["submit"], "unknown")
+        self.assertEqual(st["batches"][0]["reservation"], "reserved")
+        st = task.mark_submit(self.repo, "t-sub", 1, "rejected")
+        self.assertEqual(st["batches"][0]["reservation"], "released")
+
+
+class TestWakeFired(GitTaskCase):
+    """record_wake_fired：定时唤醒到点记账（计数档 counted=True 落
+    wake_resumed；巡视档 counted=False 落 wake_patrol、不消耗预算）。"""
+
+    def test_wake_fired_counted_counts_and_journals_wake_resumed(self):
+        self.start(task_id="t-auto", resume={"mode": "auto", "max": 2})
+        task.arm_wake(self.repo, "t-auto", "carrier-bg-1", wake_at_iso(3600))
+        st = task.record_wake_fired(self.repo, "t-auto", "carrier-bg-1",
+                                    counted=True)
+        self.assertEqual(st["resume"]["count"], 1)
+        self.assertEqual(st["resume"]["wake_state"], "fired")
+        self.assertEqual(st["resume"]["carrier_id"], "carrier-bg-1")
+        last = journal.read_events(self.repo, "t-auto")[-1]
+        self.assertEqual(last["event"], "wake_resumed")
+        self.assertEqual(last["count"], 1)
+        self.assertEqual(last["max"], 2)
+        self.assertEqual(last["carrier_id"], "carrier-bg-1")
+
+    def test_wake_fired_patrol_keeps_count_and_journals_wake_patrol(self):
+        self.start(task_id="t-auto", resume={"mode": "auto", "max": 2})
+        task.arm_wake(self.repo, "t-auto", "carrier-bg-1", wake_at_iso(3600))
+        st = task.record_wake_fired(self.repo, "t-auto", "carrier-bg-1",
+                                    counted=False)
+        self.assertEqual(st["resume"]["count"], 0)
+        self.assertEqual(st["resume"]["wake_state"], "fired")
+        last = journal.read_events(self.repo, "t-auto")[-1]
+        self.assertEqual(last["event"], "wake_patrol")
+        self.assertEqual(last["count"], 0)
+        self.assertEqual(last["max"], 2)
+        self.assertEqual(last["carrier_id"], "carrier-bg-1")
+
+    def test_wake_fired_carrier_mismatch_zero_writes(self):
+        self.start(task_id="t-auto", resume={"mode": "auto", "max": 2})
+        task.arm_wake(self.repo, "t-auto", "carrier-bg-1", wake_at_iso(3600))
+        before = self.state_bytes("t-auto")
+        with self.assertRaises(ValueError) as cm:
+            task.record_wake_fired(self.repo, "t-auto", "carrier-bg-9",
+                                   counted=True)
+        self.assertIn("carrier", str(cm.exception))
+        self.assertEqual(self.state_bytes("t-auto"), before)
+        self.assertEqual(self.journal_names("t-auto"),
+                         ["task_started", "wake_armed"])
+
+    def test_wake_fired_budget_gate_counts_only_when_counted(self):
+        self.start(task_id="t-auto", resume={"mode": "auto", "max": 1})
+        task.arm_wake(self.repo, "t-auto", "carrier-bg-1", wake_at_iso(3600))
+        task.record_wake_resumed(self.repo, "t-auto", "carrier-bg-1")
+        # count == max：重新武装后 counted=True 拒绝（预算耗尽，零写入）
+        task.arm_wake(self.repo, "t-auto", "carrier-bg-1", wake_at_iso(7200))
+        before = self.state_bytes("t-auto")
+        with self.assertRaises(ValueError) as cm:
+            task.record_wake_fired(self.repo, "t-auto", "carrier-bg-1",
+                                   counted=True)
+        self.assertIn("budget", str(cm.exception))
+        self.assertEqual(self.state_bytes("t-auto"), before)
+        # counted=False 在 count == max 照常成功（巡视唤醒不消耗预算）
+        st = task.record_wake_fired(self.repo, "t-auto", "carrier-bg-1",
+                                    counted=False)
+        self.assertEqual(st["resume"]["count"], 1)
+        self.assertEqual(st["resume"]["wake_state"], "fired")
+        self.assertEqual(self.journal_names("t-auto")[-1], "wake_patrol")
+
+    def test_wake_fired_shape_and_freeze_gates(self):
+        # counted / carrier_id 形状闸（先于任务存在性检查）
+        self.start(task_id="t-auto", resume={"mode": "auto", "max": 2})
+        task.arm_wake(self.repo, "t-auto", "carrier-bg-1", wake_at_iso(3600))
+        for bad in (1, "yes", None):
+            with self.assertRaises(ValueError) as cm:
+                task.record_wake_fired(self.repo, "t-auto", "carrier-bg-1",
+                                       counted=bad)
+            self.assertIn("counted", str(cm.exception))
+        for bad in ("", None, 42):
+            with self.assertRaises(ValueError) as cm:
+                task.record_wake_fired(self.repo, "t-auto", bad,
+                                       counted=True)
+            self.assertIn("carrier_id", str(cm.exception))
+        # 手动档拒绝；任务缺失拒绝；终态冻结拒绝
+        self.start(task_id="t-manual")
+        with self.assertRaises(ValueError) as cm:
+            task.record_wake_fired(self.repo, "t-manual", "carrier-bg-1",
+                                   counted=True)
+        self.assertIn('resume.mode "auto"', str(cm.exception))
+        with self.assertRaises(ValueError):
+            task.record_wake_fired(self.repo, "ghost", "carrier-bg-1",
+                                   counted=True)
+        self.start(task_id="t-term", resume={"mode": "auto", "max": 2})
+        task.complete(self.repo, "t-term")
+        with self.assertRaises(ValueError):
+            task.record_wake_fired(self.repo, "t-term", "carrier-bg-1",
+                                   counted=True)
 
 
 class TestDerivedHelpers(unittest.TestCase):

@@ -19,8 +19,11 @@ tempdir）。
   - family：provider 层取探测名，cache 层取缓存 provider 键，无数据
     → None；未知 provider 键 → None；
   - now 注入贯通：reset_at 的「未来」判定随注入 now 走；
-  - 机械断言：runtime/quota 包外的生产代码对 quota 的引用只有
-    resolve_window。
+  - cached_reset_at：只读缓存文件的离线 reset_at 提示面（有效缓存 +
+    dict snapshot → 快照的最早未来 reset；无缓存 / 损坏 / snapshot 非
+    dict → None；凭证解析零调用——离线承诺）；
+  - 机械断言：runtime/quota 包外的生产代码对 quota 的引用只有两个
+    包外公共入口 resolve_window 与 cached_reset_at。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_quota_window -v
@@ -345,8 +348,67 @@ class DegradationTest(WindowCase):
         self.assertEqual(result["reset_at"], "2026-09-01T15:00:00Z")
 
 
+class CachedResetAtTests(WindowCase):
+    """cached_reset_at：只读缓存文件的离线 reset_at 提示面。"""
+
+    def test_future_reset_from_fixture_cache(self):
+        # 夹具缓存（同身份新鲜缓存）→ 快照里 five_hour 窗口的
+        # reset_at 原样给出；凭证解析从未被调用（离线承诺）
+        self.write_cache("PRESSURE", fetched_at=NOW_MS_ISO)
+        with mock.patch.object(
+                resolver, "resolve_credential",
+                side_effect=AssertionError("must stay offline")) as cred:
+            self.assertEqual(
+                resolver.cached_reset_at(self.root, now=NOW),
+                "2026-09-01T15:00:00Z")
+        cred.assert_not_called()
+
+    def test_past_reset_gives_none(self):
+        # 快照的 reset 已早于注入 now → earliest_future_reset_at 给 None
+        snapshot = dict(GOOD_SNAPSHOT, windows=[dict(
+            GOOD_SNAPSHOT["windows"][0], reset_at="2026-09-01T09:00:00Z")])
+        self.write_cache("PRESSURE", fetched_at=NOW_MS_ISO,
+                         snapshot=snapshot)
+        self.assertIsNone(resolver.cached_reset_at(self.root, now=NOW))
+
+    def test_no_cache_gives_none(self):
+        self.assertIsNone(resolver.cached_reset_at(self.root, now=NOW))
+
+    def test_corrupt_cache_gives_none(self):
+        os.makedirs(os.path.dirname(resolver._cache_path(self.root)),
+                    exist_ok=True)
+        Path(resolver._cache_path(self.root)).write_bytes(b"{broken json")
+        self.assertIsNone(resolver.cached_reset_at(self.root, now=NOW))
+
+    def test_snapshot_not_dict_gives_none(self):
+        # snapshot 非 dict（如 list）→ None（绝不把非法快照喂给 parser）
+        payload = {
+            "provider": "zai", "fetched_at": NOW_MS_ISO,
+            "snapshot": [1, 2], "status": "PRESSURE",
+        }
+        os.makedirs(os.path.dirname(resolver._cache_path(self.root)),
+                    exist_ok=True)
+        Path(resolver._cache_path(self.root)).write_text(
+            json.dumps(payload), encoding="utf-8")
+        self.assertIsNone(resolver.cached_reset_at(self.root, now=NOW))
+
+    def test_now_passthrough_iso_string(self):
+        # now 透传：ISO 串与 datetime 等价（ISO 串按 UTC 解析）
+        self.write_cache("PRESSURE", fetched_at=NOW_MS_ISO)
+        self.assertEqual(
+            resolver.cached_reset_at(
+                self.root, now="2026-09-01T10:00:00.000Z"),
+            "2026-09-01T15:00:00Z")
+
+    def test_zero_secret_material_in_output(self):
+        # 凭证安全：离线面绝不解析凭证，输出串是 provider 观测原样
+        self.write_cache("PRESSURE", fetched_at=NOW_MS_ISO)
+        self.assertEqual(resolver.cached_reset_at(self.root, now=NOW),
+                         "2026-09-01T15:00:00Z")
+
+
 class FamilyAndMechanicalTest(WindowCase):
-    """family 键输出面 + 包外生产代码只经 resolve_window 引用 quota。"""
+    """family 键输出面 + 包外生产代码只经两个公共入口引用 quota。"""
 
     def test_result_has_exactly_five_keys(self):
         with self.patch_credential(key=None):
@@ -397,12 +459,16 @@ class FamilyAndMechanicalTest(WindowCase):
                 if names != ["resolver"]:
                     offenders.append(
                         "%s: from runtime.quota import %s" % (path, names))
-            # 使用级：quota resolver 名字的属性访问只能是 resolve_window
+            # 使用级：quota resolver 名字的属性访问只能是两个包外公共
+            # 入口——观测面 resolve_window 与离线提示面 cached_reset_at
+            # （continuity-core 规格新增的离线 reset_at 读取面；也仅
+            # 仅这两个，其余属性访问一律点名）
             if re.search(r"^\s*from\s+runtime\.quota\s+import\s+resolver\s*$",
                          text, re.MULTILINE):
+                allowed = ("resolve_window", "cached_reset_at")
                 for attr in re.finditer(r"\bresolver\.(\w+)\s*[(.=]",
                                         text):
-                    if attr.group(1) != "resolve_window":
+                    if attr.group(1) not in allowed:
                         offenders.append(
                             "%s: resolver.%s" % (path, attr.group(1)))
         self.assertEqual(offenders, [])

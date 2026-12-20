@@ -124,7 +124,7 @@ class TestAppendEvent(JournalTestCase):
                 journal.append_event(self.root, TASK_ID, {"event": bad_name})
             self.assertIn("allowed task events", str(cm.exception))
         self.assertFalse(journal.journal_path(self.root, TASK_ID).exists())
-        # 恰十二名逐一合法写入（词汇内不受限）
+        # 恰十三名逐一合法写入（词汇内不受限）
         for name in journal.TASK_EVENTS:
             journal.append_event(self.root, TASK_ID, {"event": name})
         names = [e["event"] for e in journal.read_events(self.root, TASK_ID)]
@@ -147,6 +147,22 @@ class TestAppendEvent(JournalTestCase):
                                  {"event": "workflow_started"})
         self.assertIn("workflow_started", str(cm.exception))
         self.assertNotIn("workflow_started", journal.TASK_EVENTS)
+
+    def test_wake_patrol_appendable_and_read_back(self):
+        """v3.2 词汇新增 wake_patrol：可追加、读回同名（巡视唤醒不计数）。"""
+        written = journal.append_event(
+            self.root, TASK_ID,
+            {"event": "wake_patrol", "count": 0, "max": 3,
+             "carrier_id": "carrier-bg-1"})
+        self.assertEqual(written["event"], "wake_patrol")
+        self.assertEqual(written.get("count"), 0)
+        self.assertEqual(written.get("max"), 3)
+        self.assertEqual(written.get("carrier_id"), "carrier-bg-1")
+        events = journal.read_events(self.root, TASK_ID)
+        self.assertEqual([e["event"] for e in events], ["wake_patrol"])
+        self.assertEqual(events[0]["count"], 0)
+        self.assertEqual(events[0]["max"], 3)
+        self.assertEqual(events[0]["carrier_id"], "carrier-bg-1")
 
     def test_append_creates_missing_dirs(self):
         path = journal.journal_path(self.root, "deep/nested-task-9f8e7d")

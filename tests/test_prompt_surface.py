@@ -386,5 +386,108 @@ class WorkflowToolSurfaceTest(unittest.TestCase):
                          "该行应恰为两格(三个竖线): %r" % rows[0])
 
 
+class ContinuitySurfaceTest(unittest.TestCase):
+    """续跑计时器默认且机械强制：技能在分析前先武装任务前计时器，reserve
+    与 Stop 守卫在未武装时拒绝 / 拦停，唤醒只有给主会话派了活才计数；
+    运行手册写明预算口径与排障行，且每张表的每一行竖线数与表头一致
+    （未转义的竖线会让渲染器丢掉整格）。"""
+
+    SKILL_ANCHORS = (
+        ("timer before analysis", "## Resume timer first"),
+        ("pre-task plan command", "`<cli> wake --pre-task`"),
+        ("before reading anything", "before you read anything"),
+        ("pre-task registration",
+         "`<cli> wake --pre-task --armed <carrier_id> --wake-at <wake_at>`"),
+        ("registration verifies the process",
+         "refuses a carrier whose process is not running"),
+        ("start adopts the pre-task timer", "`wake.action` `adopted`"),
+        ("reserve gated on the timer",
+         "it is refused while the task's resume timer is not armed"),
+        ("refusal carries the timer", "the refusal carries the timer as `wake`"),
+        ("stop guard holds the turn", "the guard holds the turn"),
+        ("patrol wakes cost nothing", "`action` `patrol`"),
+        ("only work counts", "only that counts against the budget"),
+        ("pre-task wake line",
+         "pre-task timer: run python3 <cli> wake --pre-task --carrier <id>"),
+        ("stop the carrier's background task",
+         "stop the background task you started for the carrier its output names"),
+        ("[3] release and park before the /workflow line",
+         "Release the reservation (`<cli> reserve <task_id> --batch <k> --release`), park the task"),
+        ("adopted carrier is the pre-task background task",
+         "the background task you started under *Resume timer first* is the carrier"),
+        ("interrupted review goes back in flight",
+         "Once the reviewer runs again, record"),
+        ("pre-task line names the task after take-over",
+         "Its output names a `task_id` when `start` had taken that timer over"),
+    )
+    RUNBOOK_ANCHORS = (
+        ("armed verifies the process", "`verify_carrier`"),
+        ("enforced bullet", "- **Enforced**:"),
+        ("pre-task timer bullet", "- **Pre-task timer**:"),
+        ("only work counts", "hands the main session work counts"),
+        ("patrol vocabulary", "`action: patrol`"),
+        ("reserve refused row",
+         "`reserve` refused: the task has no resume timer armed"),
+        ("carrier not running row", "`reason` `carrier_not_running`"),
+        ("stop guard hold row",
+         "The turn is held: work outstanding and no resume timer armed"),
+        ("stop guard check", "**Timer**:"),
+        ("stop guard summary carries no count",
+         "All checks pass: the task is completed for you"),
+        ("waiting_user row names the continue",
+         "A continue the user asks for is `<cli> wake <task_id> --resume`"),
+        ("trouble row parks an active task only",
+         "when a task is already `active`, park it"),
+        ("pre-task line answered as the task's wake",
+         "it is answered as that task's wake"),
+        ("wake rows say when to run the line",
+         "Woken without a wake line: reply one line"),
+        ("review_verify row records the dispatch again",
+         "Once the reviewer runs again, record"),
+        ("waiting_user row has no timer", "No timer is armed here"),
+    )
+
+    def test_skill_md_has_continuity_anchors(self):
+        text = _read("skills/conductor/SKILL.md")
+        for semantic, anchor in self.SKILL_ANCHORS:
+            with self.subTest(semantic=semantic):
+                self.assertIn(
+                    anchor, text,
+                    "SKILL.md 缺续跑计时器锚 %r(语义 %s)" % (anchor, semantic))
+
+    def test_runbook_has_continuity_anchors(self):
+        text = _read("skills/conductor/references/runbook.md")
+        for semantic, anchor in self.RUNBOOK_ANCHORS:
+            with self.subTest(semantic=semantic):
+                self.assertIn(
+                    anchor, text,
+                    "runbook.md 缺续跑计时器锚 %r(语义 %s)" % (anchor, semantic))
+
+    def test_runbook_tables_are_well_formed(self):
+        # 每张表:首行是表头,其余每行的未转义竖线数(行内的 `\|` 是转义的
+        # 交替竖线,不计)必须与表头一致,多出的格会被渲染器丢弃
+        text = _read("skills/conductor/references/runbook.md")
+        lines = text.splitlines()
+        pipe_re = re.compile(r"(?<!\\)\|")
+        in_table = False
+        header_pipes = 0
+        tables = 0
+        for lineno, line in enumerate(lines, 1):
+            if not line.startswith("|"):
+                in_table = False
+                continue
+            pipes = len(pipe_re.findall(line))
+            if not in_table:
+                in_table = True
+                header_pipes = pipes
+                tables += 1
+            elif pipes != header_pipes:
+                self.fail(
+                    "runbook.md 第 %d 行未转义竖线数 %d 与表头 %d 不一致: %r"
+                    % (lineno, pipes, header_pipes, line))
+        self.assertGreaterEqual(
+            tables, 1, "runbook.md 未找到任何表格")
+
+
 if __name__ == "__main__":
     unittest.main()

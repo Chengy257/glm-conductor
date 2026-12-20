@@ -336,6 +336,76 @@ class WorkflowOnDemandDocsTest(unittest.TestCase):
             "Read in the host's 4.2.1 code: the registration of the tools", arch)
         self.assertIn("send `/glm-conductor <your request>` again", trouble)
 
+class ContinuityDocsTest(unittest.TestCase):
+    """续跑计时器默认且强制：两份 README 的功能条目、配置表与命令表，排障
+    文档的拒绝行，架构文档的模块与规则都写到；四份文档里每张表的每一行
+    未转义竖线数与表头一致（未转义的竖线会让渲染器丢掉整格）。"""
+
+    DOCS = ("README.md", "README.zh-CN.md", "docs/architecture.md",
+            "docs/troubleshooting.md")
+
+    def test_readmes_carry_the_timer_feature_and_config(self):
+        for name, feature, counted, waiver, carrier_off in (
+                ("README.md", "A resume timer by default, enforced",
+                 "hands the main session work",
+                 "both let the task through and say so",
+                 "set `verify_carrier` to `false`"),
+                ("README.zh-CN.md", "续跑计时器是默认项，且强制执行",
+                 "给主会话派了活",
+                 "两者都放行并说明原因",
+                 "把 `verify_carrier` 设为 `false`")):
+            text = (REPO_ROOT / name).read_text(encoding="utf-8")
+            with self.subTest(doc=name):
+                self.assertIn(feature, text)
+                self.assertIn("`verify_carrier`", text)
+                self.assertIn("wake --pre-task", text)
+                self.assertIn(counted, text)
+                self.assertIn(waiver, text)
+                self.assertIn(carrier_off, text)
+
+    def test_troubleshooting_explains_the_timer_refusals(self):
+        text = (REPO_ROOT / "docs" / "troubleshooting.md").read_text(
+            encoding="utf-8")
+        self.assertIn(
+            "`reserve` refused: the task has no resume timer armed", text)
+        self.assertIn("no process carrying the carrier", text)
+        self.assertIn(
+            "the turn is held: work outstanding and no resume timer armed",
+            text)
+
+    def test_architecture_states_the_enforcement(self):
+        text = (REPO_ROOT / "docs" / "architecture.md").read_text(
+            encoding="utf-8")
+        for anchor in ("`continuity.py`", "`timer_probe.py`", "`wake_patrol`",
+                       "closed vocabulary of thirteen events",
+                       "dispatches nothing and ends no turn",
+                       "not exercised on a live host",
+                       "takes that timer over; from then on the same line"):
+            with self.subTest(anchor=anchor):
+                self.assertIn(anchor, text)
+
+    def test_document_tables_are_well_formed(self):
+        # 未转义竖线 = 前面不是反斜杠的竖线；表格 = 连续以 | 开头的行
+        for name in self.DOCS:
+            lines = (REPO_ROOT / name).read_text(
+                encoding="utf-8").splitlines()
+            header = None
+            tables = 0
+            for number, line in enumerate(lines, 1):
+                if not line.startswith("|"):
+                    header = None
+                    continue
+                pipes = len(re.findall(r"(?<!\\)\|", line))
+                if header is None:
+                    header, tables = pipes, tables + 1
+                    continue
+                self.assertEqual(
+                    pipes, header,
+                    "%s:%d has %d unescaped pipes, its header has %d"
+                    % (name, number, pipes, header))
+            with self.subTest(doc=name):
+                self.assertGreater(tables, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

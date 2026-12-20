@@ -26,6 +26,9 @@
       task_finished 事件）；final_review=False → 无评审也 allow；零
       run 的任务永不满足完成（无 run 拦截）；
     - 拒绝面：任务缺失 / state.json 损坏 → ValueError；
+    - 延续性 hold（continuity，本块新增）：自动续跑任务在途未武装 →
+      hold 记录恰形（decision block / check continuity / detail 恰
+      {carrier_id, reason, timer} 三键）；
     - hook 外壳（子进程）：无活跃任务静默放行；waiting_user 停泊态放
       行；失败任务 stdout 恰单行 block JSON（状态不变）；全过任务经钩
       子完成 + 守卫释放；corrupt / orphaned 仅 stderr 提示不拦；空串
@@ -40,10 +43,14 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]
@@ -53,6 +60,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]
 
 from tests import support_v32 as support  # noqa: E402
 from runtime import completion, state, task, writer_guard  # noqa: E402
+from runtime import config, continuity  # noqa: E402
+from runtime.quota import resolver  # noqa: E402
 import stop_gate  # noqa: E402
 
 # 理由文案断言与 runtime.completion 模板单源对齐（派生稳定短语，不在
@@ -599,6 +608,61 @@ class TestEvaluateRefusals(CompletionGuardCase):
         path.write_text("{不是 JSON", encoding="utf-8")
         with self.assertRaises(ValueError):
             stop_gate.evaluate_completion(self.repo, "corrupt-task")
+
+
+# —— 7b. 延续性 hold（continuity）：放行前的延续性闸 —— 
+
+def _iso_ahead(seconds):
+    """当前 UTC 时刻偏移 seconds 秒的 ISO8601 串（毫秒精度 Z 形态）。"""
+    moment = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    return "%s.%03dZ" % (moment.strftime("%Y-%m-%dT%H:%M:%S"),
+                         moment.microsecond // 1000)
+
+
+class TestContinuityHold(CompletionGuardCase):
+    """continuity hold 记录形状：block + check continuity + detail 恰
+    {carrier_id, reason, timer} 三键。
+
+    夹具照 tests/test_completion.py 的 ContinuityHoldCase 口径：ENV_HOME
+    隔离 + cached_reset_at 注入一小时后的未来 reset；自动任务经
+    start_task 正门建（resume={"mode": "auto", "max": 3}），reserve 以
+    豁免 verdict 放行（not_required(STATE_WAIVED, "test")）。
+    """
+
+    def setUp(self):
+        CompletionGuardCase.setUp(self)
+        home = tempfile.mkdtemp(prefix="glm-guardcont-home-")
+        self.addCleanup(shutil.rmtree, home, True)
+        env_patch = mock.patch.dict(os.environ, {config.ENV_HOME: home})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        reset_patch = mock.patch.object(resolver, "cached_reset_at",
+                                        return_value=_iso_ahead(3600))
+        reset_patch.start()
+        self.addCleanup(reset_patch.stop)
+
+    def test_hold_record_has_three_key_detail(self):
+        """自动任务在途未武装 → hold 记录 decision block / check
+        continuity / detail 恰三键 {carrier_id, reason, timer}。"""
+        options = {"policy": support.policy(),
+                   "roles": support.roles(),
+                   "resume": {"mode": "auto", "max": 3}}
+        task.start_task(self.repo, self.tid, "延续性 hold 形状测试任务",
+                        [self.node()], options)
+        number = support.compile_batch(self.repo, self.tid, [self.node()])
+        task.reserve(self.repo, self.tid, number,
+                     continuity=continuity.not_required(
+                         continuity.STATE_WAIVED, "test"))
+        support.bind(self.repo, self.tid, number, "run-1")
+        support.report(self.repo, self.tid, number, "run-1", "running")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "continuity")
+        self.assertEqual(
+            set(result["detail"]), {"carrier_id", "reason", "timer"})
+        self.assertEqual(result["detail"]["timer"], "not armed")
+        self.assertIsNone(result["detail"]["carrier_id"])
+        self.assertEqual(result["detail"]["reason"], "not_armed")
 
 
 # —— 8. hook 外壳（子进程冒烟） ——

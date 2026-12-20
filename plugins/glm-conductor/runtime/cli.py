@@ -46,10 +46,12 @@ OwnershipConflictError / OwnershipError 不是 ValueError 子类，统一
     友好，沿用 v2 CLI 的既有风格）。
 
 依赖：
-    仅 Python 3 标准库（copy / datetime / json / os / pathlib / sys）
+    仅 Python 3 标准库（copy / datetime / json / os / pathlib / re /
+    subprocess / sys / uuid）
     + runtime.config / runtime.messages / runtime.resume / runtime.state
     + 各命令函数体内按需 runtime.task / runtime.delivery /
       runtime.recovery / runtime.writer_guard / runtime.completion /
+      runtime.continuity / runtime.timer_probe /
       runtime.workflow.compiler / runtime.ownership /
       runtime.quota.resolver；零第三方依赖，3.7 兼容语法。
 """
@@ -59,7 +61,9 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
+import uuid
 from datetime import datetime, timezone
 
 # 接线插件根以复用 runtime（CLI 脚本与 runtime/ 同插件）
@@ -808,8 +812,22 @@ def _cmd_start(args):
         raise
 
     # 8) 续跑武装指令（auto 模式才规划唤醒；peak 配置随之生效——
-    #    唤醒落在高峰窗口内即推迟到窗口结束 + 宽限分钟）
+    #    唤醒落在高峰窗口内即推迟到窗口结束 + 宽限分钟）。先看盘上有
+    #    没有任务前计时器（wake --pre-task 登记的那条）：有且可用 →
+    #    start 收编它（arm_wake 落任务账，记录随之摘除），不再新规划；
+    #    无 / 已到点 / 载体已死 → 照旧规划新计时器
+    adopted = None
     if merged["auto_resume"]:
+        from runtime import continuity
+        adopted = continuity.take_pre_task(
+            repo, now=_utc_now(),
+            verify=bool(merged.get("verify_carrier")))
+    if adopted is not None:
+        st = task.arm_wake(repo, task_id, adopted["carrier_id"],
+                           adopted["wake_at"])
+        wake = {"action": "adopted", "carrier_id": adopted["carrier_id"],
+                "wake_at": adopted["wake_at"]}
+    elif merged["auto_resume"]:
         from runtime.quota import resolver
         reset_at = resolver.resolve_window(repo)["reset_at"]
         wake = resume.arm_instruction(
@@ -915,6 +933,13 @@ def _task_card(task_id, goal, policy, roles, nodes, wake, trust,
         first_wake = moment.astimezone().strftime("%H:%M")
         resume_line = "on (budget %s, first wake %s)" % (
             policy.get("max_resumes"), first_wake)
+    elif wake.get("action") == "adopted":
+        # 收编的任务前计时器（start 之前 wake --pre-task 登记的那条）
+        moment = resume.parse_iso_utc(wake["wake_at"])
+        first_wake = moment.astimezone().strftime("%H:%M")
+        resume_line = ("on (budget %s, first wake %s,"
+                       " pre-task timer taken over)"
+                       % (policy.get("max_resumes"), first_wake))
     else:
         resume_line = "off (%s)" % wake.get("reason", "manual")
     if isinstance(trust, dict) and trust.get("trusted"):
@@ -1230,11 +1255,54 @@ def _cmd_compile(args):
 # —— reserve / launch / result ——
 # ============================================================
 
+# ============================================================
+# —— 延续性闸的 CLI 面（reserve / wake 共用的两个助手） ——
+# ============================================================
+
+def _verify_carrier(repo, carrier_id) -> "str | None":
+    """wake --armed / 任务前计时器登记前的载体核实 → 探针三态或 None。
+
+    verify_carrier 为假 → 不发起探针，恒返回 None（配置声明了不核
+    实——一律按「无法核实」放行）；否则 timer_probe.running(carrier_
+    id, retry_seconds=0.5) 现探一次：state 为 absent → ValueError
+    （英文，点名载体 id 与进程表 method——先照 wake 计划的 command
+    把后台命令跑起来，再回来登记）；running / unknown → 原样返回该
+    state。timer_probe 在函数体内 import（模块级补丁
+    runtime.timer_probe.running 在调用时生效）。
+    """
+    from runtime import timer_probe
+    cfg = config.load_config(repo)
+    if not cfg.get("verify_carrier"):
+        return None
+    result = timer_probe.running(carrier_id, retry_seconds=0.5)
+    if result.get("state") == timer_probe.ABSENT:
+        raise ValueError(
+            messages.TASK_ARM_CARRIER_NOT_RUNNING
+            % (carrier_id, result.get("method")))
+    return result.get("state")
+
+
+def _continuity_summary(verdict) -> "dict | None":
+    """reserve 输出的判定摘要（恰四键 {"state", "reason", "carrier_id",
+    "liveness"}，取自 verdict 对应键；verdict 非 dict → None）。"""
+    if not isinstance(verdict, dict):
+        return None
+    return {
+        "state": verdict.get("state"),
+        "reason": verdict.get("reason"),
+        "carrier_id": verdict.get("carrier_id"),
+        "liveness": verdict.get("liveness"),
+    }
+
+
 def _cmd_reserve(args):
     """reserve <task_id> --batch <k> [--release | --unknown | --rejected]
     ：批次预约的四个动作——取得（无旗标）；明确从未提交（--release
     ）；宿主或用户明确拒绝、确认没有 run（--rejected）；提交结果未知
-    待核实（--unknown）。"""
+    待核实（--unknown）。延续性判定先只读本地额度缓存（零网络）：
+    已武装 / 手动档 / 不适用直接采信；只有需要规划计时器（unarmed /
+    waived）时才解析额度窗口（可能联网）；等用户 / 终态的任务由任务
+    层在延续性闸之前拒绝，这里不判定。"""
     positions, flags, _multi = _parse_args(
         "reserve", args,
         value_flags=("--batch", "--repo"),
@@ -1266,7 +1334,44 @@ def _cmd_reserve(args):
         _emit({"task_id": task_id, "batch": batch, "submit": "rejected",
                "reservation": "released"})
         return 0
-    st = task.reserve(repo, task_id, batch)
+    # 延续性判定先于预约（release / unknown / rejected 三分支已在上面
+    # 各自 return，不判）：盘上有可载入的 3.2 账本才判——缺任务（None）
+    # 与 pre-3.2 旧账本判定缺席（verdict None），照旧由任务层拒绝。判
+    # 定先只读本地额度缓存（零网络）；只有需要规划计时器（unarmed /
+    # waived）时才解析额度窗口（可能联网）；等用户 / 终态的任务由任
+    # 务层在延续性闸之前拒绝，这里不判定
+    st_pre = state.load_state(repo, task_id)
+    verdict = None
+    if (st_pre is not None and not _ledger_needs_migration(st_pre)
+            and st_pre.get("status") != "waiting_user"
+            and st_pre.get("status") not in state.TERMINAL_STATUSES):
+        from runtime import continuity
+        # 先只读本地额度缓存判定（零网络）：已武装 / 手动档 / 不适用直接
+        # 采信；只有需要规划计时器（unarmed / waived）时才解析额度窗口
+        # （可能联网），now 取联网之后的时刻。等用户 / 终态的任务由任务
+        # 层在延续性闸之前拒绝，这里不判定
+        verdict = continuity.evaluate_task(repo, st_pre, now=_utc_now())
+        if verdict.get("state") in (continuity.STATE_UNARMED,
+                                    continuity.STATE_WAIVED):
+            from runtime.quota import resolver
+            reset_at = resolver.resolve_window(repo)["reset_at"]
+            verdict = continuity.evaluate_task(
+                repo, st_pre, now=_utc_now(), reset_at=reset_at)
+    try:
+        st = task.reserve(repo, task_id, batch, continuity=verdict)
+    except task.ContinuityRefused as exc:
+        # 延续性拒绝：单行 JSON 带判定与现成的计时器计划（wake 键），
+        # 退出码 2；盘面零变更（任务层闸先于任何写盘抛出）
+        refused = exc.verdict if isinstance(exc.verdict, dict) else {}
+        _emit({
+            "task_id": task_id,
+            "batch": batch,
+            "error": str(exc),
+            "reservation": "none",
+            "continuity": refused,
+            "wake": refused.get("wake"),
+        })
+        return 2
     record = None
     for item in st.get("batches") or []:
         if isinstance(item, dict) and item.get("batch") == batch:
@@ -1278,6 +1383,7 @@ def _cmd_reserve(args):
         "batch": batch,
         "reservation": "reserved",
         "submit": record.get("submit") if record else None,
+        "continuity": _continuity_summary(verdict),
         "writer_guard": writer_guard.inspect(root),
     })
     return 0
@@ -1693,32 +1799,116 @@ def _cmd_status(args):
 
 
 # ============================================================
-# —— wake（四种互斥形态） ——
+# —— wake（四种互斥形态 + 任务前计时器三形态） ——
 # ============================================================
 
 def _cmd_wake(args):
     """wake <task_id> [--resume [--carrier <id>] | --wait |
     --armed <id> --wake-at <iso>]：四种互斥形态——只读判定（无标志）/
     置 waiting_user（--wait；计时中的载体一并清理并输出 stop 指令）/
-    统一继续入口（--resume；带 --carrier 时只有与当前武装的载体一致
-    才计数；waiting_user 的「继续」不消耗自动预算；active 的 auto 任
-    务预算用完时停泊进 waiting_user 并给出停计时器的 stop 指令）/
-    武装回执登记（--armed + --wake-at）。--resume 与只读形态的输出增
-    加 next_action（recovery.next_action）。"""
+    统一继续入口（--resume；带 --carrier 时按唤醒到点时任务的下一步
+    动作计数：WORK_ACTIONS 派活 → resume 计数，否则 patrol 零消耗；
+    不带载体同口径——只有给主会话派活时才计数，否则 patrol 不记账；
+    waiting_user 的「继续」不消耗自动预算；active 的 auto 任务预算用
+    完时停泊进 waiting_user 并给出停计时器的 stop 指令）/
+    武装回执登记（--armed + --wake-at；auto 模式的任务登记前核实载体
+    进程）。另有任务前计时器三形态（wake --pre-task，无 <task_id>）：
+    plan（单独给出）/ register（--armed + --wake-at）/ fired（
+    --carrier；载体已被某未完成任务收编时按该任务的 wake <task_id>
+    --resume --carrier <id> 应答，输出多带 line: "pre_task" 键）。
+    --resume 与只读形态的输出增加 next_action（recovery.next_action）。"""
     positions, flags, _multi = _parse_args(
         "wake", args,
         value_flags=("--armed", "--wake-at", "--carrier", "--repo"),
-        boolean_flags=("--resume", "--wait"),
+        boolean_flags=("--pre-task", "--resume", "--wait"),
         usage=messages.CLI_USAGE_WAKE)
-    if len(positions) != 1:
-        raise _UsageError(messages.CLI_USAGE_WAKE)
-    task_id = positions[0]
     repo = _resolve_repo(flags.get("--repo"))
-    from runtime import recovery, task
+    from runtime import continuity, recovery, task
 
     armed = flags.get("--armed")
     wake_at = flags.get("--wake-at")
     carrier = flags.get("--carrier")
+    # 任务前唤醒行是否按收编任务的 wake 应答（--pre-task --carrier 且
+    # 载体被某未完成任务收编时为真；其余形态恒假，输出不带 line 键）
+    pre_task_line = False
+    if flags.get("--pre-task"):
+        # —— 任务前计时器（无 <task_id>；计时器先于任何任务存在） ——
+        if positions:
+            raise _UsageError(messages.CLI_WAKE_PRE_TASK_WITH_TASK_ID)
+        # 互斥面：--resume / --wait 一律拒绝；--carrier 与 --armed 同
+        # 给拒绝（同一消息）；--wake-at 无 --armed 沿用既有用法拒绝
+        if flags.get("--resume") or flags.get("--wait"):
+            raise ValueError(messages.CLI_WAKE_PRE_TASK_FLAGS_EXCLUSIVE)
+        if carrier is not None and armed is not None:
+            raise ValueError(messages.CLI_WAKE_PRE_TASK_FLAGS_EXCLUSIVE)
+        if wake_at is not None and armed is None:
+            raise ValueError(messages.CLI_WAKE_AT_REQUIRES_ARMED)
+        if armed is not None and wake_at is None:
+            raise ValueError(messages.CLI_WAKE_ARMED_REQUIRES_WAKE_AT)
+        # 形态 2：--armed <carrier_id> --wake-at <iso>（登记任务前计
+        # 时器：先核实载体进程真的在跑，再原子写恰三键记录）
+        if armed is not None:
+            liveness = _verify_carrier(repo, armed)
+            continuity.record_pre_task(repo, armed, wake_at)
+            _emit({"scope": "pre_task", "action": "armed",
+                   "carrier_id": armed, "wake_at": wake_at,
+                   "liveness": liveness})
+            return 0
+        # 形态 3：--carrier <id>（任务前计时器到点应答）：记录与给定
+        # id 一致才摘除（计时器完成了它的职责）；stale 的到点不动盘
+        # 面。任务清单照读恢复摘要——有任务 → 按任务提示干活；没任
+        # 务 → 单行回复 + 重新武装任务前计时器。记录缺失但载体被某
+        # 未完成任务收编（start 接管了任务前计时器）→ 改答为该任务的
+        # wake <task_id> --resume --carrier <id>（主流程下方）
+        if carrier is not None:
+            record = continuity.load_pre_task(repo)
+            if isinstance(record, dict) \
+                    and record.get("carrier_id") == carrier:
+                continuity.clear_pre_task(repo)
+            else:
+                owner = continuity.task_owning_carrier(repo, carrier)
+                if owner is not None:
+                    # 这条任务前唤醒行属于一个已被 start 收编的计时器：后台
+                    # 命令里的唤醒行在收编时已定死，到点按该任务的
+                    # `wake <task_id> --resume --carrier <id>` 应答（记账 +
+                    # rearm），输出带 line: "pre_task" 说明来源
+                    positions = [owner]
+                    flags["--resume"] = True
+                    pre_task_line = True
+                else:
+                    tasks = recovery.build_recovery_summary(repo)["tasks"]
+                    hint = (messages.CLI_WAKE_PRE_TASK_HINT_TASKS
+                            if tasks
+                            else messages.CLI_WAKE_PRE_TASK_HINT_NONE)
+                    _emit({"scope": "pre_task", "action": "fired",
+                           "carrier_id": carrier, "stale": True,
+                           "tasks": tasks, "hint": hint})
+                    return 0
+            if not pre_task_line:
+                tasks = recovery.build_recovery_summary(repo)["tasks"]
+                hint = (messages.CLI_WAKE_PRE_TASK_HINT_TASKS if tasks
+                        else messages.CLI_WAKE_PRE_TASK_HINT_NONE)
+                _emit({"scope": "pre_task", "action": "fired",
+                       "carrier_id": carrier, "stale": False,
+                       "tasks": tasks, "hint": hint})
+                return 0
+        # 形态 1：plan（`wake --pre-task` 单独给出）：规划覆盖「任何
+        # 分析开始之前」空窗的计时器（无任务可判，只剩预算与规划两关）。
+        # 收编路径（pre_task_line 为真）不落回 plan——改道主流程按该
+        # 任务的 --resume --carrier 应答
+        if not pre_task_line:
+            cfg = config.load_config(repo)
+            from runtime.quota import resolver
+            reset_at = resolver.resolve_window(repo)["reset_at"]
+            plan = continuity.pre_task_plan(repo, cfg, reset_at,
+                                            now=_utc_now())
+            _emit(dict(plan, scope="pre_task"))
+            return 0
+
+    if len(positions) != 1:
+        raise _UsageError(messages.CLI_USAGE_WAKE)
+    task_id = positions[0]
+
     if carrier is not None and not flags.get("--resume"):
         raise ValueError(messages.CLI_WAKE_CARRIER_REQUIRES_RESUME)
     if wake_at is not None and armed is None:
@@ -1731,10 +1921,23 @@ def _cmd_wake(args):
     if len(given) > 1:
         raise ValueError(messages.CLI_WAKE_FLAGS_EXCLUSIVE)
 
-    # 形态 4：--armed <carrier_id> --wake-at <iso>（武装回执登记）
+    # 形态 4：--armed <carrier_id> --wake-at <iso>（武装回执登记）：
+    # 先看任务（缺任务 / 手动模式报自己的错，探针先不发起），auto 模
+    # 式才核实载体进程真的在跑（verify_carrier 开启时；absent → 拒绝
+    # 登记，先照 wake 计划的 command 把后台命令跑起来）
     if armed is not None:
+        st = state.load_state(repo, task_id)
+        if st is None:
+            raise ValueError(messages.CLI_TASK_MISSING % (task_id, repo))
+        block_pre = st.get("resume") if isinstance(st.get("resume"), dict) \
+            else {}
+        # 只有 auto 模式的任务登记计时器：手动模式 / 等用户的任务直接交给
+        # task.arm_wake 报它自己的原因，不先发起进程探针
+        liveness = (_verify_carrier(repo, armed)
+                    if block_pre.get("mode") == "auto" else None)
         st = task.arm_wake(repo, task_id, armed, wake_at)
-        _emit({"task_id": task_id, "resume": st.get("resume")})
+        _emit({"task_id": task_id, "resume": st.get("resume"),
+               "liveness": liveness})
         return 0
 
     # 形态 2：--wait（置 waiting_user；已是 waiting_user 幂等成功）。
@@ -1755,9 +1958,9 @@ def _cmd_wake(args):
                "wake": wake})
         return 0
 
-    # 形态 3：--resume（「继续」的统一入口；带 --carrier 时先经
-    # record_wake_resumed 的载体一致性校验，只有与当前武装载体一致才
-    # 计数——不一致抛 ValueError 退出码 2、零计数）
+    # 形态 3：--resume（「继续」的统一入口；带 --carrier 时按唤醒到点
+    # 时任务的下一步动作计数（WORK_ACTIONS 派活 → resume）或走巡视档
+    # （patrol，零计数）——载体不一致抛 ValueError 退出码 2、零计数）
     if flags.get("--resume"):
         st = state.load_state(repo, task_id)
         if st is None:
@@ -1773,14 +1976,19 @@ def _cmd_wake(args):
         mode = block.get("mode")
         count = block.get("count", 0)
         mx = block.get("max", 0)
+        action_word = "resume"
         if carrier is not None:
-            # 带载体：一致性校验与计数一并落账（waiting_user 转
+            # 带载体：唤醒到点时任务的下一步动作决定计数档（WORK_
+            # ACTIONS 派活动作 → resume 计数）或巡视档（其余 → patrol
+            # 零消耗）；一致性校验与计数一并落账（waiting_user 转
             # active 由领域层的事务内完成）；随后的 rearm 与输出取
             # 提交后的 resume 块
-            st = task.record_wake_resumed(repo, task_id,
-                                          carrier_id=carrier)
+            counted = recovery.next_action(st) in continuity.WORK_ACTIONS
+            st = task.record_wake_fired(repo, task_id, carrier,
+                                        counted=counted)
             block = st.get("resume") if isinstance(
                 st.get("resume"), dict) else {}
+            action_word = "resume" if counted else "patrol"
         elif status == "waiting_user":
             # 2) 用户的「继续」不消耗自动预算：只转回 active，不计数
             st = task.set_status(repo, task_id, "active")
@@ -1808,12 +2016,18 @@ def _cmd_wake(args):
             _emit(payload)
             return 0
         elif mode == "auto" and count < mx:
-            # 3) 唤醒回合里的自动续跑才计数（不带载体的旧口径）
-            st = task.record_wake_resumed(repo, task_id)
-            block = st.get("resume") if isinstance(
-                st.get("resume"), dict) else {}
+            # 3) 不带载体的续跑：只有给主会话派活时才计数——在途 / 终审
+            #    进行中 / 收尾在即 → patrol（不记账、不计数）
+            if recovery.next_action(st) in continuity.WORK_ACTIONS:
+                st = task.record_wake_resumed(repo, task_id)
+                block = st.get("resume") if isinstance(
+                    st.get("resume"), dict) else {}
+            else:
+                action_word = "patrol"
         # 再武装决策（auto 且预算有剩 → 下一条后台睡眠指令；否则
-        # none / manual 或 none / budget_exhausted）
+        # none / manual 或 none / budget_exhausted）。例外：任务已到
+        # ready_to_finish / terminal（收尾在即）时后台计划作废——
+        # 快完成的任务不需要下一条计时器
         from runtime.quota import resolver
         reset_at = resolver.resolve_window(repo)["reset_at"]
         rearm = resume.arm_instruction(
@@ -1823,15 +2037,25 @@ def _cmd_wake(args):
             now=_utc_now(), reset_at=reset_at,
             grace_minutes=cfg["wake_grace_minutes"],
             peak=cfg)
-        _emit({
+        if rearm.get("action") == "background" \
+                and recovery.next_action(st) in (
+                    recovery.NEXT_ACTION_READY_TO_FINISH,
+                    recovery.NEXT_ACTION_TERMINAL):
+            rearm = {"action": "none", "reason": "task_finishing"}
+        payload = {
             "task_id": task_id,
-            "action": "resume",
+            "action": action_word,
             "count": block.get("count"),
             "max": block.get("max"),
             "status": st.get("status"),
             "rearm": rearm,
             "next_action": recovery.next_action(st),
-        })
+        }
+        if pre_task_line:
+            # 收编的任务前唤醒行：输出多带 line 键说明来源（其余形态
+            # 的输出键保持原样）
+            payload["line"] = "pre_task"
+        _emit(payload)
         return 0
 
     # 形态 1：无标志（只读判定：不改动任务状态；会刷新额度窗口缓存
@@ -2325,6 +2549,56 @@ def _cmd_doctor(args):
             quota_detail += ("; peak hours until %s (UTC+8), automatic"
                              " resumes wait" % peak_end.strftime("%H:%M"))
     _check("quota", quota_status, quota_detail)
+
+    # timer_probe：起一个一次性 Python 子进程（命令行带唯一 marker），
+    # 经 timer_probe.running 核实进程表能否看到命令行，三档判定：
+    # 看得到 → ok（计时器进程可核实）；看不到而配置声明 verify_carrier
+    # 为假 → ok（宿主声明不核实，不是待办）；看不到且核实仍开启 →
+    # warn + 指引（verify_carrier 置假，否则每次载体核实都把计时器报
+    # 成不在跑）。子进程起不出（OSError / TypeError / ValueError，含
+    # sys.executable 报不出的解释器）不炸 doctor——child 记 None、
+    # 探针照跑。本检查永不 fail——顶层 ok 不受影响
+    from runtime import timer_probe
+    marker = "--glm-conductor-probe-" + uuid.uuid4().hex
+    child = None
+    try:
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)", marker],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, TypeError, ValueError):
+        # 解释器报不出 sys.executable（None）或以参数原因拒起子进程：
+        # child 记 None、探针照跑——doctor 不因起不出子进程而崩溃
+        child = None
+    try:
+        answer = timer_probe.running(marker)
+    finally:
+        # 子进程恒清理（探针炸掉也不残留睡眠三十秒的挂件）
+        if child is not None:
+            try:
+                child.terminate()
+            except Exception:
+                pass
+            try:
+                child.wait(timeout=5)
+            except Exception:
+                pass
+    probe_running = (isinstance(answer, dict)
+                     and answer.get("state") == timer_probe.RUNNING)
+    if probe_running:
+        _check("timer_probe", "ok",
+               "process table shows command lines; timer processes can be"
+               " verified")
+    elif isinstance(cfg, dict) and cfg.get("verify_carrier") is False:
+        # 配置已声明不核实：进程表看不到也无需处理，不是待办
+        _check("timer_probe", "ok",
+               "this host's process table does not show command lines,"
+               " and verify_carrier is off - timer processes are not"
+               " checked")
+    else:
+        _check("timer_probe", "warn",
+               "this host's process table does not show command lines;"
+               " set verify_carrier to false, or every timer check reports"
+               " the timer as not running")
 
     # agent_overrides：宿主状态文件里已退役 agent（agents/ 目录下无同
     # 名 .md，stale=true）的模型覆盖条目 → warn 并给出处理办法；另对

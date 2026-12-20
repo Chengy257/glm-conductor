@@ -22,13 +22,17 @@ from runtime.resume import (  # noqa: E402
     ACTION_RESUME_CANDIDATE,
     ACTION_WAITING_USER,
     ARM_REASONS,
+    PRE_TASK_WAKE_MESSAGE_TEMPLATE,
     WAKE_MESSAGE_TEMPLATE,
+    armed_line,
     arm_instruction,
     decide,
     in_peak,
     parse_iso_utc,
     peak_end,
+    plan_timer,
     plan_wake,
+    pre_task_instruction,
     shell_single_quote,
     shift_out_of_peak,
     wake_message,
@@ -646,6 +650,173 @@ class WakeMessageTests(unittest.TestCase):
             wake_message("t-9", "/r", "cli.py", "c0ffee01"),
             "[glm-conductor wake] task t-9: run python3 cli.py"
             " wake t-9 --resume --carrier c0ffee01 --repo /r")
+
+
+class PlanTimerTests(unittest.TestCase):
+    """plan_timer 与 arm_instruction 第 6-9 步的逐字对齐（parity）。"""
+
+    def test_no_reset_at_parity(self):
+        # reset_at=None：arm 给 none/no_reset_at，plan_timer 给
+        # (None, "no_reset_at")
+        armed = arm_instruction(**_arm({"reset_at": None}))
+        self.assertEqual(armed, {"action": "none", "reason": "no_reset_at"})
+        planned, reason = plan_timer(NOW, None, 5)
+        self.assertIsNone(planned)
+        self.assertEqual(reason, "no_reset_at")
+
+    def test_unparseable_reset_parity(self):
+        armed = arm_instruction(**_arm({"reset_at": "whenever"}))
+        self.assertEqual(armed, {"action": "none", "reason": "no_reset_at"})
+        self.assertEqual(plan_timer(NOW, "whenever", 5),
+                         (None, "no_reset_at"))
+
+    def test_expired_reset_parity(self):
+        armed = arm_instruction(**_arm(
+            {"reset_at": "2026-09-01T09:00:00Z",
+             "resume_block": {"mode": "auto", "count": 0, "max": 3}}))
+        self.assertEqual(armed, {"action": "none", "reason": "no_reset_at"})
+        self.assertEqual(
+            plan_timer(NOW, "2026-09-01T09:00:00Z", 5),
+            (None, "no_reset_at"))
+
+    def test_peak_window_unresolved_parity(self):
+        # 病态窗口：arm 报 peak_window_unresolved，plan_timer 同因
+        kwargs = {
+            "now": datetime(2026, 8, 31, 21, 55, tzinfo=timezone.utc),
+            "reset_at": "2026-09-01T03:55:00Z",
+            "peak": PATHOLOGICAL_PEAK,
+        }
+        armed = arm_instruction(**_arm(kwargs))
+        self.assertEqual(armed,
+                         {"action": "none",
+                          "reason": "peak_window_unresolved"})
+        self.assertEqual(plan_timer(kwargs["now"], kwargs["reset_at"], 5,
+                                    peak=PATHOLOGICAL_PEAK),
+                         (None, "peak_window_unresolved"))
+
+    def test_reset_too_far_parity_two_inputs(self):
+        # 两条 reset_too_far 输入（既有用例的两条路径）：
+        # (1) 无峰推迟、delay 22260 > 21600；
+        # (2) 有峰推迟、推迟前「到重置的距离」23700 > 21600
+        armed = arm_instruction(**_arm(
+            {"reset_at": "2026-09-01T16:06:00Z"}))
+        self.assertEqual(armed, {"action": "none", "reason": "reset_too_far"})
+        self.assertEqual(plan_timer(NOW, "2026-09-01T16:06:00Z", 5),
+                         (None, "reset_too_far"))
+        armed = arm_instruction(**_arm({
+            "now": datetime(2026, 9, 1, 1, 0, tzinfo=timezone.utc),
+            "reset_at": "2026-09-01T07:30:00Z",
+            "peak": PEAK_ON,
+        }))
+        self.assertEqual(armed, {"action": "none", "reason": "reset_too_far"})
+        self.assertEqual(
+            plan_timer(datetime(2026, 9, 1, 1, 0, tzinfo=timezone.utc),
+                       "2026-09-01T07:30:00Z", 5, peak=PEAK_ON),
+            (None, "reset_too_far"))
+
+    def test_armable_parity(self):
+        # 可武装输入：plan_timer 给出与 arm 的 background 对象相同的
+        # delay_seconds 与 wake_at
+        armed = arm_instruction(**_arm({}))
+        self.assertEqual(armed["action"], "background")
+        planned, reason = plan_timer(NOW, "2026-09-01T10:05:30Z", 5)
+        self.assertIsNone(reason)
+        self.assertEqual(planned["delay_seconds"],
+                         armed["delay_seconds"])
+        self.assertEqual(planned["wake_at"], armed["wake_at"])
+
+    def test_validation_mirrors_plan_wake(self):
+        # now / grace_minutes 的校验与 plan_wake 同款（英文 ValueError）
+        with self.assertRaises(ValueError):
+            plan_timer("not-a-datetime", "2026-09-01T10:05:30Z", 5)
+        with self.assertRaises(ValueError):
+            plan_timer(NOW, "2026-09-01T10:05:30Z", -1)
+        with self.assertRaises(ValueError):
+            plan_timer(NOW, "2026-09-01T10:05:30Z", True)  # bool 不算 int
+
+
+class PreTaskInstructionTests(unittest.TestCase):
+    """pre_task_instruction：manual / budget_zero / no_reset_at / 背景
+    对象 / skipped_peak。"""
+
+    def test_manual(self):
+        self.assertEqual(
+            pre_task_instruction("cli.py", "/repo", now=NOW, reset_at=None,
+                                 grace_minutes=5, auto=False),
+            {"action": "none", "reason": "manual"})
+
+    def test_budget_zero(self):
+        self.assertEqual(
+            pre_task_instruction("cli.py", "/repo", now=NOW, reset_at=None,
+                                 grace_minutes=5, auto=True, max_resumes=0),
+            {"action": "none", "reason": "budget_zero"})
+
+    def test_no_reset_at(self):
+        self.assertEqual(
+            pre_task_instruction("cli.py", "/repo", now=NOW, reset_at=None,
+                                 grace_minutes=5, auto=True, max_resumes=3),
+            {"action": "none", "reason": "no_reset_at"})
+
+    def test_background_object_shape(self):
+        plan = pre_task_instruction("cli.py", "/repo", now=NOW,
+                                    reset_at="2026-09-01T10:05:30Z",
+                                    grace_minutes=5, auto=True,
+                                    max_resumes=3)
+        self.assertEqual(plan["action"], "background")
+        self.assertEqual(
+            sorted(plan),
+            ["action", "carrier_id", "command", "delay_seconds",
+             "message", "wake_at"])
+        expected_message = PRE_TASK_WAKE_MESSAGE_TEMPLATE.format(
+            cli_path="cli.py", carrier_id=plan["carrier_id"],
+            repo_root="/repo")
+        self.assertEqual(plan["message"], expected_message)
+        self.assertIn(plan["carrier_id"], plan["message"])
+        self.assertEqual(
+            plan["command"],
+            "sleep %d; echo %s" % (plan["delay_seconds"],
+                                   shell_single_quote(plan["message"])))
+        self.assertEqual(plan["wake_at"], "2026-09-01T10:10:30.000Z")
+
+    def test_message_template_text(self):
+        self.assertEqual(
+            PRE_TASK_WAKE_MESSAGE_TEMPLATE,
+            "[glm-conductor wake] pre-task timer: run python3 {cli_path}"
+            " wake --pre-task --carrier {carrier_id} --repo {repo_root}")
+
+    def test_skipped_peak_flag_after_postponement(self):
+        # 星期二 07:00Z（15:00 UTC+8）武装、重置 07:30Z 在窗口内 →
+        # 推迟到 10:05Z（18:05 UTC+8）——background 对象带 skipped_peak
+        plan = pre_task_instruction(
+            "cli.py", "/repo", now=datetime(2026, 9, 1, 7, 0,
+                                            tzinfo=timezone.utc),
+            reset_at="2026-09-01T07:30:00Z", grace_minutes=5,
+            auto=True, max_resumes=3, peak=PEAK_ON)
+        self.assertEqual(plan["action"], "background")
+        self.assertIs(plan.get("skipped_peak"), True)
+        self.assertEqual(plan["wake_at"], "2026-09-01T10:05:00.000Z")
+
+    def test_validation_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            pre_task_instruction("cli.py", "/repo", now="not-a-datetime",
+                                 reset_at=None, grace_minutes=5)
+        with self.assertRaises(ValueError):
+            pre_task_instruction("cli.py", "/repo", now=NOW, reset_at=None,
+                                 grace_minutes=-1)
+
+
+class ArmedLineTests(unittest.TestCase):
+    """armed_line 两种形态（纯字符串拼接）。"""
+
+    def test_task_form(self):
+        self.assertEqual(
+            armed_line("cli.py", "t-1", "cid", "iso"),
+            "python3 cli.py wake t-1 --armed cid --wake-at iso")
+
+    def test_pre_task_form(self):
+        self.assertEqual(
+            armed_line("cli.py", "t-1", "cid", "iso", pre_task=True),
+            "python3 cli.py wake --pre-task --armed cid --wake-at iso")
 
 
 if __name__ == "__main__":

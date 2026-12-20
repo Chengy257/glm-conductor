@@ -594,6 +594,77 @@ def record_batch(repo_root, task_id, blocks, script, kind="implement",
     return new_state
 # —— 预约（写者守卫为跨进程互斥；补偿语义不留错误预约） ——
 
+class ContinuityRefused(ValueError):
+    """reserve 的延续性闸拒绝：携带判定 verdict，供 CLI 原样输出。"""
+
+    def __init__(self, message, verdict):
+        ValueError.__init__(self, message)
+        self.verdict = verdict
+
+
+def _timer_armed_and_future(block) -> bool:
+    """resume 块的计时器此刻是否武装好（armed 且 wake_at 严格在未来）。
+
+    wake_at 解析失败（None / 坏串）一律不算武装好——闸门绝不因坏时
+    间戳放行。runtime.resume 在函数体内 import（task.py 的运行时依
+    赖不进模块顶部）。
+    """
+    from runtime import resume
+    if block.get("wake_state") != "armed":
+        return False
+    moment = resume.parse_iso_utc(block.get("wake_at"))
+    if moment is None:
+        return False
+    return moment > datetime.now(timezone.utc)
+
+
+def _ensure_continuity(st, task_id, verdict) -> None:
+    """reserve 的延续性闸（预检与锁内复核共用）。
+
+    - 手动档（resume.mode 非 "auto"）：直接放行——手动任务没有计
+      时器可要求；
+    - verdict 为 None：任务自己的计时器武装好（armed 且未来）才放
+      行；否则拒绝，异常携带自构的 unarmed 判定（armed 但 wake_at
+      已过 → reason expired，否则 not_armed）——CLI 原样交给主会话
+      照判定里的 wake.command 重新武装后再 reserve；
+    - verdict 形状非法（verdict_ok 不过）→ 普通 ValueError（调用
+      方编程错误，不是延续性拒绝）；
+    - verdict["required"] 为真 → ContinuityRefused 携带调用方自己
+      的判定对象（不是拷贝）；
+    - 其余（armed 自证 / off / not_applicable / waived）放行。
+    """
+    from runtime import continuity
+    block = st.get("resume") if isinstance(st.get("resume"), dict) else {}
+    if block.get("mode") != "auto":
+        return
+    if verdict is None:
+        if _timer_armed_and_future(block):
+            return
+        wake_state = block.get("wake_state")
+        raise ContinuityRefused(
+            messages.TASK_RESERVE_CONTINUITY_MISSING
+            % (task_id, wake_state, block.get("wake_at")),
+            {
+                "required": True,
+                "state": continuity.STATE_UNARMED,
+                "reason": (continuity.REASON_EXPIRED
+                           if wake_state == "armed"
+                           else continuity.REASON_NOT_ARMED),
+                "carrier_id": block.get("carrier_id"),
+                "wake_at": block.get("wake_at"),
+                "liveness": None,
+                "wake": None,
+            })
+    if not continuity.verdict_ok(verdict):
+        raise ValueError(
+            messages.TASK_RESERVE_CONTINUITY_SHAPE_INVALID
+            % (", ".join(continuity.VERDICT_KEYS),))
+    if verdict["required"]:
+        raise ContinuityRefused(
+            messages.TASK_RESERVE_CONTINUITY_REQUIRED
+            % (task_id, verdict["state"], verdict["reason"]), verdict)
+
+
 def _ensure_reserve_invariants(record, task_id, number, st) -> None:
     """reserve 正常路径的前置不变量（预检与锁内复核共用）——本批次已
     reserved 时 reserve 先走幂等路径（补回写者守卫），不到这里：
@@ -694,13 +765,16 @@ def _acquire_writer_guard(root, task_id, ledger_root) -> dict:
     return outcome
 
 
-def reserve(repo_root, task_id, batch) -> dict:
+def reserve(repo_root, task_id, batch, continuity=None) -> dict:
     """为批次取得预约（写者守卫 acquire + 批次 reservation=reserved、
     submit 重置回 not_submitted），返回更新后的状态 dict。按固定顺序：
 
       1. 读状态；终态拒绝；waiting_user（暂停 / 停泊）拒绝——暂停的
          任务不派发（先 wake <task> --resume 或授权追加修复轮回到
-         active）；批次须存在；
+         active）；延续性闸拒绝（自动续跑任务计时器未武装好且无豁免
+         判定 → ContinuityRefused，判定随异常携带供 CLI 原样输出——
+         先照判定里的 wake.command 重新武装计时器，再 reserve）；批次
+         须存在；
       2. 本批次已 reserved → 幂等路径（先于「已绑定 run」拒绝）：状
          态零变更，写者守卫由本任务取得——缺记录补回（acquire 同任务
          幂等），冲突且持有者已结束 → 清理后重取一次，仍冲突 → 冲突
@@ -718,7 +792,8 @@ def reserve(repo_root, task_id, batch) -> dict:
          持有者已终态、且没有在途批次、没有提交结果未知的批次 → 清
          掉残留记录后再 acquire 一次；仍冲突 → 拒绝（点名持有者
          task_id）——第 2 步与第 5 步共用 _acquire_writer_guard；
-      6. 锁内复核第 3 步的不变量，通过后置 reservation = "reserved"
+      6. 锁内复核第 3 步的不变量与延续性闸（新鲜盘面上计时器仍武装
+         好才写预约），通过后置 reservation = "reserved"
          并把 submit 重置回 not_submitted（submit 恒描述「当前这次预
          约」的提交结果；该路径上的批次一定没有 run，不触碰「有 run
          必须 accepted」的状态校验）；
@@ -730,6 +805,7 @@ def reserve(repo_root, task_id, batch) -> dict:
     st = _load_task_state(repo_root, task_id)
     _ensure_not_terminal(st, "reserve")
     _ensure_not_waiting_user(st, task_id)
+    _ensure_continuity(st, task_id, continuity)
     number = _batch_arg_number(batch)
     record = _require_batch(st, task_id, number)
     root = state.resolve_repository_root(st, repo_root)
@@ -739,7 +815,8 @@ def reserve(repo_root, task_id, batch) -> dict:
         # 幂等），冲突且持有者已结束 → 清理后重取一次，仍冲突 → 冲突
         # 拒绝（点名持有者）。带 run 的已预约批次也走这里：run 在途、
         # 守卫记录丢失时这正是唯一补救（完成守卫的指引「重跑 reserve
-        # 补回」），不改任何状态
+        # 补回」），不改任何状态。延续性闸已在第 1 步把关（幂等路径
+        # 也在闸后——计时不好的自动续跑任务连守卫补回也不做）
         outcome = _acquire_writer_guard(root, task_id, repo_root)
         if not outcome.get("ok"):
             conflict = outcome.get("conflict") or {}
@@ -776,6 +853,7 @@ def reserve(repo_root, task_id, batch) -> dict:
             # 锁内复核第 3 步的不变量（终态冻结、暂停不派发一并复核）
             _ensure_not_terminal(current, "reserve")
             _ensure_not_waiting_user(current, task_id)
+            _ensure_continuity(current, task_id, continuity)
             fresh = _require_batch(current, task_id, number)
             _ensure_reserve_invariants(fresh, task_id, number, current)
             if fresh.get("reservation") == "reserved":
@@ -1417,10 +1495,12 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
       决给出 → ValueError）；
     - 重复登记幂等：已有终审记录、verdict 相同、且 review.delivery
       与 validation.delivery 相同（中间没有新的验收）→ 直接返回当前
-      状态（不改 fix_rounds、不追加事件）；唯一例外：pending 且
+      状态（不改 fix_rounds、不追加事件）；两个例外：pending 且
       interrupted=True 而现有 dispatch.state 不是 "interrupted"——
-      把进行中的终审改记为被中断，照常写入；已是 "interrupted" 再
-      登记则幂等；
+      把进行中的终审改记为被中断，照常写入；pending（不带
+      interrupted=True）且给了 dispatch_agent 而现有 dispatch.state
+      为 "interrupted"——被中断的终审重新登记在途，照常写入
+      （dispatch 回到 dispatched）；其余重复登记一律幂等；
     - 同一交付不得再审（_ensure_new_delivery_since_fix_verdict）：
       已有 fix-first / rethink 裁决且交付未变时，登记其它裁决拒绝
       ——没有新实施不得重复审同一交付（同一裁决的重复登记仍幂等）；
@@ -1434,6 +1514,11 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
     - interrupted=True（verdict == "pending"）：记录块的
       dispatch.state 写 "interrupted"（agent_id 取 dispatch_agent）——
       终审待核实（review_verify）的唯一事实来源；
+    - 重新登记在途（verdict == "pending"、不带 interrupted=True、
+      给了 dispatch_agent，而现有 dispatch.state 为 "interrupted"）：
+      照常写入——dispatch 回到 {"agent_id": <传入的 agent id>,
+      "state": "dispatched"}，下一步回到 review_pending、完成守卫
+      放行回合；
     - 记录块恰七键（reviewer / verdict / delivery=validation.delivery
       的深拷贝 / findings / round=裁决前 fix_rounds / dispatch /
       recorded_at）；顶层 delivery 不动——终审针对的就是验收时的那
@@ -1474,9 +1559,11 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
     _ensure_not_terminal(st, "record_review")
     _ensure_review_fact_gates(st, task_id)
     # 重复登记幂等（中间没有新验收的同一裁决）：不改 fix_rounds、不
-    # 落事件、直接返回当前状态。唯一例外：pending 且 interrupted=True
+    # 落事件、直接返回当前状态。两个例外：pending 且 interrupted=True
     # 而现有 dispatch.state 尚不是 "interrupted"（把进行中的终审改记
-    # 为被中断）——照常写入；已是 "interrupted" 再登记则幂等。
+    # 为被中断）——照常写入；pending 不带 --interrupted 且给了
+    # dispatch_agent 而现有 dispatch.state 为 "interrupted"（被中断
+    # 的终审重新登记在途）——照常写入。其余重复登记一律幂等。
     existing = st.get("review")
     if isinstance(existing, dict) and existing.get("verdict") == verdict:
         validation = st.get("validation")
@@ -1490,8 +1577,15 @@ def record_review(repo_root, task_id, reviewer, verdict, findings=None,
             already_interrupted = (
                 isinstance(dispatch_existing, dict)
                 and dispatch_existing.get("state") == "interrupted")
-            if not (verdict == "pending" and interrupted
-                    and not already_interrupted):
+            # 被中断的终审重新登记在途：pending（不带 --interrupted）且给了
+            # --dispatch <agent id>，而现有 dispatch.state 为 "interrupted"
+            # ——照常写入（dispatch 回到 dispatched、记下新的 agent id），完
+            # 成守卫才肯放行回合、下一步回到 review_pending
+            resumed_dispatch = (verdict == "pending" and not interrupted
+                                and dispatch_agent is not None
+                                and already_interrupted)
+            if not ((verdict == "pending" and interrupted
+                     and not already_interrupted) or resumed_dispatch):
                 return st
     # 同一交付不得再审（规格 3.6）：fix-first / rethink 之后交付未变
     # 时，登记其它裁决拒绝——置于幂等返回之后、修复轮上限预检之前
@@ -1674,6 +1768,78 @@ def record_wake_resumed(repo_root, task_id, carrier_id=None) -> dict:
         repo_root, task_id,
         {"event": "wake_resumed", "count": committed["count"],
          "max": committed["max"], "carrier_id": carrier_id})
+    return new_state
+
+
+def record_wake_fired(repo_root, task_id, carrier_id, *, counted) -> dict:
+    """记录一次定时唤醒到点（wake 到点落账：计数档 / 巡视档），返回
+    更新后的状态 dict。
+
+    - counted 必须是 bool（结构性拒绝 ValueError）；carrier_id 必须
+      是非空 str（同样 ValueError）；
+    - 任务必须存在且非终态；resume.mode 必须为 "auto"（锁外预检与
+      锁内复核各一次）；
+    - 锁内：resume.wake_state 必须为 "armed" 且 resume.carrier_id 与
+      carrier_id 一致（否则 TASK_WAKE_FIRED_CARRIER_STALE——零写入
+      零计数：只有任务自己武装的载体能登记它的到点）；counted 为真
+      且 count >= max → TASK_WAKE_FIRED_BUDGET_EXHAUSTED（同样零写
+      入——巡视唤醒不消耗预算，不做这条检查）；通过后：counted 为
+      真 → count 加一；两种档位 wake_state 都置 "fired"（carrier_id
+      原样保留供追溯）；
+    - 事务提交成功后恰落一条事件：counted → wake_resumed（payload：
+      count / max / carrier_id），否则 wake_patrol（定时唤醒到点但
+      主会话无事可做——不计数，预算不受影响）。
+    """
+    if not isinstance(counted, bool):
+        raise ValueError(messages.TASK_WAKE_FIRED_COUNTED_INVALID % (counted,))
+    if not isinstance(carrier_id, str) or carrier_id == "":
+        raise ValueError(
+            messages.TASK_WAKE_FIRED_CARRIER_REQUIRED % (carrier_id,))
+    st = _load_task_state(repo_root, task_id)
+    _ensure_not_terminal(st, "record_wake_fired")
+    resume_block = st.get("resume")
+    mode = (resume_block.get("mode")
+            if isinstance(resume_block, dict) else None)
+    if mode != "auto":
+        raise ValueError(
+            messages.TASK_WAKE_FIRED_MODE_INVALID % (task_id, mode))
+    committed = {"count": None, "max": None}
+
+    def _mutate(current):
+        # 锁内权威复核：终态冻结、手动档拒绝、载体一致性、预算（计数档）
+        _ensure_not_terminal(current, "record_wake_fired")
+        block = current["resume"]
+        if block.get("mode") != "auto":
+            raise ValueError(
+                messages.TASK_WAKE_FIRED_MODE_INVALID
+                % (task_id, block.get("mode")))
+        if block.get("wake_state") != "armed" \
+                or block.get("carrier_id") != carrier_id:
+            # 只有当前武装的载体能登记自动唤醒（载体不一致 / 未武装
+            # → 零写入，计数不动）
+            raise ValueError(
+                messages.TASK_WAKE_FIRED_CARRIER_STALE
+                % (carrier_id, task_id, block.get("carrier_id"),
+                   block.get("wake_state")))
+        count = block.get("count")
+        mx = block.get("max")
+        if counted and count >= mx:
+            raise ValueError(
+                messages.TASK_WAKE_FIRED_BUDGET_EXHAUSTED
+                % (task_id, count, mx))
+        if counted:
+            block["count"] = count + 1
+        block["wake_state"] = "fired"
+        committed["count"] = block["count"]
+        committed["max"] = mx
+        return current
+
+    new_state = state.update_task_state(repo_root, task_id, _mutate)
+    journal.append_event(
+        repo_root, task_id,
+        {"event": "wake_resumed" if counted else "wake_patrol",
+         "count": committed["count"], "max": committed["max"],
+         "carrier_id": carrier_id})
     return new_state
 # —— 状态推进 ——
 

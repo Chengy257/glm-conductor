@@ -18,6 +18,10 @@
        <repo_root>/.glm-conductor/config.json。
 
 语义要点：
+    - verify_carrier 为真时：登记计时器（wake --armed）/ 派发前
+      （reserve 的延续性闸）/ 回合结束（Stop 钩子）三处都核实计时器
+      进程真的在跑（timer_probe.running 进程表探针）；为假时三处都跳过
+      进程核实。
     - auto_approve_workflow 取值序 off < conductor < path < all；上限
       = 用户级显式值，用户级未设置时就是缺省值 conductor：项目文件
       只能下调、最高到缺省，不能把权限提到缺省之上（仓库要用
@@ -55,6 +59,7 @@ DEFAULTS = {
     "max_resumes": 3,
     "wake_grace_minutes": 5,
     "skip_peak_hours": True,
+    "verify_carrier": True,        # 登记计时器 / 派发前 / 回合结束时核实计时器进程真的在跑
     "peak_days": [1, 2, 3, 4, 5],
     "peak_windows": [["14:00", "18:00"]],
     "auto_approve_workflow": "conductor",
@@ -236,9 +241,10 @@ def validate_config(config) -> "list[str]":
 
     规则：worker_model / scout_model / reviewer_model 可被
     split_worker_model 解析（scout / reviewer 允许 None = 沿用
-    frontmatter / 跟随会话模型）；auto_resume、final_review 与授权六
-    键（allow_real_execution / allow_downloads / allow_hpc_submit /
-    git_commit / git_push / git_merge）、spec_required 为 bool；
+    frontmatter / 跟随会话模型）；auto_resume、verify_carrier、
+    final_review 与授权六键（allow_real_execution /
+    allow_downloads / allow_hpc_submit / git_commit / git_push /
+    git_merge）、spec_required 为 bool；
     auto_approve_workflow ∈ AUTO_APPROVE_MODES（布尔值报错）；
     max_resumes ∈ [0, 20]、wake_grace_minutes ∈ [0, 120]、
     max_fix_rounds ∈ [0, 5]（int 且 bool 不算）；max_parallel_workers
@@ -264,9 +270,9 @@ def validate_config(config) -> "list[str]":
             split_worker_model(value)
         except ConfigError as exc:
             errors.append("%s: %s" % (key, exc))
-    for key in ("auto_resume", "final_review", "allow_real_execution",
-                "allow_downloads", "allow_hpc_submit", "git_commit",
-                "git_push", "git_merge", "spec_required"):
+    for key in ("auto_resume", "verify_carrier", "final_review",
+                "allow_real_execution", "allow_downloads", "allow_hpc_submit",
+                "git_commit", "git_push", "git_merge", "spec_required"):
         if not isinstance(config.get(key), bool):
             errors.append(_ERR_BOOL % (key,))
     if config.get("auto_approve_workflow") not in AUTO_APPROVE_MODES:

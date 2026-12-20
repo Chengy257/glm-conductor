@@ -49,7 +49,8 @@ GLM Conductor 是一个 ZCode 插件：主会话（强模型）只做分析、�
 - **一个入口，全程自然语言。** `/glm-conductor <目标>` 直接开工；`/glm-conductor` 后面什么都不带，显示当前任务和下一步。「查看进度」「暂停」「继续」「取消」「导出交接信息」都是普通聊天。CLI 由主会话执行；平时不需要你自己动手。
 - **只审一次，且按事实绑定。** 最后一个块落地、你完成验收之后，`glm-reviewer` 做唯一的一次终审。裁决绑定到它审过的 Git 交付事实——之后再有一次提交或任何 Git 可见变化，记录即失效——修复轮数有上限。
 - **完成守卫查的是真东西。** 主会话结束回合时，Stop 钩子按序核对已记账的事实：仓库写预约、仍在等你确认的取消、已预约但未提交或提交结果未知的批次、越出声明块范围的改动、覆盖每个已落地批次且仍与交付一致的验收、终审。缺第一项就拦下回合并给出唯一原因；全部通过，任务自动完成。
-- **额度中断后的续跑，计数不出错。** 唤醒行带载体标识：只有任务自己武装的计时器计入续跑次数，旧计时器和重复的完成通知都不计费。计时器默认不落进高峰窗口（默认周一至周五 14:00–18:00 UTC+8，用量按两倍计），等到窗口结束才触发。
+- **续跑计时器是默认项，且强制执行。** 主会话分析实施类请求之前先启动唤醒计时器，任务建立后直接接管这个计时器。计时器未武装时什么都不派发、有工作在途的回合也结束不了：`reserve` 会被拒绝，完成守卫会拦住回合，两者都把该启动的计时器交给你。规划不出计时器时（额度窗口读不到、下次重置太远、续跑预算已用完），两者都放行并说明原因。插件会核实计时器进程确实在运行；宿主的进程表不显示命令行时，把 `verify_carrier` 设为 `false`。
+- **额度中断后的续跑，计数不出错。** 唤醒行带载体标识：只有任务自己武装的计时器才计入，而且只有唤醒真的给主会话派了活才算一次续跑——工作流或终审还在运行时计时器到点，不耗预算。计时器默认不落进高峰窗口（默认周一至周五 14:00–18:00 UTC+8，用量按两倍计），等到窗口结束才触发。
 - **每个仓库确认一次。** 默认 `conductor` 档只放行「与本仓库账本里某个未结束任务的已预约批次——该批次不在途、提交结果并非未知、其任务也不在等待用户——所登记的那份脚本完全一致」的脚本，而且只在你确认过一次的工作区里。你的用户级设置是上限；仓库文件只能收紧。
 - **默认省钱，需要时可覆盖。** worker 运行在 `GLM-5.3-Flash` 的 `max` 推理档。`--model <provider/model[$level]>` 或 `conductor config set worker_model <id>` 可以指定你的 ZCode 账号能寻址的任何模型。
 - **大范围阅读交给廉价的侦察员。** 分析阶段主会话可以把一个有界的问题交给 `conductor-scout`：一个只读的 `GLM-5.3-Flash` 子智能体，用 `file:line` 引用作答，不写文件、不执行命令。
@@ -114,10 +115,11 @@ GLM Conductor 是一个 ZCode 插件：主会话（强模型）只做分析、�
 | `scout_model` | `null` | `null`：侦察员沿用其 agent 文件，再沿用会话模型 |
 | `reviewer_model` | `null` | `null`：终审者沿用其 agent 文件，再沿用会话模型 |
 | `trusted_workspaces` | `[]` | 仅用户级：已确认过提交放行的仓库根 |
-| `auto_resume` | `true` | 任务启动时武装续跑计时器 |
-| `max_resumes` | `3` | 每个任务的自动续跑次数；手动继续不计 |
+| `auto_resume` | `true` | 自动续跑：任务建立之前就规划一个计时器（由主会话启动），每次唤醒之后再规划下一个 |
+| `max_resumes` | `3` | 每个任务的自动续跑次数；只有唤醒给主会话派了活才计一次，手动继续不计 |
 | `wake_grace_minutes` | `5` | 额度重置后多少分钟触发 |
 | `skip_peak_hours` | `true` | 不落进高峰窗口，推迟到窗口结束 |
+| `verify_carrier` | `true` | 登记计时器时、预约批次之前、以及有工作在途的回合结束之前，核实计时器进程确实在运行；只有宿主的进程表不显示命令行时才设为 `false`（`conductor doctor` 会说明） |
 | `peak_days` | `[1, 2, 3, 4, 5]` | 高峰窗口所在的星期，1 为周一，7 为周日 |
 | `peak_windows` | `[["14:00", "18:00"]]` | UTC+8 下的高峰窗口，每个形如 `["HH:MM", "HH:MM"]`，不跨午夜 |
 | `auto_approve_workflow` | `conductor` | 档位序 `off < conductor < path < all`；用户级是上限、仓库文件只能下调；用户级显式 `off` 永远询问 |
@@ -147,7 +149,7 @@ worker 的模型来自 `worker_model`（或启动任务时一次性的 `--model`
 
 | 动词 | 作用 |
 |---|---|
-| `start <task> "<goal>" --blocks <file> [--assure strict] [--no-review] [--model <id>] [--models <path>] [--max-resumes N] [--no-resume] [--spec <path>] [--worktree]` | 建任务、冻结政策与角色、武装续跑计时器、输出任务卡。`--spec` 用规格文件驱动任务；`--worktree` 把交付隔离进独立的 Git worktree，仅在你明确要求隔离时使用——门命令仍在会话工作区执行 |
+| `start <task> "<goal>" --blocks <file> [--assure strict] [--no-review] [--model <id>] [--models <path>] [--max-resumes N] [--no-resume] [--spec <path>] [--worktree]` | 建任务、冻结政策与角色、把任务前计时器接管为续跑计时器（或规划一个新的）、输出任务卡。`--spec` 用规格文件驱动任务；`--worktree` 把交付隔离进独立的 Git worktree，仅在你明确要求隔离时使用——门命令仍在会话工作区执行 |
 | `compile <blocks.json> --task <task> [--out <path>] [--kind implement\|fix]` | 为该文件里的块写出确定性工作流脚本；输出列出每一条门命令 |
 | `reserve <task> --batch <k> [--release\|--unknown\|--rejected]` | 在提交任何东西之前先取仓库写预约；`--release` 在明确的未提交后释放，`--unknown` 在提交结果核实期间保留预约，`--rejected` 记下被宿主或用户拒绝的提交并释放预约 |
 | `launch <task> <run_id> --batch <k>` | 把宿主 run 绑定到已预约的批次 |
@@ -156,7 +158,7 @@ worker 的模型来自 `worker_model`（或启动任务时一次性的 `--model`
 | `review <task> <reviewer> pending\|ship\|fix-first\|rethink [--findings <s>] [--dispatch <agent id>] [--interrupted] [--extra-round]` | 记录终审裁决；`--extra-round` 是你在上限之后明确授权追加一轮修复，`--interrupted` 标记被切断的 pending 派发 |
 | `finish <task> complete\|fail\|cancel` | 结束任务、释放写预约、停掉计时器；`complete` 仅在完成检查全部通过时成功 |
 | `status [<task>] [--json]` | 任务、批次、下一步、写预约、生效配置 |
-| `wake <task> [--resume [--carrier <id>]\|--wait\|--armed <id> --wake-at <iso>]` | 续跑判定与记账；续跑只从任务武装的载体计数 |
+| `wake <task> [--resume [--carrier <id>]\|--wait\|--armed <id> --wake-at <iso>]`，`wake --pre-task [--armed <id> --wake-at <iso> \| --carrier <id>]` | 续跑判定与记账；只有任务武装的载体唤醒时给主会话派了活，才计一次续跑。`--pre-task` 规划、登记或应答任务建立之前覆盖分析阶段的计时器 |
 | `config <get\|set\|list> [--user]` · `config trust on\|off\|list [--repo <path>]` | 读取或修改默认值；管理信任清单（仅用户级） |
 | `doctor` | 解释器、钩子、配置、额度窗口、高峰窗口、模型覆盖 |
 | `handoff [<task>] [--out <path>] [--json]` | 只读导出，供另一个会话或机器接续下一步 |

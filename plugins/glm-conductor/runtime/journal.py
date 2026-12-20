@@ -36,8 +36,9 @@ from pathlib import Path
 
 JOURNAL_FILENAME = "events.jsonl"
 
-# 任务级事件封闭词汇表（恰十二名，v3.2）：append_event 在任何 I/O 之前
-# 强制成员资格——词汇外事件名抛 JournalError（绝不写入半条非法事件）。
+# 任务级事件封闭词汇表（恰十三名；v3.2 为十二名，wake_patrol 为其后新
+# 增）：append_event 在任何 I/O 之前强制成员资格——词汇外事件名抛
+# JournalError（绝不写入半条非法事件）。
 # 旧事件名 workflow_started（实施 run 记账）随批次事实模型退役：
 # run 记账拆为 batch_compiled / batch_reserved / run_bound /
 # run_recorded，取消请求拆出 cancel_requested。
@@ -51,6 +52,7 @@ TASK_EVENTS = (
     "review_recorded",      # 终审裁决记录
     "wake_armed",           # auto 模式唤醒武装
     "wake_resumed",         # 定时唤醒恢复记账
+    "wake_patrol",          # 定时唤醒到点但主会话无事可做（不计数）
     "waiting_user",         # 迁入 waiting_user
     "cancel_requested",     # 取消请求登记
     "task_finished",        # 终态收尾（complete / fail / cancel）

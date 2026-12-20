@@ -2,11 +2,15 @@
 # -*- coding: utf-8 -*-
 """GLM Conductor 运行时额度窗口观测层。
 
-包外唯一公共入口 resolve_window(repo_root, *, now=None) -> dict：
-恒返回恰五键 {"status", "remaining_percent", "reset_at", "source",
-"family"}，绝不抛异常。family 是应答所属的 provider 家族（"zai" /
-"bigmodel"），没有数据时为 None——status / doctor 用它说明这个额度
-窗口属于哪个账户家族。
+包外公共入口恰两个：
+    resolve_window(repo_root, *, now=None) -> dict
+        恒返回恰五键 {"status", "remaining_percent", "reset_at",
+        "source", "family"}，绝不抛异常。family 是应答所属的 provider
+        家族（"zai" / "bigmodel"），没有数据时为 None——status /
+        doctor 用它说明这个额度窗口属于哪个账户家族；
+    cached_reset_at(repo_root, *, now=None) -> str | None
+        只读缓存文件的下一个额度重置时刻（绝不凭证 / 绝不网络 /
+        绝不写盘），给必须保持离线的调用方的 reset_at 提示面。
 
 四级层级（顺序即优先级，逐级降级）：
 
@@ -355,3 +359,26 @@ def resolve_window(repo_root, *, now=None) -> dict:
             "source": None,
             "family": None,
         }
+
+
+def cached_reset_at(repo_root, *, now=None) -> "str | None":
+    """只读缓存文件的下一个额度重置时刻 → 原始观测串或 None。
+
+    给必须保持离线的调用方（Stop 钩子只有五秒预算、绝不许发网络）用的
+    reset_at 提示面：只经 _cache_path / _load_cache 读
+    <repo_root>/.glm-conductor/quota-cache.json 一个文件——缓存有效且
+    snapshot 是 dict 时按 resolve_window 同一推导给
+    parser.earliest_future_reset_at(parser.evaluate(snapshot), now=now)；
+    无缓存 / 缓存损坏 / snapshot 非 dict / 任何异常 → None。绝不解析凭
+    证、绝不构造 provider、绝不发网络、绝不写盘。now 原样透传（None /
+    datetime / ISO 串，与 resolve_window 的接受口径一致）。需要把观测
+    面交给模型（status / remaining）的调用方仍用在线的 resolve_window。
+    """
+    try:
+        cache = _load_cache(_cache_path(repo_root))
+        if cache is None or not isinstance(cache.get("snapshot"), dict):
+            return None
+        return parser.earliest_future_reset_at(
+            parser.evaluate(cache["snapshot"]), now=now)
+    except Exception:
+        return None

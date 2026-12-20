@@ -31,7 +31,11 @@ report → validate → review 正门一条龙）：
       盘上任务状态变为 completed、仓库写预约已释放；
     - 没有任何任务 → 退出码 0，stdout、stderr 均为空；
     - 旧账本（pre-3.2）任务目录 → 只在 stderr 提示 NOTE 行（点名目
-      录），不拦会话；超过 5 个按 +N more 截断。
+      录），不拦会话；超过 5 个按 +N more 截断；
+    - 延续性闸（本块新增）：自动任务在途未武装 → stdout 恰一行 block
+      JSON，理由含 "no resume timer"（额度缓存只读仓库内缓存文件，
+      钩子保持离线）；armed + 真实载体进程在跑 → stdout 空、stderr
+      无 "without a resume timer" NOTE（机器探不了进程表时 skipTest）。
 
 permission_request_workflow 覆盖（v3.2 判定链；用户级配置经
 GLM_CONDUCTOR_HOME 指向临时 home，项目配置写入临时仓库的
@@ -68,6 +72,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -80,7 +85,15 @@ sys.path.insert(0, str(PLUGIN_ROOT / "hooks"))
 STOP_GATE = PLUGIN_ROOT / "hooks" / "stop_gate.py"
 PERMISSION_HOOK = PLUGIN_ROOT / "hooks" / "permission_request_workflow.py"
 
-from runtime import cli, state, writer_guard  # noqa: E402
+from runtime import (  # noqa: E402
+    cli,
+    config,
+    continuity,
+    state,
+    task,
+    timer_probe,
+    writer_guard,
+)
 from tests import support_v32 as support  # noqa: E402
 import stop_gate  # noqa: E402
 
@@ -381,6 +394,126 @@ class StopGateSourceCase(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout, "")
         self.assertIn("ENFORCEMENT DEGRADED", proc.stderr)
+
+
+# —— stop_gate.py 延续性闸（进程级：真实钩子子进程） ——
+
+def _iso_ms_z(moment):
+    """aware datetime → UTC ISO8601 毫秒精度 Z 形式字符串。"""
+    moment = moment.astimezone(timezone.utc)
+    return "%s.%03dZ" % (moment.strftime("%Y-%m-%dT%H:%M:%S"),
+                         moment.microsecond // 1000)
+
+
+class StopGateContinuityCase(StopGateFixtureCase):
+    """延续性闸的进程级用例（真实 stop_gate.py 子进程 + 隔离配置）。
+
+    自动任务夹具照 tests/test_completion.py 的 ContinuityHoldCase 口径
+    （start_task 正门 resume={"mode": "auto", "max": 3}；reserve 以豁
+    免 verdict 放行 not_required(STATE_WAIVED, "test")——task-gate 块
+    已落地的 reserve 延续性闸的测试口径）；额度缓存写进仓库
+    （cache-only 离线口径：钩子经 resolver.cached_reset_at 只读
+    <repo>/.glm-conductor/quota-cache.json 一个文件，绝不网络）；
+    GLM_CONDUCTOR_HOME 指向空临时 home（用户级配置隔离）。
+    """
+
+    def setUp(self):
+        StopGateFixtureCase.setUp(self)
+        home = tempfile.mkdtemp(prefix="glm-hooksproc-home-")
+        self.addCleanup(shutil.rmtree, home, True)
+        self.home = home
+        values = support.policy()
+        values["final_review"] = False
+        options = {"policy": values, "roles": support.roles(),
+                   "resume": {"mode": "auto", "max": 3}}
+        task.start_task(self.repo, self.tid, "延续性闸进程级测试任务",
+                        [support.node()], options)
+        number = support.compile_batch(self.repo, self.tid,
+                                       [support.node()])
+        task.reserve(self.repo, self.tid, number,
+                     continuity=continuity.not_required(
+                         continuity.STATE_WAIVED, "test"))
+        support.bind(self.repo, self.tid, number, "run-1")
+        support.report(self.repo, self.tid, number, "run-1", "running")
+        # 额度缓存（cache-only）：five_hour 窗口，reset 在未来
+        self.reset_at = _iso_ms_z(datetime.now(timezone.utc)
+                                  + timedelta(hours=5))
+        snapshot = {
+            "provider": "zai", "plan_generation": "v3", "plan_level": None,
+            "fetched_at": self.reset_at, "status": None,
+            "windows": [{"kind": "five_hour", "used_percent": 50.0,
+                         "remaining_percent": 50.0,
+                         "reset_at": self.reset_at}],
+        }
+        cache_dir = os.path.join(self.repo, ".glm-conductor")
+        os.makedirs(cache_dir, exist_ok=True)
+        with open(os.path.join(cache_dir, "quota-cache.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump({"provider": "zai", "fetched_at": self.reset_at,
+                       "status": "PRESSURE", "snapshot": snapshot}, handle)
+
+    def run_gate_isolated(self, stdin_text="{}"):
+        """真实钩子子进程 + 用户级配置隔离（GLM_CONDUCTOR_HOME 指向空
+        临时 home；其余与 StopGateFixtureCase.run_gate 同款）。"""
+        return subprocess.run(
+            [sys.executable, str(STOP_GATE)],
+            input=stdin_text, text=True, capture_output=True,
+            encoding="utf-8", errors="replace", timeout=10,
+            cwd=self.repo,
+            env=dict(os.environ, PYTHONUTF8="1",
+                     ZCODE_PROJECT_DIR=self.repo,
+                     **{config.ENV_HOME: self.home}))
+
+    @staticmethod
+    def _stop_carrier(process):
+        """测试装置的载体进程收尾：terminate → wait → kill 兜底。"""
+        if process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+    def test_unarmed_auto_inflight_blocks_with_rearm_reason(self):
+        """自动任务在途未武装 → stdout 恰一行 block JSON，理由含
+        "no resume timer"（延续性 hold 经真实钩子可见）。"""
+        proc = self.run_gate_isolated("{}")
+        self.assertEqual(proc.returncode, 0)
+        lines = proc.stdout.splitlines()
+        self.assertEqual(len(lines), 1, "block 决策必须恰单行")
+        decision = json.loads(lines[0])
+        self.assertEqual(decision["decision"], "block")
+        self.assertIn("no resume timer", decision["reason"])
+        self.assertIn("wake %s" % self.tid, decision["reason"])
+        self.assertIn("rearm.command", decision["reason"])
+        self.assertEqual(self.load(self.tid)["status"], "active")
+
+    def test_armed_auto_inflight_live_carrier_passes_silently(self):
+        """armed + 真实载体进程在跑 → stdout 空、stderr 无
+        "without a resume timer" NOTE（armed 不提示），任务不动。
+
+        机器无法探进程表（timer_probe.running 的 method == "none"）时
+        skipTest。"""
+        carrier_id = "carrier-cont-live-7f3a"
+        if timer_probe.running(carrier_id)["method"] == "none":
+            self.skipTest("machine cannot probe the process table")
+        carrier = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)",
+             carrier_id])
+        self.addCleanup(self._stop_carrier, carrier)
+        task.arm_wake(self.repo, self.tid, carrier_id,
+                      _iso_ms_z(datetime.now(timezone.utc)
+                                + timedelta(hours=1)))
+        proc = self.run_gate_isolated("{}")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, "")
+        self.assertNotIn("without a resume timer", proc.stderr)
+        self.assertIn("implementation workflow still in flight",
+                      proc.stderr)
+        self.assertNotIn("ENFORCEMENT DEGRADED", proc.stderr)
+        self.assertEqual(self.load(self.tid)["status"], "active")
 
 
 # —— permission_request_workflow.py（完整进程入口） ——

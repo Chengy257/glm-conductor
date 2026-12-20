@@ -195,7 +195,10 @@ CLI_USAGE_WAKE = (
     "wake requires <task_id>"
     " and accepts only --resume (with optional --carrier <id>),"
     " --wait, --armed <carrier_id>, --wake-at <iso>, and"
-    " --repo <path> as optional arguments.")
+    " --repo <path>; or `wake --pre-task` with no <task_id>: alone it"
+    " plans the timer that covers the analysis before a task exists, with"
+    " --armed <carrier_id> --wake-at <iso> it registers that timer, with"
+    " --carrier <id> it answers the pre-task wake line.")
 CLI_WAKE_FLAGS_EXCLUSIVE = (
     "wake: --resume, --wait, and --armed <carrier_id> are"
     " mutually exclusive; give at most one.")
@@ -209,6 +212,28 @@ CLI_WAKE_AT_REQUIRES_ARMED = (
 CLI_WAKE_RESUME_TERMINAL = (
     "wake --resume: task %s is already in terminal state %r;"
     " a terminal task cannot resume.")
+# wake --armed 的载体核实（cli._verify_carrier）：探针报载体进程不在
+# 进程表 → 拒绝登记并指回 wake 计划的 command（先起后台命令再登记）
+TASK_ARM_CARRIER_NOT_RUNNING = (
+    "wake --armed: no process carrying carrier %r was found in the process "
+    "table (%s) - start the timer's background command first (the "
+    "`command` of the wake plan that minted this carrier), then register "
+    "it again. If `conductor doctor` reports that this host's process table "
+    "does not show command lines, set verify_carrier to false")
+# 任务前计时器（wake --pre-task 三形态）的用法与提示文案
+CLI_WAKE_PRE_TASK_WITH_TASK_ID = (
+    "wake --pre-task takes no <task_id>; the pre-task timer exists before "
+    "any task does.")
+CLI_WAKE_PRE_TASK_FLAGS_EXCLUSIVE = (
+    "wake --pre-task accepts --carrier <id>, or --armed <carrier_id> with "
+    "--wake-at <iso>, or neither - and never --resume or --wait.")
+CLI_WAKE_PRE_TASK_HINT_NONE = (
+    "No unfinished task: reply one line. A /glm-conductor request that was "
+    "being analyzed starts again at the top of [1], with a fresh pre-task "
+    "timer armed first.")
+CLI_WAKE_PRE_TASK_HINT_TASKS = (
+    "Act by each task's next_action; arm a timer a task lacks before any "
+    "work continues.")
 
 CLI_USAGE_CONFIG = (
     "config requires get|set|list|trust as its first argument"
@@ -438,6 +463,21 @@ TASK_RESERVE_WAITING_USER = (
     "(`wake %s --resume`), or record the authorized extra round "
     "(`review %s glm-reviewer <verdict> --extra-round`), then "
     "reserve again.")
+# reserve 的延续性闸（ContinuityRefused）：自动续跑任务计时器未武装
+# 好且无豁免判定时拒绝派发，判定随异常携带（CLI 原样输出，主会话照
+# 判定里的 wake.command 重新武装计时器）
+TASK_RESERVE_CONTINUITY_REQUIRED = (
+    "reserve: task %s has work outstanding and no resume timer is armed "
+    "(state %s, reason %s) - start the timer the refusal carries "
+    "(wake.command, in background mode), register it with `wake <task_id> "
+    "--armed <wake.carrier_id> --wake-at <wake.wake_at>`, then reserve again")
+TASK_RESERVE_CONTINUITY_SHAPE_INVALID = (
+    "reserve: the continuity verdict must be a dict with exactly the keys "
+    "%s, a boolean `required` and a known state")
+TASK_RESERVE_CONTINUITY_MISSING = (
+    "reserve: task %s resumes automatically and its timer is not armed "
+    "(wake_state=%r, wake_at=%r); the caller must pass a continuity "
+    "verdict - the CLI does")
 
 # —— run 绑定与登记（bind_run / record_result） ——
 
@@ -635,6 +675,22 @@ TASK_WAKE_CARRIER_STALE = (
     "armed wake carrier of task %s (armed carrier=%r, wake_state=%r);"
     " an automatic resume only counts against the carrier the task "
     "currently has armed")
+# record_wake_fired（自动计时器到点记账：计数档 / 巡视档）
+TASK_WAKE_FIRED_COUNTED_INVALID = (
+    "record_wake_fired: counted must be a bool, got %r")
+TASK_WAKE_FIRED_CARRIER_REQUIRED = (
+    "record_wake_fired: carrier_id must be a non-empty string, got %r")
+TASK_WAKE_FIRED_MODE_INVALID = (
+    "record_wake_fired: task %s has resume.mode=%r; recording an "
+    "automatic wake requires resume.mode \"auto\"")
+TASK_WAKE_FIRED_BUDGET_EXHAUSTED = (
+    "record_wake_fired: the resume budget of task %s is exhausted "
+    "(resume.count=%d >= resume.max=%d); move the task to waiting_user "
+    "for the user to handle")
+TASK_WAKE_FIRED_CARRIER_STALE = (
+    "record_wake_fired: carrier %r does not match the currently armed "
+    "wake carrier of task %s (armed carrier=%r, wake_state=%r); only the "
+    "carrier the task armed records an automatic wake - zero count")
 
 # —— 终态收尾 ——
 

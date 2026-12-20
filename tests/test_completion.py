@@ -28,7 +28,15 @@ tests.support_v32 + 真实临时仓库）：
       pending 被中断 / fix-first / rethink / ship 过期；
     - final_review=False 时验收通过即完成；
     - 全过 → allow + 任务就地 completed + 守卫（预约）释放 +
-      task_finished 事件。
+      task_finished 事件；
+    - 延续性 hold（continuity，本块新增）：两个放行（在途 / 终审进行
+      中）之前的延续性判定——自动续跑任务有活干而计时器没武装好 →
+      block continuity（detail 恰 {timer, carrier_id, reason} 三键）；
+      armed + 探针报 running → pass 带 continuity 键；探针报 absent →
+      carrier_not_running 拦截；verify_carrier=false 探针不发起；预算
+      耗尽 / 无 reset / 配置损坏 → waived 放行（豁免不拦）；armed 过期
+      → expired 拦截；手动档 pass detail 保持原形状（无 continuity
+      键）；COMPLETION_CHECKS 恰七名（continuity 恒末位）。
 
 全部离线：git fixture 在 tempfile.TemporaryDirectory 内（git init +
 首次提交），绝不触碰仓库内真实账本；环境无 git 可执行时依赖 git 的用
@@ -36,10 +44,15 @@ tests.support_v32 + 真实临时仓库）：
 """
 
 import io
+import os
+import shutil
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stderr
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]
@@ -47,7 +60,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]
 
 from tests import support_v32 as support  # noqa: E402
 from runtime import completion, state, task  # noqa: E402
-from runtime import writer_guard  # noqa: E402
+from runtime import config, continuity, writer_guard  # noqa: E402
+from runtime.quota import resolver  # noqa: E402
 
 
 class CompletionCase(support.GitRepoCase):
@@ -319,6 +333,331 @@ class TestInFlightPass(CompletionCase):
         self.assertEqual(self.load(self.tid)["status"], "active")
 
 
+# —— 4a-continuity. 放行前的延续性 hold（continuity） ——
+
+def _iso_ahead(seconds):
+    """当前 UTC 时刻偏移 seconds 秒的 ISO8601 串（毫秒精度 Z 形态）。"""
+    moment = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    return "%s.%03dZ" % (moment.strftime("%Y-%m-%dT%H:%M:%S"),
+                         moment.microsecond // 1000)
+
+
+class ContinuityHoldCase(CompletionCase):
+    """延续性 hold 夹具：自动续跑任务 + 隔离配置 + 缓存 reset 注入。
+
+    基类 CompletionCase（support.GitRepoCase 子类）提供 evaluate /
+    load 等装置助手；本夹具在此基础上替换任务装置：
+
+    - runtime.config.ENV_HOME 指向空临时目录（用户级配置隔离，绝不读
+      真实用户配置）；
+    - runtime.quota.resolver.cached_reset_at 补丁为恒返回一小时后的未
+      来 reset（离线口径：continuity.evaluate_task 的 reset_at=None 走
+      该注入面），需要别的口径的用例在测试内再覆盖；
+    - 任务经 start_task 正门以 resume={"mode": "auto", "max": 3} 建
+      （自动档）；批次经正门一条龙且 run 绑定为 running（在途放行面）；
+      reserve 时延续性闸以豁免 verdict 放行
+      （continuity.not_required(STATE_WAIVED, "test")——task-gate 块
+      已落地的 reserve 延续性闸的测试口径）。
+    """
+
+    # 终审义务的冻结口径（夹具缺省关；终审进行中的用例覆盖为 True）
+    FINAL_REVIEW = False
+
+    def setUp(self):
+        support.GitRepoCase.setUp(self)
+        self.tid = "completion-contin"
+        # 用户级配置隔离：ENV_HOME → 空临时目录
+        home = tempfile.mkdtemp(prefix="glm-completion-home-")
+        self.addCleanup(shutil.rmtree, home, True)
+        self.home = home
+        env_patch = mock.patch.dict(os.environ, {config.ENV_HOME: home})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        # 额度缓存 reset 注入（离线）：一小时后的未来 reset
+        self.reset_at = _iso_ahead(3600)
+        reset_patch = mock.patch.object(resolver, "cached_reset_at",
+                                        return_value=self.reset_at)
+        reset_patch.start()
+        self.addCleanup(reset_patch.stop)
+        self.make_auto_task(final_review=self.FINAL_REVIEW)
+        self.add_in_flight_batch()
+
+    # —— 装置助手 ——
+
+    def make_auto_task(self, task_id=None, final_review=False):
+        """自动续跑任务（start_task 正门，resume={"mode": "auto", "max": 3}）。"""
+        values = support.policy()
+        values["final_review"] = final_review
+        options = {"policy": values, "roles": support.roles(),
+                   "resume": {"mode": "auto", "max": 3}}
+        return task.start_task(self.repo, task_id or self.tid,
+                               "continuity 夹具测试任务", [self.node()],
+                               options)
+
+    def add_in_flight_batch(self, task_id=None, run_id="run-1"):
+        """compile → reserve（延续性豁免 verdict）→ bind → report running。"""
+        task_id = task_id or self.tid
+        number = support.compile_batch(self.repo, task_id, [self.node()])
+        task.reserve(self.repo, task_id, number,
+                     continuity=continuity.not_required(
+                         continuity.STATE_WAIVED, "test"))
+        support.bind(self.repo, task_id, number, run_id)
+        support.report(self.repo, task_id, number, run_id, "running")
+        return number
+
+    def arm_future(self, carrier_id="carrier-cont-1"):
+        """以未来时刻武装唤醒计时器（armed 用例共享）。"""
+        return task.arm_wake(self.repo, self.tid, carrier_id,
+                             _iso_ahead(3600))
+
+    def arm_past(self, carrier_id="carrier-cont-1"):
+        """以过期时刻武装唤醒计时器（expired 用例）。"""
+        return task.arm_wake(self.repo, self.tid, carrier_id,
+                             _iso_ahead(-3600))
+
+    def write_user_config(self, text):
+        """直写用户级 config.json 原文（构造损坏配置用例）。"""
+        path = Path(self.home) / "config.json"
+        path.write_text(text, encoding="utf-8")
+
+
+class TestContinuityUnarmedHold(ContinuityHoldCase):
+
+    def test_unarmed_inflight_auto_task_is_held(self):
+        """未武装自动任务在途 → block continuity；detail 恰三键，理由
+        给 wake → rearm 重武装路径；失败路径零副作用。"""
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "continuity")
+        self.assertEqual(
+            result["detail"],
+            {"timer": "not armed", "carrier_id": None,
+             "reason": "not_armed"})
+        self.assertIn("no resume timer", result["reason"])
+        self.assertIn("wake %s" % self.tid, result["reason"])
+        self.assertIn("rearm.command", result["reason"])
+        self.assertEqual(self.load(self.tid)["status"], "active")
+        holder = writer_guard.inspect(self.bound_root(self.tid))
+        self.assertEqual(holder["task_id"], self.tid)
+
+    def test_unarmed_reason_has_no_verify_carrier_note(self):
+        """not_armed 的拦截理由不带 verify_carrier 出路说明（逐字不变）。"""
+        result = self.evaluate()
+        self.assertEqual(result["check"], "continuity")
+        self.assertNotIn("verify_carrier", result["reason"])
+
+
+class TestContinuityArmedPass(ContinuityHoldCase):
+
+    def test_armed_running_carrier_passes_with_continuity_key(self):
+        """armed + 未来 wake_at + 探针报 running → pass；在途键齐备，
+        detail 带恰三键 continuity（armed / None / running）。"""
+        self.arm_future()
+        with mock.patch("runtime.timer_probe.running",
+                        return_value={"state": "running", "method": "cim",
+                                      "pids": [4242]}):
+            result = self.evaluate()
+        self.assertEqual(result["decision"], "pass")
+        self.assertIsNone(result["check"])
+        self.assertIsNone(result["reason"])
+        self.assertEqual(
+            result["detail"],
+            {"in_flight": True, "batches": [1], "run_ids": ["run-1"],
+             "out_of_scope": [],
+             "continuity": {"state": "armed", "reason": None,
+                            "liveness": "running"}})
+
+
+class TestContinuityCarrierNotRunningHold(ContinuityHoldCase):
+
+    def test_armed_dead_carrier_blocks(self):
+        """armed + 探针报 absent → block continuity（reason
+        carrier_not_running；timer 文案点名载体）。"""
+        self.arm_future()
+        with mock.patch("runtime.timer_probe.running",
+                        return_value={"state": "absent", "method": "cim",
+                                      "pids": []}):
+            result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "continuity")
+        self.assertEqual(
+            result["detail"],
+            {"timer": "carrier carrier-cont-1 is not running",
+             "carrier_id": "carrier-cont-1",
+             "reason": "carrier_not_running"})
+
+    def test_carrier_not_running_reason_names_verify_carrier_escape(self):
+        """carrier_not_running 的拦截理由追加宿主进程表 / verify_carrier
+        的出路说明；其余 reason 的理由逐字不变。"""
+        self.arm_future()
+        with mock.patch("runtime.timer_probe.running",
+                        return_value={"state": "absent", "method": "cim",
+                                      "pids": []}):
+            result = self.evaluate()
+        self.assertIn("set `verify_carrier` to `false`", result["reason"])
+
+
+class TestContinuityVerifyFalseSkipsProbe(ContinuityHoldCase):
+
+    def test_verify_carrier_false_passes_without_probe(self):
+        """armed + 项目配置 verify_carrier=false → 探针不发起
+        （liveness None）→ armed 放行，detail 带 continuity 键。"""
+        self.arm_future()
+        cfg_dir = Path(self.repo) / ".glm-conductor"
+        cfg_dir.mkdir(exist_ok=True)
+        (cfg_dir / "config.json").write_text('{"verify_carrier": false}',
+                                             encoding="utf-8")
+        with mock.patch("runtime.timer_probe.running") as probe:
+            result = self.evaluate()
+        probe.assert_not_called()
+        self.assertEqual(result["decision"], "pass")
+        self.assertEqual(
+            result["detail"]["continuity"],
+            {"state": "armed", "reason": None, "liveness": None})
+
+
+class TestContinuityWaivedPasses(ContinuityHoldCase):
+
+    def test_budget_exhausted_waives_the_hold(self):
+        """count == max → 规划不出计时器（budget_exhausted）→ waived
+        放行，detail 带 continuity 键（liveness None）。"""
+        def _mutate(current):
+            current["resume"]["count"] = current["resume"]["max"]
+            return current
+        state.update_task_state(self.repo, self.tid, _mutate)
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "pass")
+        self.assertEqual(
+            result["detail"]["continuity"],
+            {"state": "waived", "reason": "budget_exhausted",
+             "liveness": None})
+
+    def test_no_reset_at_waives_the_hold(self):
+        """无 reset 可读（cached_reset_at → None）→ waived / no_reset_at
+        放行。"""
+        with mock.patch.object(resolver, "cached_reset_at",
+                               return_value=None):
+            result = self.evaluate()
+        self.assertEqual(result["decision"], "pass")
+        self.assertEqual(
+            result["detail"]["continuity"],
+            {"state": "waived", "reason": "no_reset_at", "liveness": None})
+
+    def test_corrupt_user_config_waives_the_hold(self):
+        """用户配置损坏（非法 JSON）→ pass，waived / config_error。"""
+        self.write_user_config("{ broken json")
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "pass")
+        self.assertEqual(
+            result["detail"]["continuity"],
+            {"state": "waived", "reason": "config_error",
+             "liveness": None})
+
+
+class TestContinuityExpiredHold(ContinuityHoldCase):
+
+    def test_expired_wake_blocks(self):
+        """armed 但 wake_at 已过 → block continuity（reason expired；
+        timer 文案带过期时刻；理由模板同拦）。"""
+        self.arm_past()
+        with mock.patch("runtime.timer_probe.running",
+                        return_value={"state": "absent", "method": "cim",
+                                      "pids": []}):
+            result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "continuity")
+        self.assertEqual(result["detail"]["reason"], "expired")
+        self.assertIn("expired at", result["detail"]["timer"])
+        self.assertIn("- Timer: expired at", result["reason"])
+
+    def test_expired_reason_has_no_verify_carrier_note(self):
+        """expired 的拦截理由不带 verify_carrier 出路说明（逐字不变）。"""
+        self.arm_past()
+        with mock.patch("runtime.timer_probe.running",
+                        return_value={"state": "absent", "method": "cim",
+                                      "pids": []}):
+            result = self.evaluate()
+        self.assertEqual(result["check"], "continuity")
+        self.assertNotIn("verify_carrier", result["reason"])
+
+
+class TestContinuityManualTaskKeepsDetail(ContinuityHoldCase):
+
+    def test_manual_task_pass_keeps_original_detail(self):
+        """手动档任务 → off → pass detail 保持原四键形状（无 continuity
+        键）。自动任务先收尾为终态让出写者守卫，手动档任务随后正门预
+        约自己的批次。"""
+        task.complete(self.repo, self.tid)
+        tid_manual = "completion-manual"
+        support.make_task(self.repo, tid_manual, nodes=[self.node()],
+                          final_review=False)
+        number = support.compile_batch(self.repo, tid_manual, [self.node()])
+        support.reserve(self.repo, tid_manual, number)
+        support.bind(self.repo, tid_manual, number, "run-1")
+        support.report(self.repo, tid_manual, number, "run-1", "running")
+        result = self.evaluate(tid_manual)
+        self.assertEqual(result["decision"], "pass")
+        self.assertEqual(
+            result["detail"],
+            {"in_flight": True, "batches": [number],
+             "run_ids": ["run-1"], "out_of_scope": []})
+        self.assertNotIn("continuity", result["detail"])
+
+
+class TestContinuityReviewPendingPass(ContinuityHoldCase):
+
+    # 终审进行中的放行分支需要终审义务（policy.final_review = True）
+    FINAL_REVIEW = True
+
+    def _review_pending_task(self):
+        """在途 run 终结 + 验收通过 + pending 终审（交付一致）。"""
+        st = self.load(self.tid)
+        number = st["batches"][0]["batch"]
+        support.report(self.repo, self.tid, number, "run-1", "completed",
+                       blocks={"build": {"status": "complete",
+                                         "gate": "passed"}})
+        support.validate(self.repo, self.tid, "passed")
+        support.review(self.repo, self.tid, "pending",
+                       dispatch_agent="agent-7")
+
+    def test_unarmed_review_pending_blocks_on_continuity(self):
+        """终审进行中放行前问延续性：未武装 → block continuity（恰一
+        条重武装理由）。"""
+        self._review_pending_task()
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "continuity")
+        self.assertEqual(result["detail"]["timer"], "not armed")
+        self.assertIn("no resume timer", result["reason"])
+
+    def test_armed_review_pending_passes_with_continuity_key(self):
+        """终审进行中 + armed + 探针报 running → pass，detail 带
+        continuity 键（armed / None / running）。"""
+        self._review_pending_task()
+        self.arm_future()
+        with mock.patch("runtime.timer_probe.running",
+                        return_value={"state": "running", "method": "cim",
+                                      "pids": [4242]}):
+            result = self.evaluate()
+        self.assertEqual(result["decision"], "pass")
+        self.assertEqual(
+            result["detail"],
+            {"review_pending": True, "reviewer": "glm-reviewer",
+             "continuity": {"state": "armed", "reason": None,
+                            "liveness": "running"}})
+
+
+class TestContinuityVocabulary(unittest.TestCase):
+
+    def test_continuity_is_last_check_name(self):
+        """COMPLETION_CHECKS 恰七名：前六名原序不变，continuity 恒末位。"""
+        self.assertEqual(
+            completion.COMPLETION_CHECKS,
+            ("writer_guard", "cancel", "submit", "ownership",
+             "validation", "review", "continuity"))
+        self.assertEqual(completion.COMPLETION_CHECKS[-1], "continuity")
+
+
 # —— 4b. submit ——
 
 class TestSubmitBranch(CompletionCase):
@@ -548,6 +887,7 @@ class TestReviewBranch(CompletionCase):
             {"verdict": "pending", "pending_interrupted": True})
         self.assertIn("SendMessage", result["reason"])
         self.assertIn("interrupted", result["reason"])
+        self.assertIn("pending --dispatch <agent id>", result["reason"])
 
     def test_pending_stale_blocks(self):
         """pending 落记后 owned 文件再变，重验刷新验收面 → 验证新鲜、

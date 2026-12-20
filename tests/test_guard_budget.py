@@ -28,7 +28,12 @@
       子进程（等价公开行为）；
     - 正常 block 路径不受预算机制扰动：子进程驱动 stop_gate.py，验收
       failed 的任务 → stdout 恰单行 block JSON（退出码 0、状态不变），
-      且 stderr 无 ENFORCEMENT DEGRADED（正常拦截不是降级）。
+      且 stderr 无 ENFORCEMENT DEGRADED（正常拦截不是降级）；
+    - 守卫回合的进程探针预算门（continuity._probe_allowed 的钩子接
+      线面）：探针连自身超时加保留量放不进剩余预算时不发起（预算
+      2.5s → 零调用、无误 block），放得进时恰发起一次（预算 8.0s）；
+      钩子回合绝不在线解析额度窗口（resolve_window 必炸补丁下照常
+      返回 0、零异常）。
 
 全部离线：任务账本在 tempfile.TemporaryDirectory 内；假 git 用
 mock.patch("subprocess.run") 整替换（delivery / ownership / writer_
@@ -40,10 +45,13 @@ guard 同调 subprocess.run，一处替换处处生效），真实 git 仅在观
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -54,7 +62,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]
                        / "plugins" / "glm-conductor" / "hooks"))
 
 from tests import support_v32 as support  # noqa: E402
-from runtime import completion, delivery, ownership  # noqa: E402
+from runtime import completion, config, continuity, delivery  # noqa: E402
+from runtime import ownership, task  # noqa: E402
+from runtime.quota import resolver  # noqa: E402
 import stop_gate  # noqa: E402
 
 # v3.2：降级短语与 stop_gate 模板单源对齐；理由文案断言与
@@ -486,6 +496,107 @@ class TestNormalBlockPathUnaffected(GuardBudgetCase):
         # 正常拦截不是降级：stderr 无 ENFORCEMENT DEGRADED
         self.assertNotIn("ENFORCEMENT DEGRADED", proc.stderr)
         self.assertEqual(self.status_text(), "active")
+
+
+# —— 7. 守卫回合的进程探针预算门（continuity._probe_allowed 的钩子接线面） ——
+
+def _iso_ahead(seconds):
+    """当前 UTC 时刻偏移 seconds 秒的 ISO8601 串（毫秒精度 Z 形态）。"""
+    moment = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    return "%s.%03dZ" % (moment.strftime("%Y-%m-%dT%H:%M:%S"),
+                         moment.microsecond // 1000)
+
+
+class TestContinuityProbeBudget(GuardBudgetCase):
+    """守卫回合的进程探针受 _probe_allowed 预算门约束（钩子进程内驱动）。
+
+    装置沿袭 tests/test_completion.py 的 ContinuityHoldCase：自动续跑
+    任务（start_task 正门，resume={"mode": "auto", "max": 3}）+ 一条已
+    预约且 run 绑定为 running 的在途批次 + 未来时刻武装的唤醒计时器
+    （task.arm_wake）；进程探针 mock 记录调用，钩子预算经
+    stop_gate._git_observation_budget_seconds 注入，ENV_HOME 隔离用户
+    级配置（evaluate_task 读 config 绝不读真实用户配置）。
+    """
+
+    def setUp(self):
+        GuardBudgetCase.setUp(self)
+        home = tempfile.mkdtemp(prefix="glm-guard-home-")
+        self.addCleanup(shutil.rmtree, home, True)
+        env_patch = mock.patch.dict(os.environ, {config.ENV_HOME: home})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+    # —— 装置助手 ——
+
+    def make_armed_inflight_auto_task(self):
+        """在途 + 已武装的自动续跑任务（ContinuityHoldCase 的装置口径）。"""
+        values = support.policy(final_review=False)
+        options = {"policy": values, "roles": support.roles(),
+                   "resume": {"mode": "auto", "max": 3}}
+        task.start_task(self.repo, self.tid, "守卫预算自动续跑测试任务",
+                        [self.node()], options)
+        number = support.compile_batch(self.repo, self.tid, [self.node()])
+        task.reserve(self.repo, self.tid, number,
+                     continuity=continuity.not_required(
+                         continuity.STATE_WAIVED, "test"))
+        support.bind(self.repo, self.tid, number, "run-guard-1")
+        support.report(self.repo, self.tid, number, "run-guard-1", "running")
+        task.arm_wake(self.repo, self.tid, "carrier-guard-1",
+                      _iso_ahead(3600))
+        return number
+
+    def run_guard_turn(self, budget):
+        """注入探针记录 mock 与选定钩子预算，进程内驱动 stop_gate.main()。"""
+        probe = mock.patch("runtime.timer_probe.running",
+                           return_value={"state": "running", "method": "cim",
+                                         "pids": [4242]}).start()
+        self.addCleanup(probe.stop)
+        budget_patcher = mock.patch.object(
+            stop_gate, "_git_observation_budget_seconds",
+            return_value=budget)
+        budget_patcher.start()
+        self.addCleanup(budget_patcher.stop)
+        with mock.patch.dict(os.environ, {"ZCODE_PROJECT_DIR": self.repo}):
+            code = stop_gate.main()
+        return probe, code
+
+    def test_small_budget_skips_the_probe(self):
+        """预算 2.5 秒：探针（2 秒超时 + 1 秒保留）放不进剩余预算 →
+        探针不发起；钩子照常返回 0，无误 block。"""
+        self.make_armed_inflight_auto_task()
+        probe, code = self.run_guard_turn(2.5)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.blocks, [])
+        probe.assert_not_called()
+
+    def test_roomy_budget_runs_the_probe_once(self):
+        """预算 8.0 秒：探针放得进剩余预算 → 恰发起一次；无误 block。"""
+        self.make_armed_inflight_auto_task()
+        probe, code = self.run_guard_turn(8.0)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.blocks, [])
+        probe.assert_called_once()
+
+    def test_guard_turn_never_resolves_quota_online(self):
+        """额度窗口绝不在线解析：resolve_window 补丁为必炸（AssertionError）
+        且 cached_reset_at 补丁为未来 reset → 钩子照常返回 0、零异常。"""
+        self.make_armed_inflight_auto_task()
+        with mock.patch.object(resolver, "resolve_window",
+                               side_effect=AssertionError(
+                                   "resolve_window called")), \
+                mock.patch.object(resolver, "cached_reset_at",
+                                  return_value=_iso_ahead(3600)), \
+                mock.patch.object(stop_gate,
+                                  "_git_observation_budget_seconds",
+                                  return_value=8.0), \
+                mock.patch("runtime.timer_probe.running",
+                           return_value={"state": "running", "method": "cim",
+                                         "pids": [4242]}), \
+                mock.patch.dict(os.environ,
+                                {"ZCODE_PROJECT_DIR": self.repo}):
+            code = stop_gate.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.blocks, [])
 
 
 if __name__ == "__main__":

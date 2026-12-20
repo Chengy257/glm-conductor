@@ -192,6 +192,7 @@ class DefaultsContractTests(unittest.TestCase):
         "max_resumes": 3,
         "wake_grace_minutes": 5,
         "skip_peak_hours": True,
+        "verify_carrier": True,
         "peak_days": [1, 2, 3, 4, 5],
         "peak_windows": [["14:00", "18:00"]],
         "auto_approve_workflow": "conductor",
@@ -233,6 +234,39 @@ class DefaultsContractTests(unittest.TestCase):
                          tuple(sorted(config.DEFAULTS)))
         self.assertIn("trusted_workspaces", config.EDITABLE_KEYS)
         self.assertIn("spec_required", config.EDITABLE_KEYS)
+
+
+class VerifyCarrierTests(unittest.TestCase):
+    """verify_carrier 键：缺省值 / 布尔校验 / 可编辑面。"""
+
+    def test_defaults_true(self):
+        self.assertIs(config.DEFAULTS["verify_carrier"], True)
+
+    def test_bool_values_pass(self):
+        for good in (True, False):
+            self.assertEqual(config.validate_config(
+                dict(config.DEFAULTS, verify_carrier=good)), [])
+
+    def test_non_bool_values_rejected_with_key_name(self):
+        # 1 / 0 / "true" 一律报 "verify_carrier must be a boolean"
+        for bad in (1, 0, "true", None):
+            errors = config.validate_config(
+                dict(config.DEFAULTS, verify_carrier=bad))
+            self.assertIn("verify_carrier must be a boolean", errors, bad)
+
+    def test_key_is_editable(self):
+        # EDITABLE_KEYS 由 DEFAULTS 派生 → config get/set 自然支持
+        self.assertIn("verify_carrier", config.EDITABLE_KEYS)
+
+    def test_load_config_accepts_false(self):
+        # config set 写入后的项目文件形状可被 load_config 原样读回
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(repo) / ".glm-conductor" / "config.json",
+                        {"verify_carrier": False})
+            loaded = config.load_config(repo,
+                                        environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertIs(loaded["verify_carrier"], False)
 
 
 class NewKeysValidationTests(unittest.TestCase):

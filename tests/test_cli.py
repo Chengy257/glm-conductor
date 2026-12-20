@@ -31,7 +31,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 from tests import support_v32 as support  # noqa: E402
-from runtime import cli, config, journal, recovery, state, task  # noqa: E402
+from runtime import cli, config, continuity, journal, messages, recovery, state, task  # noqa: E402
+from runtime import writer_guard  # noqa: E402
 
 # 固定时钟与固定 reset_at 配套（唤醒规划与真实时钟解耦）：FIXED_NOW
 # （星期二 10:00Z = 18:00 UTC+8，恰在高峰窗口右端点外）→ RESET_AT
@@ -89,14 +90,57 @@ class CliCase(support.GitRepoCase):
         self.addCleanup(os.chdir, original_cwd)
         os.chdir(self.repo)
         # resolve_window 全夹具级 mock（固定 reset_at，零网络——任何
-        # start / wake 的唤醒规划都不得发起真实观测）；固定时钟使
-        # RESET_AT + 宽限的 delay 恒落在后台睡眠上限内
+        # start / wake 的本块之前的行为测试不得发起真实观测）；固定时
+        # 钟使 RESET_AT + 宽限的 delay 恒落在后台睡眠上限内
         window = patch_window()
         window.start()
         self.addCleanup(window.stop)
         clock = mock.patch.object(cli, "_utc_now", return_value=FIXED_NOW)
         clock.start()
         self.addCleanup(clock.stop)
+        # 延续性闸与载体探针的夹具旁路（legacy 面）：遗留用例照测其它
+        # 行为——延续性判定一律 off（无计时器可要求）、探针一律
+        # unknown（零真实进程表查询）；新用例先调 real_gate() 放行真
+        # 闸，再按需重新 patch 探针
+        self._gate_live = True
+        self.gate_patch = mock.patch(
+            "runtime.continuity.evaluate_task",
+            return_value=continuity.not_required(continuity.STATE_OFF))
+        self.gate_patch.start()
+        self.probe_patch = mock.patch(
+            "runtime.timer_probe.running",
+            return_value={"state": "unknown", "method": "none",
+                          "pids": []})
+        self.probe_patch.start()
+
+    def real_gate(self):
+        """停掉两个夹具补丁（若仍在）→ 返回探针补丁的目标名。
+
+        测试先调本助手再按需重新 patch runtime.timer_probe.running；
+        tearDown 对已停过的补丁是 no-op（旗标收口——对未启动的补丁
+        再 stop 会炸）。"""
+        if self._gate_live:
+            self.gate_patch.stop()
+            self.probe_patch.stop()
+            self._gate_live = False
+        return "runtime.timer_probe.running"
+
+    def probe(self, answer):
+        """real_gate() 之后按需重新 patch 探针 → 探针 mock（已启动并
+        登记收尾，测试直接对它断言调用与否）。"""
+        patcher = mock.patch("runtime.timer_probe.running",
+                             return_value=answer)
+        probe_mock = patcher.start()
+        self.addCleanup(patcher.stop)
+        return probe_mock
+
+    def tearDown(self):
+        # 夹具补丁收尾：旗标收口——real_gate 提前停过的第二次 stop 是
+        # no-op（对未启动的 mock 补丁再 stop 会炸）
+        if getattr(self, "_gate_live", False):
+            self.gate_patch.stop()
+            self.probe_patch.stop()
+            self._gate_live = False
 
     def run_cli(self, *args):
         """进程内调用 cli.main 并捕获 stdout → (code, payload dict)。"""
@@ -928,7 +972,7 @@ class TestReserve(CliCase):
         self.assertEqual(code, 0, p)
         self.assertEqual(
             sorted(p.keys()),
-            ["batch", "reservation", "submit", "task_id",
+            ["batch", "continuity", "reservation", "submit", "task_id",
              "writer_guard"])
         self.assertEqual(p["reservation"], "reserved")
         self.assertEqual(p["submit"], "not_submitted")
@@ -1606,6 +1650,27 @@ class TestReview(CliCase):
         self.assertEqual(code, 0, p)
         self.assertEqual(p["review"]["dispatch"]["state"], "interrupted")
 
+    def test_review_pending_after_interrupted_redispatches(self):
+        # 被中断的终审重新登记在途：--interrupted 登记后再补一次
+        # pending --dispatch（换新 agent）→ dispatch.state 回
+        # dispatched、agent_id 换新；status 的 next_action 显示
+        # review_pending
+        self.setup_full("t-1")
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "pending",
+                               "--dispatch", "agent-9", "--interrupted",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["review"]["dispatch"],
+                         {"agent_id": "agent-9", "state": "interrupted"})
+        code, p = self.run_cli("review", "t-1", "glm-reviewer", "pending",
+                               "--dispatch", "agent-10", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["review"]["dispatch"],
+                         {"agent_id": "agent-10", "state": "dispatched"})
+        code, p = self.run_cli("status", "t-1", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["next_action"], "review_pending")
+
     def test_review_invalid_verdict(self):
         self.setup_full("t-1")
         code, p = self.run_cli("review", "t-1", "glm-reviewer",
@@ -2201,6 +2266,9 @@ class TestWake(CliCase):
                                "--wake-at", EXPECTED_WAKE_AT,
                                "--repo", self.repo)
         self.assertEqual(code, 0)
+        self.assertEqual(sorted(p.keys()),
+                         ["liveness", "resume", "task_id"])
+        self.assertEqual(p["liveness"], "unknown")
         block = p["resume"]
         self.assertEqual(block["carrier_id"], "bg-task-1")
         self.assertEqual(block["wake_state"], "armed")
@@ -2470,6 +2538,652 @@ class TestWake(CliCase):
             tzinfo=timezone.utc)
         self.assertGreater(
             wake_moment, datetime(2026, 9, 1, 10, 0, tzinfo=timezone.utc))
+
+
+class TestContinuityGate(CliCase):
+    """延续性闸的 CLI 面（wake --armed 核实、reserve 拒绝、pre-task 三
+    形态、patrol / counted、doctor 的 timer_probe 自检）。
+
+    每测试先 real_gate() 放行真闸，再按需 patch runtime.timer_probe.
+    running 给出探针答案；legacy 夹具旁路在 real_gate 后失效。"""
+
+    ABSENT = {"state": "absent", "method": "cim", "pids": []}
+    RUNNING = {"state": "running", "method": "cim", "pids": [4242]}
+    UNKNOWN = {"state": "unknown", "method": "none", "pids": []}
+
+    def test_gate_refuses_unarmed_reserve_and_carries_plan(self):
+        # 1) 无计时器的自动任务：reserve 拒绝（退出码 2），拒绝行带判
+        #    定与现成的后台计时器计划；盘面零变更
+        self.real_gate()
+        self.probe(self.ABSENT)
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2, p)
+        self.assertEqual(sorted(p.keys()),
+                         ["batch", "continuity", "error", "reservation",
+                          "task_id", "wake"])
+        self.assertEqual(p["reservation"], "none")
+        self.assertEqual(p["batch"], 1)
+        self.assertEqual(p["continuity"]["state"], "unarmed")
+        self.assertEqual(p["continuity"]["reason"], "not_armed")
+        wake = p["wake"]
+        self.assertEqual(wake["action"], "background")
+        self.assertIn(wake["carrier_id"], wake["command"])
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["batches"][0]["reservation"], "none")
+        self.assertIsNone(writer_guard.inspect(self.canonical()))
+
+    def test_arm_from_refusal_plan_then_reserve_armed(self):
+        # 2) 照拒绝行里的计划武装（探针 running）：登记成功带 liveness
+        #    running；随后 reserve 放行且判定 armed / liveness running
+        self.real_gate()
+        blocks = self.blocks_file()
+        self.probe(self.ABSENT)
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        _code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                                "--repo", self.repo)
+        plan = p["wake"]
+        self.probe(self.RUNNING)
+        code, p = self.run_cli("wake", "t-1", "--armed",
+                               plan["carrier_id"], "--wake-at",
+                               plan["wake_at"], "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["liveness"], "running")
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["continuity"]["state"], "armed")
+        self.assertEqual(p["continuity"]["liveness"], "running")
+
+    def test_reserve_armed_but_carrier_absent(self):
+        # 3) 武装了但载体进程不在：reserve 仍拒绝（carrier_not_running），
+        #    wake 是新鲜的后台计划（载体 id 与武装的不一样）
+        self.real_gate()
+        blocks = self.blocks_file()
+        self.probe(self.ABSENT)
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        _code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                                "--repo", self.repo)
+        plan = p["wake"]
+        self.probe(self.RUNNING)
+        self.run_cli("wake", "t-1", "--armed", plan["carrier_id"],
+                     "--wake-at", plan["wake_at"], "--repo", self.repo)
+        self.probe(self.ABSENT)
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2, p)
+        self.assertEqual(p["continuity"]["reason"], "carrier_not_running")
+        self.assertEqual(p["wake"]["action"], "background")
+        self.assertNotEqual(p["wake"]["carrier_id"],
+                            plan["carrier_id"])
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["batches"][0]["reservation"], "none")
+
+    def test_verify_carrier_off_skips_probe(self):
+        # 4) verify_carrier 关闭：wake --armed 不探针（liveness None），
+        #    reserve 照常放行（探针缺席也放行——配置声明了不核实）
+        self.real_gate()
+        self.write_json(Path(".glm-conductor") / "config.json",
+                        {"verify_carrier": False})
+        probe_mock = self.probe(self.ABSENT)
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--armed", "bg-x",
+                               "--wake-at", EXPECTED_WAKE_AT,
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertIsNone(p["liveness"])
+        probe_mock.assert_not_called()
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["continuity"]["state"], "armed")
+        probe_mock.assert_not_called()
+
+    def test_reserve_waived_no_reset_at(self):
+        # 5) 规划不出计时器（reset_at None）：reserve 放行，判定
+        #    waived / no_reset_at（插件自己给不出计时器，闸门不拦）
+        self.real_gate()
+        self.probe(self.ABSENT)
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        with patch_window(dict(FIXED_WINDOW, reset_at=None)):
+            code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                                   "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["continuity"]["state"], "waived")
+        self.assertEqual(p["continuity"]["reason"], "no_reset_at")
+
+    def test_wake_armed_carrier_absent_refused(self):
+        # 6) wake --armed 探针缺席 → 退出码 2，错误点名载体与 process；
+        #    任务块保持未武装
+        self.real_gate()
+        self.probe(self.ABSENT)
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--armed", "bg-42",
+                               "--wake-at", EXPECTED_WAKE_AT,
+                               "--repo", self.repo)
+        self.assertEqual(code, 2, p)
+        self.assertIn("bg-42", p["error"])
+        self.assertIn("process", p["error"])
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["resume"]["wake_state"], "none")
+
+    def test_wake_pre_task_plan(self):
+        # 7) plan 形态：scope pre_task + 后台计划；message 自带载体命
+        #    令；auto_resume 关闭 → none / manual
+        self.real_gate()
+        code, p = self.run_cli("wake", "--pre-task", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["scope"], "pre_task")
+        self.assertEqual(p["action"], "background")
+        self.assertEqual(p["delay_seconds"], 3900)
+        self.assertTrue(p["message"].startswith(
+            "[glm-conductor wake] pre-task timer: run python3"))
+        self.assertIn(" --carrier %s " % p["carrier_id"], p["message"])
+        self.assertEqual(p["command"],
+                         "sleep %d; echo '%s'" % (p["delay_seconds"],
+                                                  p["message"]))
+        self.write_json(Path(".glm-conductor") / "config.json",
+                        {"auto_resume": False})
+        code, p = self.run_cli("wake", "--pre-task", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["action"], "none")
+        self.assertEqual(p["reason"], "manual")
+
+    def test_pre_task_register_then_start_adopts(self):
+        # 8) register（探针 running）→ start 收编：文件摘除、任务块带
+        #    收编的载体武装、wake == adopted、任务卡点名收编
+        self.real_gate()
+        self.probe(self.RUNNING)
+        code, p = self.run_cli("wake", "--pre-task", "--armed", "pre-c1",
+                               "--wake-at", EXPECTED_WAKE_AT,
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p, {"scope": "pre_task", "action": "armed",
+                             "carrier_id": "pre-c1",
+                             "wake_at": EXPECTED_WAKE_AT,
+                             "liveness": "running"})
+        timer_path = Path(self.repo, ".glm-conductor",
+                          continuity.PRE_TASK_FILE_NAME)
+        self.assertTrue(timer_path.exists())
+        code, p = self.run_cli("start", "t-1", "goal", "--blocks",
+                               self.blocks_file(), "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(
+            p["wake"],
+            {"action": "adopted", "carrier_id": "pre-c1",
+             "wake_at": EXPECTED_WAKE_AT})
+        self.assertFalse(timer_path.exists())
+        self.assertEqual(p["resume"]["carrier_id"], "pre-c1")
+        self.assertEqual(p["resume"]["wake_state"], "armed")
+        self.assertIn("pre-task timer taken over", p["task_card"])
+
+    def test_pre_task_expired_timer_not_adopted(self):
+        # 9) 已到点的任务前计时器：start 不收编——照旧规划新计时器
+        #    （载体 id 不同），记录摘除
+        self.real_gate()
+        self.probe(self.RUNNING)
+        code, p = self.run_cli("wake", "--pre-task", "--armed", "pre-old",
+                               "--wake-at", "2026-08-01T00:00:00.000Z",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        timer_path = Path(self.repo, ".glm-conductor",
+                          continuity.PRE_TASK_FILE_NAME)
+        self.assertTrue(timer_path.exists())
+        code, p = self.run_cli("start", "t-1", "goal", "--blocks",
+                               self.blocks_file(), "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["wake"]["action"], "background")
+        self.assertNotEqual(p["wake"]["carrier_id"], "pre-old")
+        self.assertFalse(timer_path.exists())
+
+    def test_wake_pre_task_fired_and_stale(self):
+        # 10) fired 形态：记录与给定 id 一致 → stale False、记录摘除、
+        #     tasks 空时提示「还没有任务」；未知 id → stale True、记录
+        #     不摘除
+        self.real_gate()
+        self.probe(self.RUNNING)
+        code, p = self.run_cli("wake", "--pre-task", "--armed", "pre-c2",
+                               "--wake-at", EXPECTED_WAKE_AT,
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        timer_path = Path(self.repo, ".glm-conductor",
+                          continuity.PRE_TASK_FILE_NAME)
+        code, p = self.run_cli("wake", "--pre-task", "--carrier",
+                               "pre-c2", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p, {"scope": "pre_task", "action": "fired",
+                             "carrier_id": "pre-c2", "stale": False,
+                             "tasks": [],
+                             "hint": messages.CLI_WAKE_PRE_TASK_HINT_NONE})
+        self.assertFalse(timer_path.exists())
+        # 未知 id：stale True，记录保留在盘上
+        self.run_cli("wake", "--pre-task", "--armed", "pre-c3",
+                     "--wake-at", EXPECTED_WAKE_AT, "--repo", self.repo)
+        code, p = self.run_cli("wake", "--pre-task", "--carrier",
+                               "other-id", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertIs(p["stale"], True)
+        self.assertTrue(timer_path.exists())
+
+    def test_wake_patrol_when_run_in_flight(self):
+        # 11) run 在途（next_action running）→ 到点唤醒走巡视档：零计
+        #     数、照常给再武装计划、journal 末事件 wake_patrol
+        self.real_gate()
+        blocks = self.blocks_file()
+        self.probe(self.ABSENT)
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        _code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                                "--repo", self.repo)
+        plan = p["wake"]
+        self.probe(self.RUNNING)
+        self.run_cli("wake", "t-1", "--armed", plan["carrier_id"],
+                     "--wake-at", plan["wake_at"], "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", "t-1", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--resume",
+                               "--carrier", plan["carrier_id"],
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["action"], "patrol")
+        self.assertEqual(p["count"], 0)
+        self.assertEqual(p["max"], 3)
+        self.assertEqual(p["rearm"]["action"], "background")
+        self.assertEqual(p["next_action"], "running")
+        events = journal.read_events(self.repo, "t-1")
+        self.assertEqual(events[-1]["event"], "wake_patrol")
+
+    def test_wake_counted_when_await_submit(self):
+        # 12) 唤醒到点任务在 await_submit（无批次、有活要派）→ 计数档
+        #     resume：count 1
+        self.real_gate()
+        self.probe(self.RUNNING)
+        self.run_cli("start", "t-1", "goal", "--blocks",
+                     self.blocks_file(), "--repo", self.repo)
+        self.run_cli("wake", "t-1", "--armed", "c-1", "--wake-at",
+                     EXPECTED_WAKE_AT, "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--resume", "--carrier",
+                               "c-1", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["action"], "resume")
+        self.assertEqual(p["count"], 1)
+
+    def test_wake_pre_task_usage_refusals(self):
+        # 13) --pre-task 与位置参数 / --resume / --wait / 裸 --wake-at /
+        #     --carrier+--armed 同给 → 一律用法拒绝（退出码 2）
+        self.real_gate()
+        for args in (
+                ("wake", "--pre-task", "t-1"),
+                ("wake", "--pre-task", "--resume"),
+                ("wake", "--pre-task", "--wait"),
+                ("wake", "--pre-task", "--wake-at", EXPECTED_WAKE_AT),
+                ("wake", "--pre-task", "--carrier", "a", "--armed", "b",
+                 "--wake-at", EXPECTED_WAKE_AT),
+        ):
+            code, p = self.run_cli(*args, "--repo", self.repo)
+            self.assertEqual(code, 2, (args, p))
+            self.assertIn("error", p)
+
+    def test_doctor_timer_probe_check_names(self):
+        # 14) doctor 检查名清单恰含 timer_probe（quota 之后）
+        self.real_gate()
+        self.probe(self.UNKNOWN)
+        code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertTrue(p["ok"])
+        names = [c["name"] for c in p["checks"]]
+        self.assertEqual(names, ["python", "plugin_root", "hooks_manifest",
+                                 "config", "auto_approve", "ledger",
+                                 "writer_guard", "quota", "timer_probe",
+                                 "agent_overrides", "roles"])
+        probe_check = [c for c in p["checks"]
+                       if c["name"] == "timer_probe"][0]
+        self.assertEqual(probe_check["status"], "warn")
+
+    def test_wake_patrol_ready_to_finish_no_rearm(self):
+        # 15) ready_to_finish 的任务（验收通过 + 终审 ship 交付一致）到
+        #     点唤醒：巡视档、rearm 换成 none / task_finishing
+        self.real_gate()
+        self.probe(self.ABSENT)
+        nodes = [{"id": "impl-a", "objective": "Implement",
+                  "depends_on": [], "ownership": ["src/a/**"]}]
+        blocks = self.write_json("src/a/blocks.json", {"nodes": nodes})
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1",
+                     "--repo", self.repo)
+        _code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                                "--repo", self.repo)
+        plan = p["wake"]
+        self.probe(self.RUNNING)
+        self.run_cli("wake", "t-1", "--armed", plan["carrier_id"],
+                     "--wake-at", plan["wake_at"], "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", "t-1", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        result_blocks = self.write_json(
+            "src/a/result-blocks.json",
+            {"impl-a": {"status": "complete", "gate": "passed"}})
+        self.run_cli("result", "t-1", "--batch", "1", "--run", "run-1",
+                     "--state", "completed", "--source", "host_observed",
+                     "--blocks", result_blocks, "--repo", self.repo)
+        self.run_cli("validate", "t-1", "passed", "--summary", "ok",
+                     "--repo", self.repo)
+        self.run_cli("review", "t-1", "glm-reviewer", "ship",
+                     "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--resume",
+                               "--carrier", plan["carrier_id"],
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["action"], "patrol")
+        self.assertEqual(p["next_action"], "ready_to_finish")
+        self.assertEqual(p["rearm"],
+                         {"action": "none", "reason": "task_finishing"})
+
+    def test_doctor_probe_absent_with_verify_carrier_off_ok(self):
+        # 16) 探针 absent + 项目配置 verify_carrier 假：声明不核实不是
+        #     待办——检查 ok，detail 点名 verify_carrier is off
+        self.real_gate()
+        self.probe(self.ABSENT)
+        self.write_json(Path(".glm-conductor") / "config.json",
+                        {"verify_carrier": False})
+        code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertTrue(p["ok"])
+        check = [c for c in p["checks"] if c["name"] == "timer_probe"][0]
+        self.assertEqual(check["status"], "ok")
+        self.assertIn("verify_carrier is off", check["detail"])
+
+    def test_doctor_popen_typeerror_stays_warn(self):
+        # 17) 子进程起不出（Popen 以参数原因抛 TypeError，如
+        #     sys.executable 报不出的解释器）：doctor 不炸——退出 0、
+        #     顶层 ok 真；探针答 unknown + 默认配置仍是 warn。
+        #     writer_guard 的 git 规范化与探针共用 subprocess.Popen，
+        #     令 effective_git_timeout 归零（预算耗尽的合法回退：跳过
+        #     spawn、realpath 兜底），doctor 路径上便只剩探针子进程这
+        #     一处 Popen 调用
+        self.real_gate()
+        self.probe(self.UNKNOWN)
+        popen_patch = mock.patch("subprocess.Popen", side_effect=TypeError)
+        popen_patch.start()
+        self.addCleanup(popen_patch.stop)
+        git_patch = mock.patch("runtime.delivery.effective_git_timeout",
+                               return_value=0)
+        git_patch.start()
+        self.addCleanup(git_patch.stop)
+        code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertTrue(p["ok"])
+        check = [c for c in p["checks"] if c["name"] == "timer_probe"][0]
+        self.assertEqual(check["status"], "warn")
+
+    def test_doctor_popen_typeerror_with_verify_carrier_off_ok(self):
+        # 18) 子进程起不出（Popen 抛 TypeError）+ verify_carrier 假：
+        #     探针 absent 也无需处理——检查 ok，detail 点名
+        #     verify_carrier is off（git 规范化的隔离同 17）
+        self.real_gate()
+        self.probe(self.ABSENT)
+        popen_patch = mock.patch("subprocess.Popen", side_effect=TypeError)
+        popen_patch.start()
+        self.addCleanup(popen_patch.stop)
+        git_patch = mock.patch("runtime.delivery.effective_git_timeout",
+                               return_value=0)
+        git_patch.start()
+        self.addCleanup(git_patch.stop)
+        self.write_json(Path(".glm-conductor") / "config.json",
+                        {"verify_carrier": False})
+        code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertTrue(p["ok"])
+        check = [c for c in p["checks"] if c["name"] == "timer_probe"][0]
+        self.assertEqual(check["status"], "ok")
+        self.assertIn("verify_carrier is off", check["detail"])
+
+    def test_pre_task_line_taken_over_answers_as_task_wake(self):
+        # 19) 必修路径：start 收编任务前计时器后，后台命令里的唤醒行到
+        #     点应答 wake --pre-task --carrier <id> 找不到记录——载体被
+        #     某未完成任务收编 → 按该任务的 wake <task_id> --resume
+        #     --carrier <id> 应答（记账 + rearm），输出多带 line:
+        #     "pre_task"；任务 wake_state 置 fired，journal 恰一条
+        #     wake_resumed
+        self.real_gate()
+        self.probe(self.RUNNING)
+        code, p = self.run_cli("wake", "--pre-task", "--armed", "pre-c1",
+                               "--wake-at", EXPECTED_WAKE_AT,
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        blocks = self.blocks_file()
+        code, p = self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["wake"]["action"], "adopted")
+        self.run_cli("compile", blocks, "--task", "t-1", "--repo", self.repo)
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        code, p = self.run_cli("wake", "--pre-task", "--carrier", "pre-c1",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["task_id"], "t-1")
+        self.assertEqual(p["line"], "pre_task")
+        self.assertEqual(p["action"], "resume")
+        self.assertEqual(p["count"], 1)
+        self.assertEqual(p["max"], 3)
+        self.assertIsInstance(p["rearm"], dict)
+        self.assertEqual(p["rearm"]["action"], "background")
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["resume"]["wake_state"], "fired")
+        events = journal.read_events(self.repo, "t-1")
+        self.assertEqual(
+            [e.get("event") for e in events].count("wake_resumed"), 1)
+
+    def test_pre_task_line_taken_over_patrols_when_run_in_flight(self):
+        # 20) 同必修路径，但唤醒行到点时 run 已绑定且在途：巡视档——
+        #     action patrol、count 0、journal 恰一条 wake_patrol、
+        #     rearm 照常给后台计划、输出带 line: "pre_task"
+        self.real_gate()
+        self.probe(self.RUNNING)
+        code, p = self.run_cli("wake", "--pre-task", "--armed", "pre-c2",
+                               "--wake-at", EXPECTED_WAKE_AT,
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        blocks = self.blocks_file()
+        code, p = self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.run_cli("compile", blocks, "--task", "t-1", "--repo", self.repo)
+        code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.run_cli("launch", "t-1", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        code, p = self.run_cli("wake", "--pre-task", "--carrier", "pre-c2",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["task_id"], "t-1")
+        self.assertEqual(p["line"], "pre_task")
+        self.assertEqual(p["action"], "patrol")
+        self.assertEqual(p["count"], 0)
+        self.assertIsInstance(p["rearm"], dict)
+        self.assertEqual(p["rearm"]["action"], "background")
+        events = journal.read_events(self.repo, "t-1")
+        self.assertEqual(
+            [e.get("event") for e in events].count("wake_patrol"), 1)
+
+    def test_pre_task_line_unknown_carrier_stays_stale_without_keys(self):
+        # 21) 既不在记录里也不被任何任务收编的载体 id：stale 的到点答
+        #     案保持原键集（不带 line / task_id 键），退出码 0，零记账
+        self.real_gate()
+        self.probe(self.RUNNING)
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        code, p = self.run_cli("wake", "--pre-task", "--carrier", "no-such",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertIs(p["stale"], True)
+        self.assertNotIn("line", p)
+        self.assertNotIn("task_id", p)
+        self.assertTrue(p["tasks"])
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["resume"]["count"], 0)
+        self.assertEqual(loaded["resume"]["wake_state"], "none")
+        events = journal.read_events(self.repo, "t-1")
+        self.assertEqual(
+            [e.get("event") for e in events
+             if e.get("event") in ("wake_resumed", "wake_patrol")], [])
+
+    def test_pre_task_stale_hint_by_task_list(self):
+        # 22) stale 答案的 hint：账本没有任务 → CLI_WAKE_PRE_TASK_HINT_
+        #     NONE；有未完成任务 → CLI_WAKE_PRE_TASK_HINT_TASKS
+        self.real_gate()
+        self.probe(self.RUNNING)
+        code, p = self.run_cli("wake", "--pre-task", "--carrier", "no-such",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertIs(p["stale"], True)
+        self.assertEqual(p["hint"],
+                         messages.CLI_WAKE_PRE_TASK_HINT_NONE)
+        self.run_cli("start", "t-1", "goal", "--blocks", self.blocks_file(),
+                     "--repo", self.repo)
+        code, p = self.run_cli("wake", "--pre-task", "--carrier", "no-such",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertIs(p["stale"], True)
+        self.assertEqual(p["hint"],
+                         messages.CLI_WAKE_PRE_TASK_HINT_TASKS)
+        self.assertTrue(p["tasks"])
+
+    def test_wake_armed_checks_task_before_probe(self):
+        # 23) --armed 先看任务再探针：缺任务 → 缺任务消息、探针未发起；
+        #     手动模式任务（--no-resume 起）→ manual 错误、探针未发起
+        self.real_gate()
+        probe_mock = self.probe(self.RUNNING)
+        code, p = self.run_cli("wake", "ghost", "--armed", "bg-1",
+                               "--wake-at", EXPECTED_WAKE_AT,
+                               "--repo", self.repo)
+        self.assertEqual(code, 2, p)
+        self.assertIn("does not exist", p["error"])
+        probe_mock.assert_not_called()
+        self.run_cli("start", "t-1", "goal", "--blocks", self.blocks_file(),
+                     "--no-resume", "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--armed", "bg-2",
+                               "--wake-at", EXPECTED_WAKE_AT,
+                               "--repo", self.repo)
+        self.assertEqual(code, 2, p)
+        self.assertIn("manual", p["error"])
+        probe_mock.assert_not_called()
+
+    def test_wake_resume_without_carrier_counts_only_work(self):
+        # 24) 不带载体的 --resume：run 在途 → 巡视档（action patrol、
+        #     count 不动、零记账）；run 完成未验收（await_accept）→
+        #     计数档 resume、count 加一（夹具旁路面：闸门判定不在本
+        #     用例范围，预约无需计时器）
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1", "--repo", self.repo)
+        self.run_cli("reserve", "t-1", "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", "t-1", "run-1", "--batch", "1",
+                     "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--resume", "--repo",
+                               self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["action"], "patrol")
+        self.assertEqual(p["count"], 0)
+        loaded = state.load_state(self.repo, "t-1")
+        self.assertEqual(loaded["resume"]["count"], 0)
+        events = journal.read_events(self.repo, "t-1")
+        self.assertEqual(
+            [e.get("event") for e in events
+             if e.get("event") in ("wake_resumed", "wake_patrol")], [])
+        # run 完成未验收：await_accept 是派活动作 → 计数档
+        self.run_cli("start", "t-2", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-2", "--repo", self.repo)
+        self.run_cli("reserve", "t-2", "--batch", "1", "--repo", self.repo)
+        self.run_cli("launch", "t-2", "run-2", "--batch", "1",
+                     "--repo", self.repo)
+        result_blocks = self.write_json(
+            "src/a/result-blocks.json",
+            {"impl-a": {"status": "complete", "gate": "passed"}})
+        self.run_cli("result", "t-2", "--batch", "1", "--run", "run-2",
+                     "--state", "completed", "--source", "host_observed",
+                     "--blocks", result_blocks, "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-2", "--resume", "--repo",
+                               self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["action"], "resume")
+        self.assertEqual(p["count"], 1)
+        events = journal.read_events(self.repo, "t-2")
+        self.assertEqual(
+            [e.get("event") for e in events].count("wake_resumed"), 1)
+
+    def test_reserve_resolves_window_online_only_when_planning_timer(self):
+        # 25) reserve 的额度窗口只在需要规划计时器时在线解析：已武装
+        #     （探针 running）→ 零 resolve_window 调用、预约成功；未
+        #     武装 → 恰一次 resolve_window、拒绝行带 wake 后台计划
+        self.real_gate()
+        self.probe(self.RUNNING)
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-1", "--repo", self.repo)
+        code, p = self.run_cli("wake", "t-1", "--armed", "c-7",
+                               "--wake-at", EXPECTED_WAKE_AT,
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        with mock.patch("runtime.quota.resolver.resolve_window",
+                        return_value=dict(FIXED_WINDOW)) as resolve_mock:
+            code, p = self.run_cli("reserve", "t-1", "--batch", "1",
+                                   "--repo", self.repo)
+        resolve_mock.assert_not_called()
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["reservation"], "reserved")
+        self.assertEqual(p["continuity"]["state"], "armed")
+        # 未武装的任务：恰一次在线解析；拒绝行带现成的后台计划
+        self.run_cli("start", "t-2", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-2", "--repo", self.repo)
+        with mock.patch("runtime.quota.resolver.resolve_window",
+                        return_value=dict(FIXED_WINDOW)) as resolve_mock:
+            code, p = self.run_cli("reserve", "t-2", "--batch", "1",
+                                   "--repo", self.repo)
+        resolve_mock.assert_called_once()
+        self.assertEqual(code, 2, p)
+        self.assertEqual(p["reservation"], "none")
+        self.assertEqual(p["continuity"]["state"], "unarmed")
+        self.assertEqual(p["wake"]["action"], "background")
+
+    def test_task_arm_carrier_not_running_names_verify_carrier_off(self):
+        # 26) 载体缺席的登记拒绝消息带逃生通道：结尾点名 set verify_carrier
+        #     to false（doctor 报本机进程表不带命令行时的开关）
+        self.assertIn("set verify_carrier to false",
+                      messages.TASK_ARM_CARRIER_NOT_RUNNING)
 
 
 class TestConfig(CliCase):
@@ -2788,7 +3502,7 @@ class TestDoctor(CliCase):
         names = [c["name"] for c in p["checks"]]
         self.assertEqual(names, ["python", "plugin_root", "hooks_manifest",
                                  "config", "auto_approve", "ledger",
-                                 "writer_guard", "quota",
+                                 "writer_guard", "quota", "timer_probe",
                                  "agent_overrides", "roles"])
         ledger_check = [c for c in p["checks"] if c["name"] == "ledger"][0]
         self.assertEqual(ledger_check["status"], "ok")

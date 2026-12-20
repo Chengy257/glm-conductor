@@ -28,9 +28,12 @@
          式释放；否则直接 finish cancel）；
       3. submit（无状态事实）：run.state == "unknown" → 拦截（先核实
          再登记，不重派）；
-      4. 在途放行：有 running 的 run → pass 放行不完成，detail 带批次
-         号 / run_id 与可能为空的越界路径清单 out_of_scope，提示归本
-         外壳；
+      4. 在途放行：先问延续性：自动续跑任务有活干而计时器没武装好
+         （unarmed / expired / 载体进程不在）→ block continuity（恰一
+         条重武装理由）；评估不出（配置坏 / 文件读不出）→ 绝不拦。有
+         running 的 run → pass 放行不完成，detail 带批次号 / run_id、
+         可能为空的越界路径清单 out_of_scope，自动续跑任务再带
+         continuity 键（{state, reason, liveness}），提示归本外壳；
       4. submit：已预约未提交 → 拦截（提交并 launch 或显式释放）；提
          交结果未知 → 拦截（先核实再处置，不重派）；
       5. ownership：实际改动 ⊆ blocks ownership scope 并集；
@@ -38,8 +41,9 @@
          "validation"）；
       7. validation：passed、覆盖全部带 run 批次且交付未变；
       8. review：final_review 为 True 时，verdict 必须 ship 且交付一
-         致；pending 且交付一致 → pass 放行不完成（终审进行中）；pending
-         被中断 → 拦截（先续接 / 读转录，确无裁决才重派）。
+         致；pending 且交付一致 → 先问延续性（同第 4 步的 hold，block
+         continuity 可拦）→ pass 放行不完成（终审进行中）；pending 被
+         中断 → 拦截（先续接 / 读转录，确无裁决才重派）。
     fix-first / rethink 永不满足完成；验收 / 评审的新鲜度统一锚定 Git
     交付身份（清单相等口径）；无任何实施 run 的任务同样永不满足（第
     6 步拦截）。
@@ -67,7 +71,9 @@
     session_start 一致，兑现 troubleshooting 的既有降级报文契约）。
     _run_guard 对求值结果 pass 的任务输出 stderr 提示后放行（实施中
     点名批次号与 run_id、终审进行中报审查者名，detail.out_of_scope 非
-    空时一行越界警告），不输出 block JSON。
+    空时一行越界警告；detail.continuity 是 dict 且 state 非 "armed"
+    时一行延续性 NOTE——插件规划不出计时器 / 评估不出时如实说明，
+    只提示不拦截），不输出 block JSON。
 
 守卫总预算（有界截止期，沿袭不变）：
     git 观察整体受共享单调截止期约束：main() 启动即取 time.monotonic
@@ -110,8 +116,10 @@ evaluate_completion(repo_root, task_id) 契约：
 
 依赖：
     仅 Python 3 标准库 + runtime.completion（判定本体单源）+
-    runtime.delivery（main 的预算与观测共享注册面；预算与共享的单一
-    实现在 delivery，ownership 原名再导出仅供旧消费者）。runtime 不
+    runtime.delivery（main 的预算与观测共享注册面）+ runtime.continuity
+    （main 的进程探针截止期注册面；探针余量不足保留量时自动跳过；预
+    算与共享的单一实现在 delivery，ownership 原名再导出仅供旧消费者）。
+    runtime 不
     在模块顶层导入：evaluate_completion / _run_guard / main 各自在函
     数内 import，导入失败被 __main__ 的 fail-open 外壳兜住（stderr 一
     行 ENFORCEMENT DEGRADED 后 exit 0）；3.7 兼容语法（注解引号形
@@ -171,6 +179,13 @@ IN_FLIGHT_OUT_OF_SCOPE_WARNING_TEMPLATE = (
 FINAL_REVIEW_IN_FLIGHT_NOTE_TEMPLATE = (
     "GLM CONDUCTOR: task %s allows the turn to end"
     " - final review in flight (%s)")
+
+# 自动续跑任务放行但计时器没武装好（waived = 插件自己规划不出计时器；
+# 评估不出同样放行）的 stderr NOTE（state + reason 点名；只提示不拦
+# 截——闸门绝不因无计时器可武装而挡路）
+CONTINUITY_NOTE_TEMPLATE = (
+    "GLM CONDUCTOR: task %s allows the turn to end without a resume "
+    "timer (%s, %s); a quota stop would leave the task stranded")
 
 # _run_guard 的 stderr 提示（orphaned / corrupt）
 ORPHANED_TASK_WARNING_TEMPLATE = (
@@ -304,20 +319,25 @@ def main():
     返回值恒为 0（block 是 stdout JSON 决策，不用退出码 2）；除 block
     的单行 JSON 外不向 stdout 写任何内容，一切提示只走 stderr。
     守卫启动（main 进入）即建共享单调截止期（模块 docstring「守卫总
-    预算」）并只经 runtime.delivery 注册——单次 git 子进程超时被钳制
-    在剩余总预算内（env 调大不击穿钩子预算），同回合开启观测共享；fin
-    ally 恒注销，进程内不残留全局状态。
+    预算」）并只经 runtime.delivery 注册 git 截止期、经
+    runtime.continuity 注册进程探针截止期（同一时刻值——探针余量不足
+    保留量时自动跳过，绝不击穿钩子预算），同回合开启观测共享；finally
+    恒注销，进程内不残留全局状态。
     """
     deadline = time.monotonic() + _git_observation_budget_seconds()
     # runtime 模块在函数内 import（模块顶层不导入 runtime）：其上的
     # sys.path 接线已就绪，import 失败会被 __main__ 的 fail-open 外
     # 壳捕获（stderr 一行 ENFORCEMENT DEGRADED 后 exit 0）
-    from runtime import delivery
+    from runtime import continuity, delivery
     delivery.set_git_deadline(deadline)
+    # 进程探针共享同一单调截止期（探针余量不足 1 秒保留量时自动跳过，
+    # 绝不击穿钩子总预算；runtime.continuity.set_probe_deadline）
+    continuity.set_probe_deadline(deadline)
     delivery.begin_status_sharing()
     try:
         return _run_guard()
     finally:
+        continuity.clear_probe_deadline()
         delivery.clear_git_deadline()
         delivery.end_status_sharing()
 
@@ -345,8 +365,9 @@ def _run_guard():
     分支决策，保留解析以备扩展）。触发域见模块 docstring：仅对
     status == "active" 的 v3.2 任务求完成判定；第一个 block 即输出并
     返回（恰好一条理由），pass 任务按 detail 输出 stderr 提示后放行
-    （不出 block JSON），allow（全绿）任务已随 evaluate_completion
-    就地完成。
+    （实施中点名批次号与 run_id、终审进行中报审查者名，越界路径与延
+    续性 NOTE 各一行英文提示），不出 block JSON，allow（全绿）任务已
+    随 evaluate_completion 就地完成。
     """
     from runtime import state
 
@@ -422,6 +443,12 @@ def _run_guard():
                 warn_stderr(
                     IN_FLIGHT_OUT_OF_SCOPE_WARNING_TEMPLATE
                     % (name, ", ".join(out_of_scope)))
+            continuity_detail = detail.get("continuity")
+            if isinstance(continuity_detail, dict) \
+                    and continuity_detail.get("state") != "armed":
+                warn_stderr(CONTINUITY_NOTE_TEMPLATE
+                            % (name, continuity_detail.get("state"),
+                               continuity_detail.get("reason")))
     return 0
 
 
