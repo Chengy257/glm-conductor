@@ -38,11 +38,15 @@
      config <get|set|list|trust>、wake --pre-task）；README.zh-CN.md
      首个版本徽章与 plugin.json 的 version 同值；三份文档的终审派发
      顺序一致（先派发 glm-reviewer 一次并记下 agent id，再登记
-     pending --dispatch <agent id>）；六份发布面文档里的 result 命令
-     示例（读到收尾反引号）要么省略（含 ...）要么带 --batch；
-     runbook 恰有一段写明「已请求未确认的取消不改 next_action 值、
-     status 对 running / unknown / verify_submit / await_submit 改报
-     取消提示」，runtime.recovery 备有四个 ACTION_HINT_CANCEL_* 模板。
+     pending --dispatch <agent id>），且 troubleshooting 的 review 行
+     动作列（第三列）以「No verdict yet: dispatch `glm-reviewer`
+     once」开头；六份发布面文档不得再出现「宿主覆盖在读序中先于
+     仓库副本」的旧口径（复审 M16 的六条旧措辞逐文档锁定）；六份
+     发布面文档里的 result 命令示例（读到收尾反引号）要么省略
+     （含 ...）要么带 --batch；runbook 恰有一段写明「已请求未确认的
+     取消不改 next_action 值、status 对 running / unknown /
+     verify_submit / await_submit 改报取消提示」，runtime.recovery
+     备有四个 ACTION_HINT_CANCEL_* 模板。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_contracts -v
@@ -459,6 +463,35 @@ class DocumentAlignmentContractTest(unittest.TestCase):
                      "wake --pre-task"):
             self.assertIn(form, usage, "CLI_USAGE 缺形态 %r" % form)
 
+    def test_no_release_document_states_the_old_role_order(self):
+        """六份发布面文档都不得再出现「宿主覆盖在读序中先于仓库副本」
+        的旧口径（v3.2.0 复审 M16 的锁）：六条旧措辞逐文档对照，任一
+        出现即失败。措辞取自复审记录，不取自历史文件。"""
+        old_wordings = (
+            ("README.md",
+             "the model override in ZCode's agent settings, "
+             "then `.zcode/agents/<agent>.md` in your repository"),
+            ("README.zh-CN.md",
+             "ZCode 的 agent 设置里的模型覆盖，然后是你仓库里的"),
+            ("docs/architecture.md",
+             "the model resolution order is the host agent-settings "
+             "override, then a same-name agent file"),
+            ("docs/troubleshooting.md",
+             "a model override in ZCode's agent settings, "
+             "then a same-name agent file"),
+            ("plugins/glm-conductor/skills/conductor/references/runbook.md",
+             "the override in the host's agent settings, "
+             "the workspace-level"),
+            ("docs/decisions/ADR-003-v3.2-single-entry-and-trust.md",
+             "the host's agent-setting override, then a workspace"),
+        )
+        for relpath, wording in old_wordings:
+            with self.subTest(document=relpath):
+                self.assertNotIn(
+                    wording, _read_repo(relpath),
+                    "old role-order wording still present in %s: %r"
+                    % (relpath, wording))
+
     def test_readme_zh_version_badge_matches_plugin_json(self):
         """README.zh-CN.md 首个 version-<X.Y.Z> 版本徽章与
         plugin.json 的 version 同值（镜像 README.md 的既有锚）。"""
@@ -471,7 +504,11 @@ class DocumentAlignmentContractTest(unittest.TestCase):
 
     def test_review_dispatch_order_is_the_same_in_every_document(self):
         """三份文档的终审派发顺序一致：先派发 glm-reviewer 一次并记下
-        agent id，再登记 pending --dispatch <agent id>。"""
+        agent id，再登记 pending --dispatch <agent id>；troubleshooting
+        的 review 行动作列（第三列）以「No verdict yet: dispatch
+        `glm-reviewer` once」开头——这条与位置无关，旧行（动作以
+        「No verdict yet: `conductor review <task> glm-reviewer
+        pending`, dispatch」开头）过不了。"""
         # docs/troubleshooting.md 的 review 行（M16）：先派发、后登记
         trouble = _read_repo("docs/troubleshooting.md")
         rows = [line for line in trouble.splitlines()
@@ -490,6 +527,19 @@ class DocumentAlignmentContractTest(unittest.TestCase):
         self.assertNotIn(
             "pending`, dispatch", row,
             "review 行仍是旧口径（先登记 pending 再派发）")
+        # 动作列（第三列）前缀（M16 的齿）：与位置无关——旧行的动作以
+        # 「No verdict yet: `conductor review <task> glm-reviewer
+        # pending`, dispatch」开头，上面的位置比较在旧行上也成立
+        cells = row.strip().strip("|").split(" | ")
+        self.assertEqual(len(cells), 3,
+                         "the review row must have exactly three cells: %r"
+                         % row)
+        self.assertTrue(
+            cells[2].startswith(
+                "No verdict yet: dispatch `glm-reviewer` once"),
+            "the review row's action cell (third) must start with "
+            "'No verdict yet: dispatch `glm-reviewer` once', got: %r"
+            % cells[2])
 
         # SKILL.md 的 [5] review 步骤：先派发、后登记
         skill = _read_repo(

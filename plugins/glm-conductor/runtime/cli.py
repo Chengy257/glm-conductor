@@ -13,8 +13,8 @@
     runtime.quota.resolver），本模块只做参数解析、调用领域层、输出单
     行 JSON、退出码映射；任务要冻结的 policy 在这里从
     config.load_config_with_sources 的结果构造（effective_policy），
-    roles 由 runtime.roles.resolve_roles 构造（宿主覆盖 / 工作区级
-    agent 文件 / 插件 frontmatter 三处观察），handoff 的构建与渲染在
+    roles 由 runtime.roles.resolve_roles 构造（工作区级 agent 文件 /
+    宿主覆盖 / 插件 frontmatter 三处观察），handoff 的构建与渲染在
     runtime.handoff（本模块只读状态、现场观测、journal 规格引用后
     调用），status / handoff 的总览呈现仍在本模块。
 
@@ -422,6 +422,15 @@ def _role_conflict_paths(effective_root):
             "workspace_agents_dir": _workspace_agents_dir(effective_root)}
 
 
+def _role_observation_root(repo):
+    """start 观察角色定义所在的仓库根：账本所在仓库的规范根（与
+    _cmd_start 的 effective_root 同一解析）。status / doctor / handoff
+    重新观察时用同一个根——绑定到 worktree 的任务，其 repository.root
+    是 worktree，而 start 是从账本仓库的 .zcode/agents 观察的。"""
+    from runtime import writer_guard
+    return writer_guard.canonical_root(repo)
+
+
 # validate 的 --commands 退出码前缀：可选一个前导负号的 ASCII 十进
 # 制整数（isdigit 接受 Unicode 上标数字且 int("²") 会炸；负号原来
 # 不被识别——两者都是 L14 的缺陷）
@@ -761,7 +770,7 @@ def _cmd_start(args):
     [--worktree] [...]：冻结配置为 policy / roles 创建任务并输出启动
     面（结果对象 + task_card）。
 
-    流程：配置 → 角色观察（宿主覆盖 / 工作区级 agent 文件 / 插件
+    流程：配置 → 角色观察（工作区级 agent 文件 / 宿主覆盖 / 插件
     frontmatter）→ --models 清单对账 → 读块文件 → 规格引用闸（任何
     写盘之前）→ 规格闸与对象号 → 可选 worktree → 建任务 → 规划唤醒 →
     任务卡。"""
@@ -793,7 +802,7 @@ def _cmd_start(args):
     policy = effective_policy(config_result, overrides)
     merged = config.merge_options(config_result["config"], overrides)
 
-    # 2) 角色观察（resolve_roles）：宿主覆盖 / 工作区级 agent 文件 /
+    # 2) 角色观察（resolve_roles）：工作区级 agent 文件 / 宿主覆盖 /
     #    插件 frontmatter 三处依次解析 scout / reviewer 的生效定义
     from runtime import roles as roles_mod, writer_guard
     effective_root = writer_guard.canonical_root(repo)
@@ -1818,9 +1827,13 @@ def _cmd_status(args):
             # 观测预算耗尽 / git 故障时不阻塞整个 status：如实给空清单
             commits = []
         # M15：role_conflicts 的观察路径与 start / doctor / handoff 同
-        # 一套（缺省解析看不到工作区级 agent 目录——它随仓库根走）
+        # 一套，且穿过 start 观察的同一根——账本仓库的规范根（绑定
+        # worktree 的任务其 repository.root 是 worktree，而 start 是从
+        # 账本仓库的 .zcode/agents 观察的）；effective_root（绑定根）
+        # 只喂交付观测与守卫检查
         roles_conflicts = roles_mod.role_conflicts(
-            st.get("roles"), **_role_conflict_paths(effective_root))
+            st.get("roles"),
+            **_role_conflict_paths(_role_observation_root(repo)))
         payload = {
             "task_id": st.get("task_id"),
             "status": st.get("status"),
@@ -2744,6 +2757,10 @@ def _cmd_doctor(args):
     # roles：对每个有冻结角色的未完成任务列一条冲突 / 未知（detail 英文；
     # 有条目 → warn，没有 → ok；顶层 ok 只看 fail，不受 warn 影响）
     from runtime import roles as roles_mod
+    # M15：角色观察穿过 start 观察的同一根——账本仓库的规范根（绑定
+    # worktree 的任务其 repository.root 是 worktree，而 start 是从账本
+    # 仓库的 .zcode/agents 观察的）；根与任务无关，循环外解析一次
+    role_root = _role_observation_root(repo)
     role_notes = []
     for name, _status in discovery["active"]:
         try:
@@ -2754,11 +2771,8 @@ def _cmd_doctor(args):
             if isinstance(task_state, dict) else None
         if not isinstance(roles_block, dict):
             continue
-        # M15：观察路径与 start / status / handoff 同一套（该任务生效
-        # 仓库根解析；缺省解析看不到工作区级 agent 目录——它随根走）
-        root = state.resolve_repository_root(task_state, repo)
         for note in roles_mod.role_conflicts(
-                roles_block, **_role_conflict_paths(root)):
+                roles_block, **_role_conflict_paths(role_root)):
             role_notes.append("task %s: %s" % (name, note))
     if role_notes:
         _check("roles", "warn", "; ".join(role_notes))
@@ -2828,9 +2842,11 @@ def _cmd_handoff(args):
             # 观测预算耗尽 / git 故障时不阻塞整个 handoff：如实给空清单
             commits = []
         # M15：handoff 的角色观察路径与 start / status / doctor 同一套
+        # （role_paths 的根与 start 同一解析——worktree 任务的交付观测
+        # 仍走绑定根，角色观察不走）
         data = handoff.build_handoff(
             st, observed, spec_ref, commits,
-            role_paths=_role_conflict_paths(effective_root))
+            role_paths=_role_conflict_paths(_role_observation_root(repo)))
         if json_mode:
             content = data
         else:

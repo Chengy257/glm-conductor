@@ -31,7 +31,11 @@
     - discover_tasks 五分类；发现先看 schema 后归一标识（L12：缺
       task_id 的 pre-3.2 旧账本归 needs_migration，schema-3 缺
       task_id 仍归 corrupt，raw 非 dict 归 corrupt 且 reason 无残留
-      %s）。
+      %s）；
+    - is_valid_task_id 直测（M8 的 CLI 入口闸）：字母数字开头、仅含
+      字母数字与连字符的 str 为真；空串、连字符开头、下划线、斜杠、
+      空格、点开头与反斜杠为假；None / 整数 / 浮点 / bool / bytes /
+      list / dict 等非 str 取值为假且不抛异常。
 
 仅 Python 3 标准库（unittest + tempfile），零第三方依赖。
 """
@@ -1644,6 +1648,28 @@ class TestDiscoverTasks(TempRepoTest):
                          "no state.json")
         self.assertNotIn("d-plain-orphan", dict(discovery["corrupt"]))
         self.assertIsNone(state.load_state(self.repo, "d-plain-orphan"))
+
+
+# —— 16. is_valid_task_id ——
+
+class TestIsValidTaskId(unittest.TestCase):
+    """task_id 合法格式直测（M8 的 CLI 入口闸）：恰为 _TASK_ID_RE
+    匹配的 str——字母数字开头，仅含字母数字与连字符；非 str 取值
+    不抛异常、一律 False。无需仓库。"""
+
+    def test_valid_task_ids_accepted(self):
+        for ok in ("a", "t1", "a--b", "9lives",
+                   "v320-remediation-p0-20261221"):
+            self.assertTrue(state.is_valid_task_id(ok), repr(ok))
+
+    def test_invalid_task_ids_rejected(self):
+        for bad in ("", "-", "a_b", "a/b", "../x", "a b", ".hidden",
+                    "a\\b"):
+            self.assertFalse(state.is_valid_task_id(bad), repr(bad))
+
+    def test_non_string_values_rejected_without_exception(self):
+        for bad in (None, 1, 1.0, True, b"a", ["a"], {"a": 1}):
+            self.assertFalse(state.is_valid_task_id(bad), repr(bad))
 
 
 if __name__ == "__main__":

@@ -39,6 +39,14 @@ handoff --out 的父目录自动创建、wake --wait 对非 dict resume 块按
 的同一套观察路径、十一命令入口的 task_id 闸——compile 的任务 id 走
 --task 旗标，在 _cmd_compile 入口过 _require_task_id 闸
 （TestCliRobustness）。
+
+v3.2.0 补救（p3-role-paths-worktree，M15 / M16）覆盖：--worktree 任务的
+status / doctor / handoff 经 _role_observation_root 穿过 start 观察角色
+的同一根（账本仓库的规范根，不是绑定到 worktree 的 repository.root）
+——任务卡、status、doctor 与 handoff 四处一致；反例（文件只留在
+worktree、主检出删副本）四处同样一致（TestCliRobustness）。cli.py 的三
+处观察来源枚举改为代码实际顺序（工作区级 agent 文件 / 宿主覆盖 /
+插件 frontmatter，M16 的代码半边）。
 """
 
 import io
@@ -4199,6 +4207,102 @@ class TestCliRobustness(CliCase):
         self.assertTrue(
             any(note in item for item in p["handoff"]["conflicts"]),
             p["handoff"]["conflicts"])
+
+    # —— M15：worktree 任务的角色观察穿过 start 观察的同一根 ——
+    def test_worktree_task_observes_roles_where_start_did(self):
+        # 主检出钉了没有理由档的工作区级 reviewer 定义：start 的任务卡
+        # 带说明；worktree 从 HEAD 建立、没有主检出的未跟踪副本，任务
+        # 绑定的 repository.root 是 worktree——status / doctor / handoff
+        # 此前从绑定根观察，看不到该文件（M15 的「一人看见、三人错过」
+        # 残留）；现在三命令经 _role_observation_root 重新观察，与卡一
+        # 致。env 注入：ZCODE_WORKSPACE_AGENTS 置空串（= 缺省目录解
+        # 析，测试不依赖机器环境），宿主状态文件已由夹具钉进临时目录
+        env_patch = mock.patch.dict(os.environ,
+                                    {cli.WORKSPACE_AGENTS_ENV: ""})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        self.write_text(Path(".zcode") / "agents" / "glm-reviewer.md",
+                        "---\nname: glm-reviewer\ndescription: workspace"
+                        " fixture\nmodel: \"account:team-x/model-x\"\n"
+                        "---\n\nbody\n")
+        blocks = self.blocks_file()
+
+        def drop_worktree(path):
+            # 装置收尾：删掉本用例建的 worktree（run_git 失败不追问）
+            try:
+                support.run_git(self.repo, "worktree", "remove",
+                                "--force", str(path))
+            except AssertionError:
+                pass
+
+        code, p = self.run_cli("start", "t-wtr", "goal", "--blocks", blocks,
+                               "--worktree", "--no-resume",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        st = state.load_state(self.repo, "t-wtr")
+        wt_root = st["repository"]["root"]
+        self.addCleanup(drop_worktree, wt_root)
+        note = "without a reasoning level"
+        # 前提：卡带说明；冻结来源是工作区级文件；绑定根是 worktree
+        # （与命令拿到的仓库不同）且其中没有该未跟踪文件的副本
+        self.assertIn(note, p["task_card"], p["task_card"])
+        self.assertEqual(st["roles"]["sources"]["reviewer"],
+                         "workspace_agent")
+        self.assertNotEqual(os.path.realpath(wt_root),
+                            os.path.realpath(
+                                writer_guard.canonical_root(self.repo)))
+        self.assertFalse(os.path.isfile(
+            os.path.join(wt_root, ".zcode", "agents", "glm-reviewer.md")))
+        # 三命令经同一根重新观察：说明处处都在
+        code, p = self.run_cli("status", "t-wtr", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertTrue(
+            any(note in item for item in p["roles_conflicts"]),
+            p["roles_conflicts"])
+        code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        roles_check = [c for c in p["checks"]
+                       if c["name"] == "roles"][0]
+        self.assertEqual(roles_check["status"], "warn")
+        self.assertIn(note, roles_check["detail"], roles_check["detail"])
+        code, p = self.run_cli("handoff", "t-wtr", "--json",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertTrue(
+            any(note in item for item in p["handoff"]["conflicts"]),
+            p["handoff"]["conflicts"])
+        # 反例：同一文件只留在 worktree（主检出的副本删掉）之后再启
+        # 动第二个 worktree 任务——start 从主检出观察不到，新任务卡
+        # 无说明；三命令经同一根观察也无说明
+        os.remove(str(Path(self.repo) / ".zcode" / "agents"
+                      / "glm-reviewer.md"))
+        wt_copy = Path(wt_root) / ".zcode" / "agents" / "glm-reviewer.md"
+        wt_copy.parent.mkdir(parents=True, exist_ok=True)
+        wt_copy.write_text("---\nmodel: \"account:team-x/model-x\"\n---\n\n"
+                           "body\n", encoding="utf-8")
+        code, p = self.run_cli("start", "t-wtr2", "goal", "--blocks", blocks,
+                               "--worktree", "--no-resume",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        wt_root2 = state.load_state(
+            self.repo, "t-wtr2")["repository"]["root"]
+        self.addCleanup(drop_worktree, wt_root2)
+        self.assertNotIn(note, p["task_card"])
+        code, p = self.run_cli("status", "t-wtr2", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(
+            [item for item in p["roles_conflicts"] if note in item], [])
+        code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        roles_check = [c for c in p["checks"]
+                       if c["name"] == "roles"][0]
+        self.assertNotIn(note, roles_check["detail"], roles_check["detail"])
+        code, p = self.run_cli("handoff", "t-wtr2", "--json",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(
+            [item for item in p["handoff"]["conflicts"] if note in item],
+            [])
 
     # —— M15 修复面：handoff 不再丢弃 agents_dir ——
     def test_handoff_role_paths_keep_the_plugin_agents_dir(self):
