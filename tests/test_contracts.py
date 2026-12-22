@@ -33,6 +33,16 @@
      十三事件闭词汇表。
   8. docs/decisions/ 恰有 ADR-001 / ADR-002 / ADR-003 三个 Markdown
      决策记录。
+  9. 文档对齐（v3.2.0 复审 M16 / L15 的文档半）：runtime.messages.CLI_USAGE
+     列出全部十三命令词与三个新形态（--rejected、
+     config <get|set|list|trust>、wake --pre-task）；README.zh-CN.md
+     首个版本徽章与 plugin.json 的 version 同值；三份文档的终审派发
+     顺序一致（先派发 glm-reviewer 一次并记下 agent id，再登记
+     pending --dispatch <agent id>）；六份发布面文档里的 result 命令
+     示例（读到收尾反引号）要么省略（含 ...）要么带 --batch；
+     runbook 恰有一段写明「已请求未确认的取消不改 next_action 值、
+     status 对 running / unknown / verify_submit / await_submit 改报
+     取消提示」，runtime.recovery 备有四个 ACTION_HINT_CANCEL_* 模板。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_contracts -v
@@ -57,6 +67,8 @@ for _path in (str(PLUGIN_ROOT), str(PLUGIN_ROOT / "runtime")):
         sys.path.insert(0, _path)
 import cli  # noqa: E402
 from runtime import journal  # noqa: E402
+from runtime import messages  # noqa: E402
+from runtime import recovery  # noqa: E402
 
 # —— 契约锚 ——
 
@@ -132,6 +144,12 @@ def _parse_frontmatter(text):
         key, _, value = line.partition(":")
         meta[key.strip()] = value.strip()
     return meta
+
+
+def _read_repo(relpath):
+    """读仓库根相对路径文件 → 文本（UTF-8）。"""
+    with io.open(str(REPO_ROOT / relpath), encoding="utf-8") as fh:
+        return fh.read()
 
 
 class ManifestContractTest(unittest.TestCase):
@@ -407,6 +425,152 @@ class CliJournalContractTest(unittest.TestCase):
 
     def test_task_events_exactly_thirteen_v32_names(self):
         self.assertEqual(tuple(journal.TASK_EVENTS), EXPECTED_TASK_EVENTS)
+
+
+class DocumentAlignmentContractTest(unittest.TestCase):
+    """v3.2.0 复审 M16 / L15（文档半）的文档对齐契约：五处文档与代码、
+    与三份参考文档之间保持一致，漂移即失败。"""
+
+    @classmethod
+    def setUpClass(cls):
+        with io.open(str(PLUGIN_ROOT / ".zcode-plugin" / "plugin.json"),
+                     encoding="utf-8") as fh:
+            cls.plugin = json.load(fh)
+
+    def test_cli_usage_lists_every_command_and_form(self):
+        """CLI_USAGE 列出全部十三个命令词（行首或文档化备选形态），
+        且含 --rejected、config <get|set|list|trust> 与 wake --pre-task
+        三个新形态。"""
+        usage = messages.CLI_USAGE
+        lines = usage.splitlines()
+        for name in cli.COMMANDS:
+            with self.subTest(command=name):
+                at_line_start = any(
+                    line.startswith("  ")
+                    and line[2:].split(" ", 1)[0] == name
+                    for line in lines)
+                as_alternative = re.search(
+                    r"<[^<>\n]*\b%s\b[^<>\n]*>" % re.escape(name),
+                    usage) is not None
+                self.assertTrue(
+                    at_line_start or as_alternative,
+                    "CLI_USAGE 缺命令词 %r" % name)
+        for form in ("--rejected", "config <get|set|list|trust>",
+                     "wake --pre-task"):
+            self.assertIn(form, usage, "CLI_USAGE 缺形态 %r" % form)
+
+    def test_readme_zh_version_badge_matches_plugin_json(self):
+        """README.zh-CN.md 首个 version-<X.Y.Z> 版本徽章与
+        plugin.json 的 version 同值（镜像 README.md 的既有锚）。"""
+        with io.open(str(REPO_ROOT / "README.zh-CN.md"),
+                     encoding="utf-8") as fh:
+            match = re.search(r"version-(\d+\.\d+\.\d+)", fh.read())
+        self.assertIsNotNone(
+            match, "README.zh-CN.md 没有 version-<X.Y.Z> 版本徽章")
+        self.assertEqual(match.group(1), self.plugin["version"])
+
+    def test_review_dispatch_order_is_the_same_in_every_document(self):
+        """三份文档的终审派发顺序一致：先派发 glm-reviewer 一次并记下
+        agent id，再登记 pending --dispatch <agent id>。"""
+        # docs/troubleshooting.md 的 review 行（M16）：先派发、后登记
+        trouble = _read_repo("docs/troubleshooting.md")
+        rows = [line for line in trouble.splitlines()
+                if line.startswith("| review missing")]
+        self.assertEqual(len(rows), 1, "troubleshooting.md 的 review 行不唯一")
+        row = rows[0]
+        dispatch_at = row.find("dispatch `glm-reviewer` once")
+        record_at = row.find("pending --dispatch <agent id>")
+        self.assertNotEqual(
+            dispatch_at, -1, "review 行缺「先派发一次」锚句")
+        self.assertNotEqual(
+            record_at, -1, "review 行缺「登记 --dispatch <agent id>」锚句")
+        self.assertLess(
+            dispatch_at, record_at,
+            "review 行的派发指令应先于 pending --dispatch 登记")
+        self.assertNotIn(
+            "pending`, dispatch", row,
+            "review 行仍是旧口径（先登记 pending 再派发）")
+
+        # SKILL.md 的 [5] review 步骤：先派发、后登记
+        skill = _read_repo(
+            "plugins/glm-conductor/skills/conductor/SKILL.md")
+        skill_dispatch = skill.find("dispatch `glm-reviewer` once")
+        skill_record = skill.find("<cli> review <task_id> glm-reviewer pending")
+        self.assertNotEqual(
+            skill_dispatch, -1, "SKILL.md 缺「dispatch glm-reviewer once」锚句")
+        self.assertNotEqual(
+            skill_record, -1, "SKILL.md 缺 review 登记形态锚句")
+        self.assertLess(
+            skill_dispatch, skill_record,
+            "SKILL.md 的派发指令应先于 pending 登记")
+
+        # contracts.md 的终审协议：先派发并记下 agent id，再写登记形态
+        contracts = _read_repo(
+            "plugins/glm-conductor/skills/conductor/references/contracts.md")
+        contracts_dispatch = contracts.find("Dispatch first, note the agent id")
+        contracts_record = contracts.find("`--dispatch <agent id>`")
+        self.assertNotEqual(
+            contracts_dispatch, -1, "contracts.md 缺「Dispatch first」锚句")
+        self.assertNotEqual(
+            contracts_record, -1, "contracts.md 缺 --dispatch <agent id> 锚句")
+        self.assertLess(
+            contracts_dispatch, contracts_record,
+            "contracts.md 的派发指令应先于登记形态")
+
+    def test_result_examples_carry_the_batch_flag(self):
+        """六份发布面文档里每处 result 命令示例（读到收尾反引号）要么
+        省略（含 ...）要么带 --batch；裸动词提及（如 `conductor result`）
+        不是示例，不在契约内。"""
+        docs = (
+            "docs/troubleshooting.md",
+            "plugins/glm-conductor/skills/conductor/SKILL.md",
+            "plugins/glm-conductor/skills/conductor/references/runbook.md",
+            "plugins/glm-conductor/skills/conductor/references/contracts.md",
+            "README.md",
+            "README.zh-CN.md",
+        )
+        # 示例 = 裸动词 / conductor <动词> / <cli> <动词> 形态后跟参数
+        # （读到收尾反引号）；裸动词提及（如 `conductor result`）不算
+        span_re = re.compile(r"`([^`\n]*)`")
+        example_re = re.compile(r"^(?:conductor |<cli> )?result\s+\S")
+        offenders = []
+        for rel in docs:
+            text = _read_repo(rel)
+            for match in span_re.finditer(text):
+                span = match.group(1)
+                if not example_re.match(span):
+                    continue
+                if "..." in span or "--batch" in span:
+                    continue
+                offenders.append("%s: `%s`" % (rel, span))
+        self.assertEqual(
+            offenders, [],
+            "result 命令示例缺 --batch / 省略号：%r" % offenders)
+
+    def test_runbook_names_the_cancel_hint(self):
+        """runbook 恰有一段点名：已请求未确认的取消不改任何 next_action
+        值，status 对 running / unknown / verify_submit / await_submit
+        改报取消提示；runtime.recovery 备有四个取消提示模板。"""
+        text = _read_repo(
+            "plugins/glm-conductor/skills/conductor/references/runbook.md")
+        paragraphs = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
+        values = ("running", "unknown", "verify_submit", "await_submit")
+        hits = [
+            p for p in paragraphs
+            if ("A cancel that is requested but not confirmed changes none "
+                "of these values" in p
+                and all(("`%s`" % v) in p for v in values))
+        ]
+        self.assertEqual(
+            len(hits), 1,
+            "runbook.md 应恰有一段同时点名取消提示与四个 next_action 值")
+        for name in ("ACTION_HINT_CANCEL_IN_FLIGHT",
+                     "ACTION_HINT_CANCEL_UNKNOWN",
+                     "ACTION_HINT_CANCEL_SUBMIT_UNKNOWN",
+                     "ACTION_HINT_CANCEL_AWAIT_SUBMIT"):
+            self.assertTrue(
+                hasattr(recovery, name),
+                "runtime.recovery 缺取消提示模板 %s" % name)
 
 
 if __name__ == "__main__":

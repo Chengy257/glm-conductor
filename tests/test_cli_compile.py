@@ -14,6 +14,10 @@ allow_real_execution 为假时带门块直接拒绝（退出码 2、零磁盘写
 进程内调用 cli.main（同 tests/test_cli.py 的夹具风格）；临时 git 仓库
 + 临时账本；GLM_CONDUCTOR_HOME 注入临时目录；resolve_window 注入固
 定观测（零网络）。仅 Python 3.7 标准库。
+
+v3.2.0 补救（p2-cli-robustness，M15 的 compile 半边）覆盖：--kind
+先于一切读写拒绝（退出码 2、无孤儿脚本、无批次登记），--out 的父
+目录不存在则先建（CompileKindAndOutDirTest）。
 """
 
 import io
@@ -517,6 +521,42 @@ class CompileSpecReferenceGateTest(CompileCase):
         self.assertEqual(code, 0, p)
         self.assertEqual(p["batch"], 1)
         loaded = state.load_state(self.repo, "t-gate2")
+        self.assertEqual([b["batch"] for b in loaded["batches"]], [1])
+
+
+class CompileKindAndOutDirTest(CompileCase):
+    """compile 的入口闸（M15 的 compile 半边）：--kind 先于一切读写，
+    --out 的父目录不存在则先建。"""
+
+    def test_compile_bad_kind_refused_before_any_write(self):
+        """--kind 不在 state.BATCH_KINDS 内 → 退出码 2 用法错误，零写盘：
+        无脚本文件、无批次登记（修掉「先写后验」的孤儿脚本）。"""
+        Path(self.repo, "dag.json").write_text(
+            json.dumps(TWO_NODE_DAG), encoding="utf-8")
+        self.run_cli("start", "t-kind", "goal", "--blocks", "dag.json",
+                     "--repo", self.repo)
+        code, p = self.run_cli("compile", "dag.json", "--task", "t-kind",
+                               "--kind", "bogus", "--out", "orphan.ts",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("compile requires", p["error"])
+        self.assertFalse(Path(self.repo, "orphan.ts").exists())
+        loaded = state.load_state(self.repo, "t-kind")
+        self.assertEqual(loaded["batches"], [])
+
+    def test_compile_out_parent_dir_created(self):
+        """--out 指向尚不存在的目录 → 先建目录再写脚本，批次照常登记。"""
+        Path(self.repo, "dag.json").write_text(
+            json.dumps(TWO_NODE_DAG), encoding="utf-8")
+        self.run_cli("start", "t-dir", "goal", "--blocks", "dag.json",
+                     "--repo", self.repo)
+        out = os.path.join(self.repo, "new-dir", "x.ts")
+        code, p = self.run_cli("compile", "dag.json", "--task", "t-dir",
+                               "--out", out, "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["kind"], "implement")
+        self.assertTrue(os.path.isfile(out))
+        loaded = state.load_state(self.repo, "t-dir")
         self.assertEqual([b["batch"] for b in loaded["batches"]], [1])
 
 

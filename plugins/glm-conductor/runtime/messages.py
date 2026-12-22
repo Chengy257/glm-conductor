@@ -34,11 +34,11 @@ CLI_USAGE = (
     " [--repo <path>]\n"
     "  compile <blocks.json> --task <task_id> [--out <path>]"
     " [--kind implement|fix] [--repo <path>]\n"
-    "  reserve <task_id> --batch <k> [--release | --unknown]"
-    " [--repo <path>]\n"
+    "  reserve <task_id> --batch <k>"
+    " [--release | --unknown | --rejected] [--repo <path>]\n"
     "  launch <task_id> <run_id> --batch <k> [--repo <path>]\n"
     "  result <task_id> --batch <k> --run <run_id> --state <s>"
-    " [--stop-reason <r>] --source <src> [--blocks <blocks.json>]"
+    " [--stop-reason <r>] --source <src> [--blocks <results.json>]"
     " [--repo <path>]\n"
     "  validate <task_id> <passed|failed> [--summary <s>]"
     " [--commands \"<exit_code> <command>\"]..."
@@ -51,7 +51,9 @@ CLI_USAGE = (
     "  status [<task_id>] [--json] [--repo <path>]\n"
     "  wake <task_id> [--resume [--carrier <id>] | --wait |"
     " --armed <carrier_id> --wake-at <iso>] [--repo <path>]\n"
-    "  config <get|set|list> [args] [--user] [--repo <path>]\n"
+    "  wake --pre-task [--carrier <id> | --armed <carrier_id>"
+    " --wake-at <iso>] [--repo <path>]\n"
+    "  config <get|set|list|trust> [args] [--user] [--repo <path>]\n"
     "  doctor [--repo <path>]\n"
     "  handoff [<task_id>] [--out <path>] [--json] [--repo <path>]")
 
@@ -149,7 +151,7 @@ CLI_USAGE_LAUNCH = (
 CLI_USAGE_RESULT = (
     "result requires <task_id> --batch <k> --run <run_id>"
     " --state <s> --source <src>"
-    " and accepts only --stop-reason <r>, --blocks <blocks.json>,"
+    " and accepts only --stop-reason <r>, --blocks <results.json>,"
     " and --repo <path> as optional arguments.")
 CLI_USAGE_VALIDATE = (
     "validate requires <task_id> <passed|failed>"
@@ -271,6 +273,11 @@ CLI_USAGE_HANDOFF = (
 
 CLI_TASK_MISSING = (
     "Task %s does not exist (no state.json under %s).")
+
+# CLI 入口的 task_id 闸（M8 的 CLI 半边）：会构造出穿越账本路径的
+# 值在触碰账本之前按用法错误拒绝（恰两参：命令名 + 原值截断到 80 字符）
+CLI_TASK_ID_INVALID = ("%s: <task_id> must be letters, digits and hyphens,"
+                       " starting with a letter or a digit; got %.80r.")
 
 # —— pre-3.2 旧账本的只读呈现（status 的 needs_migration 形态）——
 
@@ -995,8 +1002,6 @@ STATE_CANCEL_REQUESTED_AT_EMPTY = (
     "cancel.requested_at must be a non-empty string")
 STATE_CANCEL_CONFIRMED_AT_INVALID = (
     "cancel.confirmed_at must be a string or null")
-
-# —— 状态迁移门 ——
 
 # —— 状态迁移门 ——
 

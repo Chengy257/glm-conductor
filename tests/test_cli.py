@@ -29,6 +29,16 @@ v3.2.0 补救（p1-fix-wake-budget）覆盖：wake --resume（带与不带
 --carrier）在任何写盘之前核实 resume.count / resume.max 是普通
 int——坏值（str / null / bool / 浮点）退出码 2、error 点名坏键与
 任务、账本字节不变、零 journal 事件（TestWakeResumeBudgetGuard）。
+
+v3.2.0 补救（p2-cli-robustness，M15 / L14 / M8 的 CLI 半边）覆盖：
+compile 的 --kind 先于一切读写拒绝（零孤儿脚本零登记）、compile /
+handoff --out 的父目录自动创建、wake --wait 对非 dict resume 块按
+「无计时中载体」处理、_parse_checks 的退出码前缀为可选负号的 ASCII
+数字、_parse_args 的 -- 终结符、_cmd_review 的补充载入不再顶替原
+始拒绝、start / status / doctor / handoff 共用 _role_conflict_paths
+的同一套观察路径、十一命令入口的 task_id 闸——compile 的任务 id 走
+--task 旗标，在 _cmd_compile 入口过 _require_task_id 闸
+（TestCliRobustness）。
 """
 
 import io
@@ -4016,6 +4026,314 @@ class TestCommandsContract(CliCase):
              "reserve", "result", "review", "start", "status", "validate",
              "wake"))
         self.assertEqual(len(cli.COMMANDS), 13)
+
+
+class TestCliRobustness(CliCase):
+    """p2-cli-robustness（M15 / L14 / M8 的 CLI 半边）：命令行在写盘
+    之前拒绝坏输入，四个命令观察同一套角色定义。"""
+
+    # 入口闸的坏任务 id 词汇（M8 的 CLI 半边）：穿越、路径拆裂、含
+    # 空白、空串、隐藏文件样、下划线开头 / 内部下划线
+    BAD_TASK_IDS = ("../x", "a/b", "a b", "", ".hidden", "_x", "a_b")
+
+    def corrupt_resume(self, task_id, value):
+        """把账本的 resume 块改写成任意 JSON 值（损坏形状夹具）。"""
+        path = state.state_path(self.repo, task_id)
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["resume"] = value
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    # —— L14：_parse_checks 的退出码前缀 ——
+    def test_parse_checks_ascii_exit_code_prefix(self):
+        # Unicode 上标数字不再被误判为退出码（原来 int("²") 会炸）；
+        # 负退出码被识别；ASCII 十进制数字照常；阿拉伯-印度数字不是
+        # ASCII 数字 → 不是退出码前缀
+        checks = cli._parse_checks(
+            ["² ls", "-1 ls", "12 ls", "٣ ls", "0 python3 -m unittest"])
+        self.assertEqual(checks, [
+            {"command": "² ls", "exit_code": None, "note": None},
+            {"command": "ls", "exit_code": -1, "note": None},
+            {"command": "ls", "exit_code": 12, "note": None},
+            {"command": "٣ ls", "exit_code": None, "note": None},
+            {"command": "python3 -m unittest",
+             "exit_code": 0, "note": None},
+        ])
+
+    def test_parse_checks_no_code_forms_parse_as_today(self):
+        # 接口红线：无前缀与 "0 " 前缀的既有形态不变
+        self.assertEqual(
+            cli._parse_checks(["echo one"]),
+            [{"command": "echo one", "exit_code": None, "note": None}])
+        self.assertEqual(
+            cli._parse_checks(["0 python3 -m unittest tests.test_x"]),
+            [{"command": "python3 -m unittest tests.test_x",
+              "exit_code": 0, "note": None}])
+
+    # —— L14：_parse_args 的 -- 终结符 ——
+    def test_parse_args_double_dash_terminator(self):
+        # 单独的 -- 结束旗标区：其后全部按位置参数收集，-- 本身不返回；
+        # 作为值旗标取值的 -- 先被该旗标消费，到不了终结分支
+        positions, flags, multi = cli._parse_args(
+            "wake", ["a", "--", "--b", "c"])
+        self.assertEqual(positions, ["a", "--b", "c"])
+        self.assertEqual(flags, {})
+        self.assertEqual(multi, {})
+        positions, flags, multi = cli._parse_args(
+            "validate", ["--findings", "--", "x"],
+            value_flags=("--findings",))
+        self.assertEqual(positions, ["x"])
+        self.assertEqual(flags, {"--findings": "--"})
+        self.assertEqual(multi, {})
+
+    def test_parse_args_without_terminator_unchanged(self):
+        # 接口红线：不带 -- 的既有解析逐位不变
+        positions, flags, multi = cli._parse_args(
+            "status", ["t-1", "--json"],
+            value_flags=("--repo",), boolean_flags=("--json",))
+        self.assertEqual(positions, ["t-1"])
+        self.assertEqual(flags, {"--json": True})
+        self.assertEqual(multi, {})
+        positions, flags, multi = cli._parse_args(
+            "validate", ["t-1", "passed",
+                         "--commands", "0 python3 -m unittest",
+                         "--commands", "echo one"],
+            value_flags=("--repo", "--commands"), repeatable=("--commands",))
+        self.assertEqual(positions, ["t-1", "passed"])
+        self.assertEqual(flags, {"--commands": "echo one"})
+        self.assertEqual(multi, {"--commands": [
+            "0 python3 -m unittest", "echo one"]})
+
+    # —— M15：wake --wait 的非 dict resume 块 ——
+    def test_wake_wait_non_dict_resume_is_no_armed_carrier(self):
+        blocks = self.blocks_file()
+        code, p = self.run_cli("start", "t-wait", "goal", "--blocks",
+                               blocks, "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        for bad in (None, []):
+            self.corrupt_resume("t-wait", bad)
+            # 领域层写入口按它自己的口径拒绝损坏账本（resume 必须是
+            # JSON 对象——update_task_state 提交前的全量校验），本块
+            # 只拥有 CLI 面：mock 写入，验证 CLI 对损坏形状不再崩溃
+            # （退出码 0 + 无计时中载体）
+            with mock.patch("runtime.task.set_status",
+                            return_value={"status": "waiting_user"}):
+                code, p = self.run_cli("wake", "t-wait", "--wait",
+                                       "--repo", self.repo)
+            self.assertEqual(code, 0, p)
+            self.assertEqual(p["status"], "waiting_user")
+            self.assertEqual(p["wake"], {"action": "none"})
+            # 账本未被触碰（CLI 面零写盘；领域层拒绝是它自己的口径）
+            self.assertEqual(state.load_state(self.repo, "t-wait")["resume"],
+                             bad)
+        # 不 mock 写入：领域层的干净拒绝（退出码 2、error 是校验消息）
+        # ——M15 修的是 CLI 面的 AttributeError 退出码 1 崩溃
+        self.corrupt_resume("t-wait", None)
+        code, p = self.run_cli("wake", "t-wait", "--wait", "--repo",
+                               self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("resume must be a JSON object", p["error"])
+
+    # —— L14：_cmd_review 的错误路径 ——
+    def test_review_reload_failure_keeps_original_refusal(self):
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-rv", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("compile", blocks, "--task", "t-rv",
+                     "--repo", self.repo)
+        # record_review 抛 ValueError（原始拒绝），紧随的补充载入抛
+        # OSError——原拒绝必须原样浮出（退出码 2），不被 reload 顶替
+        real_load = state.load_state
+        calls = []
+
+        def flaky_load(repo, task_id):
+            calls.append(task_id)
+            if len(calls) == 1:
+                return real_load(repo, task_id)
+            raise OSError("simulated reload failure")
+
+        with mock.patch("runtime.task.record_review",
+                        side_effect=ValueError("refusal message")), \
+                mock.patch("runtime.state.load_state",
+                           side_effect=flaky_load):
+            code, p = self.run_cli("review", "t-rv", "glm-reviewer",
+                                   "ship", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertEqual(p["error"], "refusal message")
+        self.assertEqual(len(calls), 2)  # st_pre 读取 + 受保护的补充载入
+
+    # —— M15：四个命令同一套角色观察路径 ——
+    def test_role_paths_shared_by_start_status_doctor_handoff(self):
+        # 工作区级 agent 文件钉了没有理由档的模型：start 卡（本就传全
+        # 三个路径）不变，status / doctor / handoff（本块起补齐路径）
+        # 带上同一条说明。env 注入：ZCODE_WORKSPACE_AGENTS 置空串（=
+        # 缺省目录解析，测试不依赖机器环境），ZCODE_AGENTS_STATE 已由
+        # 夹具钉进临时目录
+        env_patch = mock.patch.dict(os.environ,
+                                    {cli.WORKSPACE_AGENTS_ENV: ""})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        self.write_text(Path(".zcode") / "agents" / "glm-reviewer.md",
+                        "---\nname: glm-reviewer\ndescription: workspace"
+                        " fixture\nmodel: \"account:team-x/model-x\"\n"
+                        "---\n\nbody\n")
+        blocks = self.blocks_file()
+        code, p = self.run_cli("start", "t-rp", "goal", "--blocks", blocks,
+                               "--no-resume", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        note = "without a reasoning level"
+        self.assertIn(note, p["task_card"])
+        code, p = self.run_cli("status", "t-rp", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertTrue(
+            any(note in item for item in p["roles_conflicts"]),
+            p["roles_conflicts"])
+        code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        roles_check = [c for c in p["checks"]
+                       if c["name"] == "roles"][0]
+        self.assertEqual(roles_check["status"], "warn")
+        self.assertIn(note, roles_check["detail"])
+        code, p = self.run_cli("handoff", "t-rp", "--json",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertTrue(
+            any(note in item for item in p["handoff"]["conflicts"]),
+            p["handoff"]["conflicts"])
+
+    # —— M15 修复面：handoff 不再丢弃 agents_dir ——
+    def test_handoff_role_paths_keep_the_plugin_agents_dir(self):
+        # 插件 agents 目录钉到临时目录（内含一份钉了无理由档模型的
+        # glm-reviewer.md）后：start 冻结的 reviewer 来源是 frontmatter
+        # （ZCODE_WORKSPACE_AGENTS 钉空串 = 缺省目录解析，测试不依赖
+        # 机器环境；宿主状态文件已由夹具钉进不存在的临时路径），
+        # handoff --json 带上恰一条缺理由档说明——此前 _cmd_handoff
+        # 丢弃 agents_dir，handoff 缺这条说明
+        tmp_agents = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_agents, True)
+        (Path(tmp_agents) / "glm-reviewer.md").write_text(
+            "---\nmodel: acme/reviewer-x\n---\nreviewer body\n",
+            encoding="utf-8")
+        env_patch = mock.patch.dict(os.environ,
+                                    {cli.WORKSPACE_AGENTS_ENV: ""})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        plugin_patch = mock.patch.object(cli, "_plugin_agents_dir",
+                                         return_value=tmp_agents)
+        plugin_patch.start()
+        self.addCleanup(plugin_patch.stop)
+        blocks = self.blocks_file()
+        code, p = self.run_cli("start", "t-hp", "goal", "--blocks", blocks,
+                               "--no-resume", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        st = state.load_state(self.repo, "t-hp")
+        self.assertEqual(st["roles"]["sources"]["reviewer"], "frontmatter")
+        code, p = self.run_cli("handoff", "t-hp", "--json",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        notes = [note for note in p["handoff"]["conflicts"]
+                 if "without a reasoning level" in note]
+        self.assertEqual(len(notes), 1)
+
+    # —— M15：handoff --out 的父目录 ——
+    def test_handoff_out_creates_parent_directory(self):
+        self.setup_full("t-1")
+        out = os.path.join(self.repo, "new-dir", "handoff.md")
+        code, p = self.run_cli("handoff", "t-1", "--out", out,
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertTrue(os.path.isfile(out))
+        out2 = os.path.join(self.repo, "new-json-dir", "handoff.json")
+        code, p = self.run_cli("handoff", "t-1", "--json", "--out", out2,
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertTrue(os.path.isfile(out2))
+
+    # —— M8 的 CLI 半边：入口 task_id 闸 ——
+    def test_bad_task_ids_refused_before_the_ledger(self):
+        blocks = self.blocks_file()
+        forbidden = mock.patch(
+            "runtime.state.load_state",
+            side_effect=AssertionError("load_state must not be called"))
+        forbidden.start()
+        self.addCleanup(forbidden.stop)
+        cases = [
+            ("start", ("goal", "--blocks", blocks)),
+            ("reserve", ("--batch", "1")),
+            ("launch", ("run-1", "--batch", "1")),
+            ("result", ("--batch", "1", "--run", "r-1",
+                        "--state", "completed",
+                        "--source", "host_observed")),
+            ("validate", ("passed",)),
+            ("review", ("glm-reviewer", "ship")),
+            ("finish", ("complete",)),
+            ("status", ()),
+            ("wake", ()),
+            ("handoff", ()),
+        ]
+        for command, rest in cases:
+            for bad in self.BAD_TASK_IDS:
+                argv = [command, bad] + list(rest)
+                code, p = self.run_cli(*argv)
+                self.assertEqual(code, 2,
+                                 (command, bad, p))
+                self.assertIn("must be letters, digits and hyphens",
+                              p["error"], (command, bad))
+                self.assertTrue(
+                    p["error"].startswith("%s: <task_id> must be"
+                                          % command),
+                    (command, bad, p["error"][:60]))
+
+    # —— M8 修复面：compile 的任务 id 在触碰账本之前过闸 ——
+    def test_compile_gates_its_task_id_before_the_ledger(self):
+        # compile 的任务 id 走 --task 旗标，此前只闸位置形态：坏 id 会
+        # 一路摸到 state.load_state。现在入口闸（与位置形态同一条消息、
+        # 同为退出码 2）在零读账本零登记的前提下拒绝；合法 id 的同一
+        # 条 compile 照常退出码 0 并登记批次
+        blocks = self.blocks_file()
+        code, p = self.run_cli("start", "t-ctg", "goal", "--blocks", blocks,
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        with mock.patch("runtime.state.load_state",
+                        side_effect=AssertionError(
+                            "load_state must not be called")):
+            for bad in self.BAD_TASK_IDS:
+                code, p = self.run_cli("compile", blocks, "--task", bad,
+                                       "--repo", self.repo)
+                self.assertEqual(code, 2, (bad, p))
+                self.assertIn("must be letters, digits and hyphens",
+                              p["error"], (bad,))
+                self.assertTrue(
+                    p["error"].startswith("compile: <task_id> must be"),
+                    (bad, p["error"][:60]))
+        # 零登记：坏 id 的 compile 没有在账本留下批次
+        st = state.load_state(self.repo, "t-ctg")
+        self.assertEqual(st["batches"], [])
+        # 合法任务 id 不受影响：同一条 compile 退出码 0，登记批次 1
+        code, p = self.run_cli("compile", blocks, "--task", "t-ctg",
+                               "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        self.assertEqual(p["batch"], 1)
+
+    def test_task_id_gate_leaves_no_id_forms_alone(self):
+        # 无任务 id 的形态不受影响：status / handoff 总览、wake --pre-task
+        code, p = self.run_cli("status", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        code, p = self.run_cli("handoff", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        code, p = self.run_cli("wake", "--pre-task", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+
+    def test_hyphen_forms_of_task_id(self):
+        # `a--b` 合法（模式约束首字符为字母数字，连字符可在内部）：
+        # 闸放行 → 错误是「任务不存在」而非用法错误。单个 `-`：仓内
+        # 模式 _TASK_ID_RE 要求首字符为字母数字，故拒绝——规格括注
+        # 「-` alone ... valid」与仓内模式不一致，按仓内口径实现
+        code, p = self.run_cli("status", "a--b", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("does not exist", p["error"])
+        code, p = self.run_cli("status", "-", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("must be letters, digits and hyphens", p["error"])
 
 
 if __name__ == "__main__":

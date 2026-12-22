@@ -277,7 +277,9 @@ class NoHostedCiSurfaceTest(unittest.TestCase):
     def test_readmes_carry_smoke_command_and_no_ci_badge(self):
         for name, text in sorted(self.readme_texts.items()):
             with self.subTest(readme=name):
-                self.assertIn("python scripts/smoke_plugin_load.py", text,
+                # `python` 不是插件的钩子与文档所用的解释器（hooks.json
+                # 与文档统一写 `python3`）；Windows 上 `python` 可能不存在
+                self.assertIn("python3 scripts/smoke_plugin_load.py", text,
                               "%s 缺冒烟命令" % name)
                 self.assertNotIn("actions" "/workflows", text,
                                  "%s 仍含 CI 徽章链接" % name)

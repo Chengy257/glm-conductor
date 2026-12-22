@@ -27,7 +27,7 @@ import pathlib
 
 from runtime import roles as roles_mod, state
 
-# handoff 兝责声明（写进每个任务级 Markdown 的 Uncommitted evidence
+# handoff 免责声明（写进每个任务级 Markdown 的 Uncommitted evidence
 # 小节；英文面向用户）
 HANDOFF_EVIDENCE_NOTE = (
     "These changes and the .glm-conductor/ ledger are not in Git"
@@ -132,15 +132,28 @@ def _compact_repository(repository):
 
 # —— 构建（对象形态） ——
 
-def build_handoff(st, observed, spec_ref, commits) -> dict:
+def build_handoff(st, observed, spec_ref, commits, *,
+                  role_paths=None) -> dict:
     """任务级 handoff 的对象形态（与 Markdown 同信息）。
 
     st 为任务状态 dict；observed 为现场观测（失败时 {"error": <原因>}）；
     spec_ref 为 None 或 {"path", "blob"}（journal 的 task_started 里
     读出的规格引用，没有则 None）；commits 为 delivery.commit_summary
-    的结果（基线 -> 当前 HEAD，新的在前）。"""
+    的结果（基线 -> 当前 HEAD，新的在前）。
+
+    role_paths 可选 keyword：dict，键可含 agents_dir /
+    host_state_path / workspace_agents_dir 任三者；agents_dir 缺省即
+    插件自身 agents 目录（PLUGIN_AGENTS_DIR），任一出现的键逐键替换
+    自己的缺省值（agents_dir 也在内），未给出的键走 role_conflicts
+    自己的缺省解析（环境变量与默认路径）；None（缺省）即只钉
+    agents_dir。传真实路径。"""
     from runtime import recovery, task
     roles = _dict_of(st.get("roles"))
+    paths = {"agents_dir": PLUGIN_AGENTS_DIR}
+    if role_paths:
+        for key in ("agents_dir", "host_state_path", "workspace_agents_dir"):
+            if key in role_paths:
+                paths[key] = role_paths[key]
     return {
         "task_id": st.get("task_id"),
         "goal": st.get("goal"),
@@ -157,8 +170,7 @@ def build_handoff(st, observed, spec_ref, commits) -> dict:
         "uncommitted_evidence": _uncommitted_counts(observed),
         "spec": dict(spec_ref) if isinstance(spec_ref, dict) else None,
         "commits": [dict(item) for item in _list_of(commits)],
-        "conflicts": roles_mod.role_conflicts(
-            roles, agents_dir=PLUGIN_AGENTS_DIR),
+        "conflicts": roles_mod.role_conflicts(roles, **paths),
     }
 
 
@@ -220,8 +232,8 @@ def render_handoff_markdown(data):
     lines.append("## Decisions and authorizations")
     policy_sources = _dict_of(policy.get("sources"))
     for key in state.POLICY_KEYS:
-        lines.append("- %s: %s (%s)" % (key, policy.get(key),
-                                        policy_sources.get(key) or "unknown"))
+        lines.append("- %s: %s" % (key,
+                                   policy_sources.get(key) or "unknown"))
     lines.append("")
     lines.append("## Roles")
     # 未钉模型的角色：effective 行读作「继承会话模型、未钉」（与

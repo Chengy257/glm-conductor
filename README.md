@@ -141,7 +141,7 @@ For `allow_real_execution`, `allow_downloads`, `allow_hpc_submit`, `git_commit`,
 
 ### Models
 
-The worker's model comes from `worker_model` (or a one-off `--model` when a task starts); the main session passes it to the host explicitly when it submits the workflow. The scout and the reviewer have no per-dispatch model parameter. What actually runs is decided in this order: the model override in ZCode's agent settings, then `.zcode/agents/<agent>.md` in your repository, then the `model` in the plugin's agent file, then the session model. When both a host override and a repository copy exist, which one wins was not verified; the task card reports the repository copy and says so. When nothing pins a scout or reviewer model, the task card and the handoff show `inherits the session model (not pinned)` for that role. The task card and `conductor status` show each role's requested → effective model and where it came from.
+The worker's model comes from `worker_model` (or a one-off `--model` when a task starts); the main session passes it to the host explicitly when it submits the workflow. The scout and the reviewer have no per-dispatch model parameter. What actually runs is read in this order: `.zcode/agents/<agent>.md` in your repository - a same-name file replaces the plugin's agent on a bare-name dispatch - then the model override in ZCode's agent settings, then the `model` in the plugin's agent file, then the session model. When both a repository copy and a host override exist, which one the host actually runs was not verified on a real host; the task card reports the repository copy and says so. When nothing pins a scout or reviewer model, the task card and the handoff show `inherits the session model (not pinned)` for that role. The task card and `conductor status` show each role's requested → effective model and where it came from.
 
 To change the reviewer's or the scout's model for one repository: copy the plugin's agent file (for example `agents/glm-reviewer.md`) into `<repo>/.zcode/agents/` and change only `model` and `thoughtLevel`. A pinned `model` must come with a reasoning level (`thoughtLevel` or a `$level` suffix), otherwise ZCode refuses to start the agent. Restart ZCode; the copy takes precedence over the plugin's file for sessions started afterwards.
 
@@ -197,7 +197,7 @@ The `conductor` tier check runs only when the host actually raises the confirmat
 ```bash
 PYTHONUTF8=1 python3 -m unittest discover -s tests -p "test_*.py"
 ruff check .
-python scripts/smoke_plugin_load.py
+python3 scripts/smoke_plugin_load.py
 ```
 
 There is no hosted CI — run the three commands above yourself before pushing. They do not cover acceptance inside the real ZCode host.

@@ -92,6 +92,37 @@ class _UsageError(ValueError):
     """用法 / 命令 / 参数取值错误——请求拒绝类，退出码 2。"""
 
 
+# 带位置任务 id 的命令 → 用法文本（_require_task_id 拒绝坏任务 id 时
+# 拼在错误消息后；compile 的任务 id 走 --task 旗标，不在位置参数名单，
+# 在 _cmd_compile 入口用 _require_task_id 闸）
+_TASK_ID_COMMAND_USAGE = {
+    "compile": messages.CLI_USAGE_COMPILE,
+    "finish": messages.CLI_USAGE_FINISH,
+    "handoff": messages.CLI_USAGE_HANDOFF,
+    "launch": messages.CLI_USAGE_LAUNCH,
+    "reserve": messages.CLI_USAGE_RESERVE,
+    "result": messages.CLI_USAGE_RESULT,
+    "review": messages.CLI_USAGE_REVIEW,
+    "start": messages.CLI_USAGE_START,
+    "status": messages.CLI_USAGE_STATUS,
+    "validate": messages.CLI_USAGE_VALIDATE,
+    "wake": messages.CLI_USAGE_WAKE,
+}
+
+
+def _require_task_id(command, task_id):
+    """命令入口的 task_id 闸（M8 的 CLI 半边）：task_id 必须是字母 /
+    数字 / 连字符（state._TASK_ID_RE 同款口径，经
+    state.is_valid_task_id 判定）——`../x`、`a/b`、空串、`a b` 这类
+    会构造出穿越 / 拆裂账本路径的值，在该命令触碰账本之前按用法错误
+    拒绝（退出码 2）。错误消息点名命令与原值（截断 80 字符），后拼
+    该命令的用法文本；合法任务 id 不受任何影响。"""
+    if not state.is_valid_task_id(task_id):
+        raise _UsageError(
+            messages.CLI_TASK_ID_INVALID % (command, task_id)
+            + _TASK_ID_COMMAND_USAGE.get(command, ""))
+
+
 def _emit(payload):
     """向 stdout 写单行 JSON（ensure_ascii=True，契约锚点）。"""
     sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
@@ -130,8 +161,9 @@ def _parse_args(command, args, value_flags=(), boolean_flags=(),
       - flags：值旗标 → 字符串值（重复给值 → 最后一次生效）；
       - multi：repeatable 值旗标 → 全部取值的 list（按出现顺序）。
     非 repeatable 旗标出现超过一次 → 用法错误；未知旗标 → 用法错误；
-    值旗标缺取值 → 用法错误。旗标可出现在任意位置（位置参数区间内
-    的 -- 词法按旗标解释）。
+    值旗标缺取值 → 用法错误。旗标可出现在任意位置；单独的 -- 终结
+    旗标区（其后所有词法一律按位置参数收集，-- 本身绝不返回）；作
+    为值旗标取值的 -- 先被该旗标消费，到不了终结分支。
     """
     positions = []
     flags = {}
@@ -140,6 +172,9 @@ def _parse_args(command, args, value_flags=(), boolean_flags=(),
     index = 0
     while index < len(args):
         token = args[index]
+        if token == "--":
+            positions.extend(args[index + 1:])
+            break
         if token.startswith("--"):
             if token in boolean_flags:
                 seen[token] = seen.get(token, 0) + 1
@@ -378,17 +413,34 @@ def _plugin_agents_dir():
     return str(PLUGIN_ROOT / "agents")
 
 
+def _role_conflict_paths(effective_root):
+    """role_conflicts 的三个观察路径——start / status / doctor / handoff
+    共用同一套（插件 agents 目录、宿主 agent 状态文件、工作区级 agent
+    目录）；M15：四处传参不一是缺陷，观察路径必须一致。"""
+    return {"agents_dir": _plugin_agents_dir(),
+            "host_state_path": _agents_state_path(),
+            "workspace_agents_dir": _workspace_agents_dir(effective_root)}
+
+
+# validate 的 --commands 退出码前缀：可选一个前导负号的 ASCII 十进
+# 制整数（isdigit 接受 Unicode 上标数字且 int("²") 会炸；负号原来
+# 不被识别——两者都是 L14 的缺陷）
+_EXIT_CODE_RE = re.compile(r"-?[0-9]+")
+
+
 def _parse_checks(values):
     """validate 的 --commands 解析：每个值形如 "<exit_code> <command>"
-    （开头的整数与一个空格之后是命令本身）；没有开头整数时 exit_code
-    为 None、整段都是命令。空命令 → ValueError（退出码 2）。返回的
-    每项恰含 command / exit_code / note（note 恒 None）。"""
+    （开头的整数与一个空格之后是命令本身；整数必须写成 ASCII 数字、
+    可带一个前导负号——`-?[0-9]+` 之外的任何前缀词法就是命令本身，
+    不再接受 Unicode 数字）。没有开头整数时 exit_code 为 None、整段
+    都是命令。空命令 → ValueError（退出码 2）。返回的每项恰含
+    command / exit_code / note（note 恒 None）。"""
     checks = []
     for raw in values or []:
         if not isinstance(raw, str) or raw.strip() == "":
             raise ValueError(messages.CLI_VALIDATE_EMPTY_COMMAND)
         first, sep, rest = raw.partition(" ")
-        if sep and first.isdigit():
+        if sep and _EXIT_CODE_RE.fullmatch(first):
             exit_code = int(first)
             command = rest
         else:
@@ -722,6 +774,7 @@ def _cmd_start(args):
     if len(positions) != 2:
         raise _UsageError(messages.CLI_USAGE_START)
     task_id, goal = positions
+    _require_task_id("start", task_id)
     blocks_path = flags.get("--blocks")
     if blocks_path is None:
         raise _UsageError(messages.CLI_USAGE_START_BLOCKS_REQUIRED)
@@ -844,9 +897,7 @@ def _cmd_start(args):
     #    说明按同一套观察源派生（与冻结 roles 一致）
     from runtime import roles as roles_mod
     conflicts = roles_mod.role_conflicts(
-        roles, agents_dir=_plugin_agents_dir(),
-        host_state_path=_agents_state_path(),
-        workspace_agents_dir=_workspace_agents_dir(effective_root))
+        roles, **_role_conflict_paths(effective_root))
     # 信任的锚点是权限钩子比对的工作区目录（ZCODE_PROJECT_DIR，缺失
     # 回退 --repo 解析值）；账本的锚点是 Git 根（effective_root）——
     # 打开的工作区不是 Git 根时两者不同，卡片按钩子口径报告信任
@@ -1028,7 +1079,7 @@ def _policy_restrictions(policy):
             ("git_push", "Do not push."),
             ("git_merge", "Do not merge branches.")):
         if policy.get(key) is False:
-                restrictions.append(text)
+            restrictions.append(text)
     return restrictions
 
 
@@ -1070,9 +1121,11 @@ def _cmd_compile(args):
     max_gate_attempts 取冻结 policy 的同名键传给编译器（每块门尝试次
     数上限，块显式值优先但不超过它）。
 
-    顺序沿用：读批次 → 候选状态校验 → 跨批依赖闸 → 策略拒绝 → 子图
-    编译 → 全部成功才落盘（先写脚本文件，再经 task.record_batch 登记批次
-    ，depends_on_batches 传被剪依赖的最近成功交付批号升序列表）。登记
+    顺序沿用：--kind 先于一切读写（不在 state.BATCH_KINDS 内 → 用法
+    错误退出码 2，零写盘零登记——不再留孤儿脚本）；读批次 → 候选状态
+    校验 → 跨批依赖闸 → 策略拒绝 → 子图编译 → 全部成功才落盘（--out
+    的父目录不存在则先建，再写脚本文件，再经 task.record_batch 登记批
+    次，depends_on_batches 传被剪依赖的最近成功交付批号升序列表）。登记
     失败时脚本文件已经写出——如实报告（退出码 2 / 1），不回删。输出对象
     带 stale_downstream（编译后状态的重验边提示，不拒绝）。缺省输出路径
     的批次号 k = 任务现有最大批次号 + 1（没有批次即 1）。"""
@@ -1087,6 +1140,9 @@ def _cmd_compile(args):
     if task_id is None:
         raise _UsageError(messages.CLI_USAGE_COMPILE_TASK_REQUIRED)
     kind = flags.get("--kind") or "implement"
+    if kind not in state.BATCH_KINDS:
+        raise _UsageError(messages.CLI_USAGE_COMPILE)
+    _require_task_id("compile", task_id)
     repo = _resolve_repo(flags.get("--repo"))
 
     # 1) 读取块文件（逐节点形状校验；文件级整图校验不做——增量合并
@@ -1215,6 +1271,7 @@ def _cmd_compile(args):
     # 的 script 时在这里拒绝，盘上旧脚本不被覆盖；record_batch 锁内
     # 经同一助手复核（行为不变）
     task.assert_script_unused(st, out_path.as_posix())
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(source.encode("utf-8"))
 
     # 7) 登记批次（失败 → ValueError 退出码 2；脚本文件如实保留，不
@@ -1311,6 +1368,7 @@ def _cmd_reserve(args):
     if len(positions) != 1:
         raise _UsageError(messages.CLI_USAGE_RESERVE)
     task_id = positions[0]
+    _require_task_id("reserve", task_id)
     batch = _parse_batch(flags.get("--batch"), "reserve")
     repo = _resolve_repo(flags.get("--repo"))
     release = bool(flags.get("--release"))
@@ -1400,6 +1458,7 @@ def _cmd_launch(args):
     if len(positions) != 2:
         raise _UsageError(messages.CLI_USAGE_LAUNCH)
     task_id, run_id = positions
+    _require_task_id("launch", task_id)
     batch = _parse_batch(flags.get("--batch"), "launch")
     repo = _resolve_repo(flags.get("--repo"))
     from runtime import task
@@ -1431,6 +1490,7 @@ def _cmd_result(args):
     if len(positions) != 1:
         raise _UsageError(messages.CLI_USAGE_RESULT)
     task_id = positions[0]
+    _require_task_id("result", task_id)
     batch = _parse_batch(flags.get("--batch"), "result")
     run_id = flags.get("--run")
     run_state = flags.get("--state")
@@ -1495,6 +1555,7 @@ def _cmd_validate(args):
     if len(positions) != 2:
         raise _UsageError(messages.CLI_USAGE_VALIDATE)
     task_id, raw_status = positions
+    _require_task_id("validate", task_id)
     repo = _resolve_repo(flags.get("--repo"))
     checks = _parse_checks(multi.get("--commands"))
     evidence = flags.get("--evidence") or "run"
@@ -1529,6 +1590,7 @@ def _cmd_review(args):
     if len(positions) != 3:
         raise _UsageError(messages.CLI_USAGE_REVIEW)
     task_id, reviewer, verdict = positions
+    _require_task_id("review", task_id)
     repo = _resolve_repo(flags.get("--repo"))
     findings = flags.get("--findings")
     dispatch_agent = flags.get("--dispatch")
@@ -1577,8 +1639,12 @@ def _cmd_review(args):
                                 interrupted=interrupted)
     except ValueError as exc:
         # 停泊命中（active → waiting_user）且计时中的载体在挂 →
-        # 错误输出附带 stop 指令（无计时中的载体不带 wake 键）
-        st_post = state.load_state(repo, task_id)
+        # 错误输出附带 stop 指令（无计时中的载体不带 wake 键）；补
+        # 充载入失败绝不顶替原始拒绝——原异常与 traceback 原样上抛
+        try:
+            st_post = state.load_state(repo, task_id)
+        except Exception:
+            st_post = None   # the reload must never replace the refusal
         if (carrier_id is not None and was_active
                 and isinstance(st_post, dict)
                 and st_post.get("status") == "waiting_user"):
@@ -1614,6 +1680,7 @@ def _cmd_finish(args):
     if len(positions) != 2:
         raise _UsageError(messages.CLI_USAGE_FINISH)
     task_id, raw_outcome = positions
+    _require_task_id("finish", task_id)
     repo = _resolve_repo(flags.get("--repo"))
     from runtime import task
 
@@ -1720,6 +1787,7 @@ def _cmd_status(args):
     json_mode = bool(flags.get("--json"))
     if positions:
         task_id = positions[0]
+        _require_task_id("status", task_id)
         st = state.load_state(repo, task_id)
         if st is None:
             raise ValueError(messages.CLI_TASK_MISSING % (task_id, repo))
@@ -1749,7 +1817,10 @@ def _cmd_status(args):
         except delivery.DeliveryError:
             # 观测预算耗尽 / git 故障时不阻塞整个 status：如实给空清单
             commits = []
-        roles_conflicts = roles_mod.role_conflicts(st.get("roles"))
+        # M15：role_conflicts 的观察路径与 start / doctor / handoff 同
+        # 一套（缺省解析看不到工作区级 agent 目录——它随仓库根走）
+        roles_conflicts = roles_mod.role_conflicts(
+            st.get("roles"), **_role_conflict_paths(effective_root))
         payload = {
             "task_id": st.get("task_id"),
             "status": st.get("status"),
@@ -1911,6 +1982,7 @@ def _cmd_wake(args):
     if len(positions) != 1:
         raise _UsageError(messages.CLI_USAGE_WAKE)
     task_id = positions[0]
+    _require_task_id("wake", task_id)
 
     if carrier is not None and not flags.get("--resume"):
         raise ValueError(messages.CLI_WAKE_CARRIER_REQUIRES_RESUME)
@@ -1954,7 +2026,11 @@ def _cmd_wake(args):
     # 指令；盘上清理由 task.set_status 的事务内完成
     if flags.get("--wait"):
         st = state.load_state(repo, task_id)
-        block = st.get("resume") if isinstance(st, dict) else {}
+        # M15：resume 块不是 dict（盘面损坏）时按「无计时中载体」处
+        # 理—— AttributeError 退出码 1 的崩溃是缺陷；随后的领域层
+        # 写入按它自己的口径拒绝损坏账本
+        raw = st.get("resume") if isinstance(st, dict) else None
+        block = raw if isinstance(raw, dict) else {}
         carrier_id = None
         if block.get("wake_state") == "armed":
             carrier_id = block.get("carrier_id")
@@ -2678,7 +2754,11 @@ def _cmd_doctor(args):
             if isinstance(task_state, dict) else None
         if not isinstance(roles_block, dict):
             continue
-        for note in roles_mod.role_conflicts(roles_block):
+        # M15：观察路径与 start / status / handoff 同一套（该任务生效
+        # 仓库根解析；缺省解析看不到工作区级 agent 目录——它随根走）
+        root = state.resolve_repository_root(task_state, repo)
+        for note in roles_mod.role_conflicts(
+                roles_block, **_role_conflict_paths(root)):
             role_notes.append("task %s: %s" % (name, note))
     if role_notes:
         _check("roles", "warn", "; ".join(role_notes))
@@ -2712,6 +2792,7 @@ def _cmd_handoff(args):
     from runtime import recovery
     if positions:
         task_id = positions[0]
+        _require_task_id("handoff", task_id)
         st = state.load_state(repo, task_id)
         if st is None:
             raise ValueError(messages.CLI_TASK_MISSING % (task_id, repo))
@@ -2746,7 +2827,10 @@ def _cmd_handoff(args):
         except delivery.DeliveryError:
             # 观测预算耗尽 / git 故障时不阻塞整个 handoff：如实给空清单
             commits = []
-        data = handoff.build_handoff(st, observed, spec_ref, commits)
+        # M15：handoff 的角色观察路径与 start / status / doctor 同一套
+        data = handoff.build_handoff(
+            st, observed, spec_ref, commits,
+            role_paths=_role_conflict_paths(effective_root))
         if json_mode:
             content = data
         else:
@@ -2769,6 +2853,7 @@ def _cmd_handoff(args):
             text = json.dumps(content, ensure_ascii=False, indent=2)
         else:
             text = content
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         with open(str(out_path), "w", encoding="utf-8", newline="\n") \
                 as handle:
             handle.write(text + "\n")

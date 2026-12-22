@@ -8,7 +8,17 @@ Decisions and authorizations / Models 小节）。
   - --out / 默认 / --json 三种输出形态一致（同一 data，信息相同）；
   - 放进用户目录的假凭证内容绝不出现在任何形态的输出里；
   - commits 与 spec 的呈现（基线 → HEAD 的提交清单、规格路径与对象号、
-    没有规格时 none）。
+    没有规格时 none）；
+  - Decisions and authorizations 逐键只写判定层（user / project /
+    task / default，缺失写 unknown），不重复策略值；
+  - build_handoff 的 role_paths keyword：缺省与 role_paths={} 同一
+    调用（agents_dir 钉 PLUGIN_AGENTS_DIR，其余路径走 role_conflicts
+    的缺省解析），workspace_agents_dir / agents_dir 任一传入（含三键
+    整 dict）后 role_conflicts 按传入路径重观察，缺理由档说明只在
+    传入对应路径时出现，含 agents_dir 的 dict 不再 TypeError；
+  - CLI_USAGE 常量点名三种既有形态（reserve --rejected、
+    wake --pre-task、config trust）；messages.py 的重复小节注释与
+    handoff.py 的错字（兝）不存在。
 
 夹具用 tests/support_v32.py 的共享装置；GLM_CONDUCTOR_HOME 注入临时
 目录，宿主状态文件路径注入不存在的临时路径（角色观察不读真实宿主）；
@@ -33,7 +43,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]
                        / "plugins" / "glm-conductor"))
 from tests import support_v32 as support  # noqa: E402
-from runtime import cli, config, handoff, state  # noqa: E402
+from runtime import cli, config, handoff, messages, state  # noqa: E402
 
 # 固定时钟（唤醒规划与真实时钟解耦；同 tests/test_cli 的形态）
 FIXED_NOW = datetime(2026, 9, 1, 10, 0, 0, tzinfo=timezone.utc)
@@ -124,7 +134,9 @@ class TestHandoffTask(HandoffCase):
         headings = [line for line in md.split("\n")
                     if line.startswith("#")]
         self.assertEqual(headings, self.EXPECTED_SECTIONS)
-        # Decisions and authorizations：十四键逐键带来源后缀
+        # Decisions and authorizations：十四键逐键一行 `- <key>: <判定层>`
+        # （判定层详细断言归专用测试）；(default) 的来源括号仍在——来自
+        # Models 小节的来源后缀（reviewer 请求与来源缺省均为 default）
         for key in state.POLICY_KEYS:
             self.assertIn("- %s: " % key, md)
         self.assertIn("(default)", md)
@@ -250,6 +262,167 @@ class TestHandoffTask(HandoffCase):
         self.assertIsNone(data["spec"])
         self.assertEqual(data["commits"], [])
         self.assertIsInstance(data["conflicts"], list)
+
+    def test_decisions_section_lists_deciding_layer_only(self):
+        # Decisions and authorizations 小节：恰一个 ## Policy 与恰一个
+        # ## Decisions and authorizations；第二标题之后逐键一行
+        # `- <key>: <判定层>`——只写策略的判定层（default / user /
+        # project / task，缺失写 unknown），不再重复策略值
+        self.start_task("t-decisions")
+        code, p = self.run_cli("handoff", "t-decisions", "--repo", self.repo)
+        self.assertEqual(code, 0, p)
+        md = p["markdown"]
+        self.assertEqual(md.count("## Policy"), 1)
+        self.assertEqual(md.count("## Decisions and authorizations"), 1)
+        section = md.split("## Decisions and authorizations\n", 1)[1]
+        section = section.split("\n## ", 1)[0]
+        body = [line for line in section.split("\n") if line]
+        policy = state.load_state(self.repo, "t-decisions")["policy"]
+        self.assertEqual(len(body), len(state.POLICY_KEYS))
+        for key, line in zip(state.POLICY_KEYS, body):
+            self.assertEqual(line, "- %s: %s" % (
+                key, policy["sources"].get(key) or "unknown"))
+            self.assertIn(line.split(": ", 1)[1],
+                          ("default", "user", "project", "task", "unknown"))
+        # 没有一行重复策略值（值只在 ## Policy 小节出现一次）
+        for key in state.POLICY_KEYS:
+            self.assertNotIn(str(policy.get(key)), section)
+
+    def test_build_handoff_conflicts_follow_role_paths(self):
+        # role_paths 缺省（None 与 {}）：conflicts 与今天完全同一调用
+        # （agents_dir=PLUGIN_AGENTS_DIR，其余路径走 role_conflicts 的
+        # 缺省解析）；给出 workspace_agents_dir 后按传入路径重观察：
+        # 工作区级 agent 文件钉了模型却无理由档 → 缺理由档说明只进入
+        # 传入路径时的 conflicts
+        ws_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, ws_dir, True)
+        (Path(ws_dir) / "glm-reviewer.md").write_text(
+            "---\nmodel: acme/reviewer-x\n---\nreviewer body\n",
+            encoding="utf-8")
+        # 先把环境变量钉成空串（role_conflicts 的缺省解析读 env，
+        # 空串即「无」——start 侧仍回落 <repo>/.zcode/agents，与未设
+        # 等价），测试期间不受机器环境里可能存在的同名变量影响
+        env_off = mock.patch.dict(os.environ,
+                                  {cli.WORKSPACE_AGENTS_ENV: ""})
+        env_off.start()
+        self.addCleanup(env_off.stop)
+        with mock.patch.dict(os.environ,
+                             {cli.WORKSPACE_AGENTS_ENV: ws_dir}):
+            self.start_task("t-rolepaths")
+        st = state.load_state(self.repo, "t-rolepaths")
+        self.assertEqual(st["roles"]["sources"]["reviewer"],
+                         "workspace_agent")
+        from runtime import delivery, roles
+        repository = st["repository"]
+        observed = delivery.observe(repository["root"],
+                                    base_head=repository["start_head"])
+        base = handoff.build_handoff(st, observed, None, [])
+        empty = handoff.build_handoff(st, observed, None, [], role_paths={})
+        direct = roles.role_conflicts(st["roles"],
+                                      agents_dir=handoff.PLUGIN_AGENTS_DIR)
+        self.assertEqual(base["conflicts"], direct)
+        self.assertEqual(empty["conflicts"], direct)
+        self.assertFalse(any("without a reasoning level" in note
+                             for note in base["conflicts"]))
+        with_paths = handoff.build_handoff(
+            st, observed, None, [],
+            role_paths={"workspace_agents_dir": ws_dir})
+        notes = [note for note in with_paths["conflicts"]
+                 if "without a reasoning level" in note]
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(notes[0].startswith("role reviewer:"), notes)
+
+    def test_build_handoff_role_paths_may_carry_agents_dir(self):
+        # 修复面：role_paths 携带 agents_dir 不再 TypeError。前提手工
+        # 植入（reviewer 来源 frontmatter、生效 acme/reviewer-x）；
+        # 临时 agents 目录放一份钉了无理由档模型的 glm-reviewer.md
+        tmp_agents = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp_agents, True)
+        (Path(tmp_agents) / "glm-reviewer.md").write_text(
+            "---\nmodel: acme/reviewer-x\n---\nreviewer body\n",
+            encoding="utf-8")
+        # ZCODE_WORKSPACE_AGENTS 钉空串（＝缺省目录解析，测试不依赖
+        # 机器环境；与 test_build_handoff_conflicts_follow_role_paths
+        # 同一套隔离）；宿主状态文件已由夹具钉进不存在的临时路径
+        env_off = mock.patch.dict(os.environ,
+                                  {cli.WORKSPACE_AGENTS_ENV: ""})
+        env_off.start()
+        self.addCleanup(env_off.stop)
+        self.start_task("t-agentsdir")
+        st = state.load_state(self.repo, "t-agentsdir")
+        st["roles"]["sources"]["reviewer"] = "frontmatter"
+        st["roles"]["effective"]["reviewer"] = "acme/reviewer-x"
+        from runtime import roles
+        base = handoff.build_handoff(st, {}, None, [])
+        empty = handoff.build_handoff(st, {}, None, [], role_paths={})
+        direct = roles.role_conflicts(st["roles"],
+                                      agents_dir=handoff.PLUGIN_AGENTS_DIR)
+        self.assertEqual(base["conflicts"], direct)
+        self.assertEqual(empty["conflicts"], direct)
+        self.assertFalse(any("without a reasoning level" in note
+                             for note in base["conflicts"]))
+        # 单独传 agents_dir：按传入目录重观察，恰一条缺理由档说明
+        with_agents = handoff.build_handoff(
+            st, {}, None, [], role_paths={"agents_dir": tmp_agents})
+        notes = [note for note in with_agents["conflicts"]
+                 if "without a reasoning level" in note]
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(notes[0].startswith("role reviewer:"), notes)
+        # cli._role_conflict_paths 的三键整 dict（agents_dir 在内）不再
+        # TypeError：整 dict 交给 build_handoff，同样得到这条说明。
+        # _plugin_agents_dir 钉到同一临时目录——插件真实的 agents 目录
+        # 里的 glm-reviewer.md 不钉模型，说明只能来自临时目录的文件
+        with mock.patch.object(cli, "_plugin_agents_dir",
+                               return_value=tmp_agents):
+            all_paths = cli._role_conflict_paths(self.repo)
+        self.assertEqual(set(all_paths), {"agents_dir", "host_state_path",
+                                          "workspace_agents_dir"})
+        self.assertEqual(all_paths["agents_dir"], tmp_agents)
+        with_all = handoff.build_handoff(st, {}, None, [],
+                                         role_paths=all_paths)
+        notes_all = [note for note in with_all["conflicts"]
+                     if "without a reasoning level" in note]
+        self.assertEqual(len(notes_all), 1)
+        self.assertTrue(notes_all[0].startswith("role reviewer:"),
+                        notes_all)
+        # conflicts 之外，返回对象与不带 role_paths 时逐键相同
+        self.assertEqual(
+            {key: value for key, value in base.items()
+             if key != "conflicts"},
+            {key: value for key, value in with_agents.items()
+             if key != "conflicts"})
+
+
+class TestUsageAndSourceText(unittest.TestCase):
+    """L13 的静态面：CLI_USAGE 常量点名三种既有形态；runtime 源文件
+    的重复小节注释已删、错字已修（不涉及盘面，无需仓库夹具）。"""
+
+    def test_cli_usage_lists_the_three_forms(self):
+        # CLI_USAGE 点名三种已存在但没写的形态：reserve 的 --rejected、
+        # wake --pre-task 三形态、config 的 trust 子命令
+        self.assertIn(
+            "reserve <task_id> --batch <k>"
+            " [--release | --unknown | --rejected] [--repo <path>]",
+            messages.CLI_USAGE)
+        self.assertIn(
+            "  wake --pre-task [--carrier <id> | --armed <carrier_id>"
+            " --wake-at <iso>] [--repo <path>]",
+            messages.CLI_USAGE)
+        self.assertIn(
+            "config <get|set|list|trust> [args] [--user] [--repo <path>]",
+            messages.CLI_USAGE)
+
+    def test_runtime_source_comments_are_clean(self):
+        runtime_dir = (Path(__file__).resolve().parents[1]
+                       / "plugins" / "glm-conductor" / "runtime")
+        messages_text = (runtime_dir / "messages.py").read_text(
+            encoding="utf-8")
+        handoff_text = (runtime_dir / "handoff.py").read_text(
+            encoding="utf-8")
+        # messages.py 的小节注释「状态迁移门」恰出现一次（重复行已删）
+        self.assertEqual(messages_text.count("# —— 状态迁移门 ——"), 1)
+        # handoff.py 无错字「兝」
+        self.assertNotIn("兝", handoff_text)
 
 
 if __name__ == "__main__":

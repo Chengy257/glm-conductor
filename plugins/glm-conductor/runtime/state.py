@@ -260,6 +260,16 @@ def normalize_task_id(raw: dict) -> str:
     return value
 
 
+def is_valid_task_id(task_id) -> bool:
+    """task_id 合法格式判定（M8 的 CLI 入口闸用）：恰为 _TASK_ID_RE
+    匹配的 str——字母数字开头，仅含字母数字与连字符；非 str → False。
+
+    start 仍经 validate_state 用同一模式二次把关；本函数只判格式，
+    不做任何盘面访问。"""
+    return isinstance(task_id, str) \
+        and _TASK_ID_RE.match(task_id) is not None
+
+
 def _ledger_is_pre_32(raw) -> bool:
     """盘上可解析 dict 是否为 pre-3.2 旧账本：schema 键缺失或不等于 3。
 
