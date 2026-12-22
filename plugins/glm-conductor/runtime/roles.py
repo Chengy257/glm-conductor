@@ -11,11 +11,12 @@
         host_state_path, workspace_agents_dir=None)：构造状态里冻结的
         roles 块。worker 恒为主会话显式传递的模型（主会话提交工作流时
         显式传 subagent_model）；scout / reviewer 的生效定义依次看三处
-        ——宿主 agent 状态文件覆盖 > 工作区级 <repo>/.zcode/agents/
-        <agent>.md > 插件 agent 文件 frontmatter > 跟随会话模型（观察
-        不到写 "unknown"）。宿主实测：工作区级文件同时存在时派发的裸
-        名解析到的是它（effective 按它填，来源记 "workspace_agent"），
-        宿主覆盖的优先级未证实——说明里注明。
+        ——工作区级 <repo>/.zcode/agents/<agent>.md > 宿主 agent 状态
+        文件里的模型覆盖 > 插件 agent 文件 frontmatter > 跟随会话模型
+        （观察不到写 "unknown"）。宿主实测：工作区级文件同时存在时派发
+        的裸名解析到的是它（effective 按它填，来源记 "workspace_agent"）；
+        工作区级文件与宿主覆盖并存时谁生效未证实——代码取工作区级文件，
+        说明清单里注明（role_conflicts）。
 
       - role_conflicts(roles)：对冻结的 roles 块派生英文说明清单。
         请求与生效的对比只读 roles 块本身；「缺理由档」与「工作区级
@@ -68,46 +69,72 @@ _HOST_KEY_PREFIX = "plugin:glm-conductor@glm-conductor:"
 # —— 只读观察源 ——
 
 def _read_text_lines(path):
-    """读文本按行返回；不可读（不存在 / OSError）→ None（按「没有」处理）。"""
+    """读文本按行返回；不可读（不存在 / OSError）→ None（按「没有」处理）。
+
+    encoding 用 utf-8-sig：开头的 UTF-8 BOM 剥掉（不带 BOM 的文件读进
+    来不变），frontmatter 的围栏行才能对上。"""
     try:
-        with open(str(path), "r", encoding="utf-8") as handle:
+        with open(str(path), "r", encoding="utf-8-sig") as handle:
             return handle.read().splitlines()
     except OSError:
         return None
 
 
+def _frontmatter_value(raw):
+    """frontmatter 一行的值 → 去掉行内注释与成对引号后的字符串。
+
+    成对引号包住的值取引号内部（引号后面的注释一并丢弃）；未加引号的值
+    从行首的 # 或空白后的 # 处截断；两侧空白剥掉。只做行切分，不是 YAML。
+    """
+    value = raw.strip()
+    if value[:1] in ("\"", "'"):
+        close = value.find(value[0], 1)
+        if close >= 1:
+            return value[1:close]
+    cut = len(value)
+    for index, char in enumerate(value):
+        if char == "#" and (index == 0 or value[index - 1].isspace()):
+            cut = index
+            break
+    return value[:cut].strip()
+
+
 def _parse_frontmatter(path):
     """解析 Markdown 文件开头两个 ``---`` 行之间的 ``key: value`` 行。
 
-    只做普通行切分（不引入 YAML 库）：第一个非空行必须是 ``---``；
-    到下一个 ``---`` 为止，每行按首个 ``:`` 切 key / value，两侧空白
-    与成对引号剥掉。文件不可读 → None（按「没有」处理）；开头不是
-    frontmatter 形状 → 空 dict。"""
+    只做普通行切分（不引入 YAML 库），容忍三种人手写形状：UTF-8 BOM
+    （_read_text_lines 用 utf-8-sig 剥掉）、开头若干空行（围栏取第一
+    个非空行，不是第 0 行）、值尾的行内注释（_frontmatter_value 截
+    断）。第一个非空行必须是 ``---``；到下一个 ``---`` 为止，每行按
+    首个 ``:`` 切 key / value。文件不可读 → None（按「没有」处理）；
+    开头不是 frontmatter 形状 → 空 dict。"""
     lines = _read_text_lines(path)
     if lines is None:
         return None
-    if not lines or lines[0].strip() != "---":
+    if not lines:
+        return {}
+    index = 0
+    while index < len(lines) and not lines[index].strip():
+        index += 1
+    if index >= len(lines) or lines[index].strip() != "---":
         return {}
     end = None
-    for index in range(1, len(lines)):
-        if lines[index].strip() == "---":
-            end = index
+    for scan in range(index + 1, len(lines)):
+        if lines[scan].strip() == "---":
+            end = scan
             break
     if end is None:
         return {}
     meta = {}
-    for line in lines[1:end]:
+    for line in lines[index + 1:end]:
         if not line.strip():
             continue
         key, sep, value = line.partition(":")
         if not sep:
             continue
         key = key.strip()
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
         if key:
-            meta[key] = value
+            meta[key] = _frontmatter_value(value)
     return meta
 
 

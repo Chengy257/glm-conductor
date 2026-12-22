@@ -8,12 +8,16 @@
     （自动续跑默认跳过 provider 高峰时段；六小时上限按
     到重置的距离判定，高峰推迟之后另设三十小时绝对上限）、生成后台
     睡眠命令与唤醒消息、按状态与续跑档位决策。供状态机与 CLI 的 wake 链路调用。本模块是纯函数模块：不读写磁盘，
-    不 import 运行时其它模块，仅 Python 3.7 标准库（datetime / math），零 I/O。
+    不 import 运行时其它模块，仅 Python 3.7 标准库（datetime / math / re），零 I/O。
     唤醒载体为宿主 Bash 的后台模式（sleep N; echo '<message>'）
     ——宿主一个会话至多允许一条定时任务链，链式再武装不可行。
+    唤醒行里的 cli_path / repo_root 路径若含安全字符集之外的字符
+    （空格、引号、$ …）则在唤醒行里包成单引号字面量——安全集内的
+    路径逐字输出，含空格的检出 / 缓存路径照样能被宿主 shell 读成一个词。
 """
 
 import math
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -244,15 +248,32 @@ def shell_single_quote(text) -> str:
     return "'" + text.replace("'", "'\"'\"'") + "'"
 
 
+# 一个路径不经引号就能被 POSIX shell 读成一个词时，所允许的全部字符。
+# 其余路径（空格、引号、$、括号、非 ASCII …）在唤醒消息里包成单引号字面量
+_UNQUOTED_WORD_RE = re.compile(r"\A[A-Za-z0-9_./:@%+=,-]+\Z")
+
+
+def shell_word(text) -> str:
+    """text 原样可被 shell 读成一个词 → 原样返回（字节不变）；否则 →
+    shell_single_quote(text)。"""
+    text = str(text)
+    if _UNQUOTED_WORD_RE.match(text):
+        return text
+    return shell_single_quote(text)
+
+
 def wake_message(task_id, repo_root, cli_path, carrier_id) -> str:
-    """唤醒消息：WAKE_MESSAGE_TEMPLATE.format(...)，四个占位符原样
-    填入。message 是 command 中 echo 的参数，也是宿主把后台睡眠输出
+    """唤醒消息：WAKE_MESSAGE_TEMPLATE.format(...)，cli_path /
+    repo_root 先经 shell_word——安全集内的路径逐字填入（消息与既有
+    输出字节一致），其余（含空格、引号 …）包成单引号字面量，宿主
+    shell 照样把它读成一个词；task_id 与 carrier_id 原样填入。
+    message 是 command 中 echo 的参数，也是宿主把后台睡眠输出
     带回主会话的那一行；carrier_id 由调用方（arm_instruction）mint
     并同时落盘 resume 块，两次规划必不相同。"""
     return WAKE_MESSAGE_TEMPLATE.format(
         task_id=task_id,
-        repo_root=repo_root,
-        cli_path=cli_path,
+        repo_root=shell_word(repo_root),
+        cli_path=shell_word(cli_path),
         carrier_id=carrier_id,
     )
 
@@ -266,8 +287,10 @@ def decide(status, resume_block) -> str:
          计时器到点不是续跑候选）；
       3. resume_block["mode"] != "auto"（resume_block 为 None 或非
          dict 时按 mode="manual"）→ ACTION_NOOP；
-      4. count（缺省 0）< max（缺省 0）→ ACTION_RESUME_CANDIDATE；
-      5. 否则（auto 且预算用完的活动任务）→ ACTION_BUDGET_EXHAUSTED
+      4. count 或 max 不是普通 int（bool 不算；手改或损坏的账本字段
+         不抛 TypeError）→ ACTION_NOOP；
+      5. count（缺省 0）< max（缺省 0）→ ACTION_RESUME_CANDIDATE；
+      6. 否则（auto 且预算用完的活动任务）→ ACTION_BUDGET_EXHAUSTED
          （进行中但预算用完 ≠ 已停下等用户——wake 链路据此把任务停
          泊进 waiting_user 并给出停计时器的 stop 指令）。
     """
@@ -284,25 +307,27 @@ def decide(status, resume_block) -> str:
         return ACTION_WAITING_USER
     if mode != "auto":
         return ACTION_NOOP
+    if not _is_plain_int(count) or not _is_plain_int(max_resumes):
+        return ACTION_NOOP
     if count < max_resumes:
         return ACTION_RESUME_CANDIDATE
     return ACTION_BUDGET_EXHAUSTED
 
 
 def plan_timer(now, reset_at, grace_minutes, peak=None) -> "tuple":
-    """arm_instruction 第 6-9 步的规划核心 → (planned, reason)。
+    """arm_instruction 第 8-11 步的规划核心 → (planned, reason)。
 
     可武装 → (plan_wake 的决策 dict, None)；否则 (None, 原因码)，
     原因码 ∈ {no_reset_at, peak_window_unresolved, reset_too_far}。
-    判定序与 arm_instruction 的第 6-9 步完全一致：
-      6. plan_wake(now, reset_at, grace_minutes, peak=peak) 为 None →
+    判定序与 arm_instruction 的第 8-11 步完全一致：
+      8. plan_wake(now, reset_at, grace_minutes, peak=peak) 为 None →
          no_reset_at；
-      7. planned 带 peak_unresolved 标记 → peak_window_unresolved；
-      8. reset_delay = planned.get("reset_delay_seconds",
+      9. planned 带 peak_unresolved 标记 → peak_window_unresolved；
+      10. reset_delay = planned.get("reset_delay_seconds",
          planned["delay_seconds"])；reset_delay > MAX_WAKE_DELAY_
          SECONDS → reset_too_far（六小时上限按「到重置的距离」判定，
          高峰推迟不计入）；
-      9. planned["delay_seconds"] > MAX_WAKE_DELAY_WITH_PEAK_SECONDS →
+      11. planned["delay_seconds"] > MAX_WAKE_DELAY_WITH_PEAK_SECONDS →
          同样 reset_too_far（推迟后的睡眠另设三十小时绝对上限）。
     """
     if not isinstance(now, datetime):
@@ -367,7 +392,9 @@ def pre_task_instruction(cli_path, repo_root, *, now, reset_at, grace_minutes,
       3. plan_timer(...) 给出原因码 → {"action": "none", "reason":
          <原因>}；
       4. 否则后台睡眠载体对象，message 用 PRE_TASK_WAKE_MESSAGE_
-         TEMPLATE 填 cli_path / 载体 id / repo_root——键形状与
+         TEMPLATE 填 cli_path / 载体 id / repo_root（两个路径先经
+         shell_word——安全集内逐字填入，其余单引号包字面量，与
+         wake_message 同一口径）——键形状与
          arm_instruction 的对象相同（含条件性 skipped_peak 键）。
     now、reset_at、grace_minutes 与 peak 的校验与 plan_wake 完全一致：
     非 datetime 的 now 或非法的 grace_minutes → ValueError（英文）。
@@ -388,7 +415,8 @@ def pre_task_instruction(cli_path, repo_root, *, now, reset_at, grace_minutes,
         return {"action": "none", "reason": reason}
     return _background_carrier(
         lambda carrier_id: PRE_TASK_WAKE_MESSAGE_TEMPLATE.format(
-            cli_path=cli_path, carrier_id=carrier_id, repo_root=repo_root),
+            cli_path=shell_word(cli_path), carrier_id=carrier_id,
+            repo_root=shell_word(repo_root)),
         planned)
 
 
@@ -416,18 +444,21 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root,
          器到点不是续跑候选——排在 manual 之前）；
       3. mode != "auto"（resume_block 为 None / 非 dict 时 mode 按
          "manual"）→ "manual"；
-      4. max <= 0 → "budget_zero"；
-      5. count >= max → "budget_exhausted"；
-      6. plan_wake(now, reset_at, grace_minutes, peak=peak) 为 None →
+      4. max 不是普通 int（bool 不算；手改或损坏的账本字段不抛
+         TypeError）→ "budget_zero"；
+      5. count 不是普通 int（同上）→ "budget_exhausted"；
+      6. max <= 0 → "budget_zero"；
+      7. count >= max → "budget_exhausted"；
+      8. plan_wake(now, reset_at, grace_minutes, peak=peak) 为 None →
          "no_reset_at"；
-      7. planned 带 peak_unresolved 标记（推迟循环耗尽后时刻仍落在
+      9. planned 带 peak_unresolved 标记（推迟循环耗尽后时刻仍落在
          某个高峰窗口内——窗口之间只隔一个宽限分钟数、或 peak_days
          覆盖全周的病态配置）→ "peak_window_unresolved"；
-      8. reset_delay = planned.get("reset_delay_seconds",
+      10. reset_delay = planned.get("reset_delay_seconds",
          planned["delay_seconds"])；reset_delay > MAX_WAKE_DELAY_
          SECONDS → "reset_too_far"（六小时上限按「到重置的距离」判
          定——高峰推迟不计入）；
-      9. planned["delay_seconds"] > MAX_WAKE_DELAY_WITH_PEAK_SECONDS
+      11. planned["delay_seconds"] > MAX_WAKE_DELAY_WITH_PEAK_SECONDS
          → 同样 "reset_too_far"（推迟后的睡眠另设三十小时绝对上限，
          只在病态的窗口配置下触发）。
     否则返回后台睡眠载体对象（action="background"）：
@@ -443,7 +474,7 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root,
       - 高峰跳过启用且唤醒被推迟时额外带 "skipped_peak": True；未
         推迟（或 peak 未启用）时不带这个键（现有输出形状不变）。
     goal 参数不再参与决策（后台睡眠载体没有提示词面），保留在签名中
-    以维持调用方兼容。第 6-9 步经 plan_timer 实现（与 pre_task_
+    以维持调用方兼容。第 8-11 步经 plan_timer 实现（与 pre_task_
     instruction 共用的规划核心），后台对象经 _background_carrier 构造
     （与 pre_task_instruction 共用的载体构造面）。
     """
@@ -460,6 +491,10 @@ def arm_instruction(task_id, goal, status, resume_block, repo_root,
         return {"action": "none", "reason": REASON_WAITING_USER}
     if mode != "auto":
         return {"action": "none", "reason": REASON_MANUAL}
+    if not _is_plain_int(max_resumes):
+        return {"action": "none", "reason": REASON_BUDGET_ZERO}
+    if not _is_plain_int(count):
+        return {"action": "none", "reason": REASON_BUDGET_EXHAUSTED}
     if max_resumes <= 0:
         return {"action": "none", "reason": REASON_BUDGET_ZERO}
     if count >= max_resumes:

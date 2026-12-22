@@ -8,16 +8,22 @@
 覆盖（v3.2 判定序逐分支，直接驱动 runtime.completion.evaluate，全部用
 tests.support_v32 + 真实临时仓库）：
     - 终态 → allow（零副作用，收尾幂等）；
-    - 查 1 两个分支：守卫被他人持有 → block {holder_task_id}；有活预约
-      批次而守卫缺失 → block {missing_writer_reservation, batches}；
+    - 查 1：守卫被他人持有 → block {holder_task_id}；
     - 查 2 三个分支：在途批次 → block {batches, run_ids}（理由给完整操
       作路径 TaskStop → result → finish cancel）；已预约未提交或提交未
       知 → block {batches}；平凡 → block {}；
-    - 查 3：有 run 无任何状态事实 → block("submit") {batches, run_ids,
+    - 查 3（missing writer reservation 分支，排序在 cancel 之后——M4）：
+      有活预约批次而守卫缺失 → block {missing_writer_reservation,
+      batches}；
+    - 查 4：有 run 无任何状态事实 → block("submit") {batches, run_ids,
       unknown_run}（理由给核实与登记路径，不重派）；
-    - 在途放行的 detail 形状：{in_flight, batches, run_ids, out_of_scope}；
-    - 查 4 两个分支：已预约未提交 → block {batches}（理由列 script 并给
-      launch / release 两条出路）；提交结果未知 → block {batches,
+    - 理由模板的 `result` 命令形状（M2）：点名 `result` 的理由模板都带
+      `--batch <k>`；渲染后的取消在途 / unknown run 理由逐字含
+      `result <task> --batch <k> --run <id> --state ...`；
+    - 在途放行（查 5a）的 detail 形状：{in_flight, batches, run_ids,
+      out_of_scope}；
+    - 查 5b 两个分支：已预约未提交 → block {batches}（理由列 script 并
+      给 launch / release 两条出路）；提交结果未知 → block {batches,
       unknown}（先核实再处置）；
     - 越界：untracked / 已提交的越界改动 → block ownership；启动时就存
       在的脏改动被豁免（pre_existing）；
@@ -270,7 +276,7 @@ class TestCancelBranch(CompletionCase):
         self.assertEqual(result["decision"], "allow")
 
 
-# —— 3. 无状态事实的 run ——
+# —— 4. 无状态事实的 run ——
 
 class TestUnknownRunBlock(CompletionCase):
 
@@ -302,7 +308,50 @@ class TestUnknownRunBlock(CompletionCase):
         self.assertEqual(self.load(self.tid)["status"], "active")
 
 
-# —— 4a. 在途放行 ——
+# —— 4b. 理由模板的 `result` 命令形状（M2：与 CLI 的 --batch 参数一致） ——
+
+class TestResultHintTemplates(unittest.TestCase):
+    """完成门理由模板里 `result` 命令提示的形状（M2）。
+
+    CLI 的 `result` 以 `--batch <k>` 取批号（cli._cmd_result 的
+    value_flags）；旧文案 `result <task> <k> --run <id> --state ...` 把
+    批号当位置参数，照做会以退出码 2 被用法错误拒绝——提示必须写成
+    `result <task> --batch <k> --run <id> --state ...`。
+    """
+
+    def test_every_result_template_carries_batch_flag(self):
+        """模块里所有点名 `result` 命令的理由模板都带 `--batch <k>`。"""
+        templates = [
+            (name, getattr(completion, name))
+            for name in dir(completion)
+            if name.isupper() and isinstance(getattr(completion, name), str)
+            and "`result " in getattr(completion, name)]
+        self.assertEqual(
+            sorted(name for name, _ in templates),
+            ["CANCEL_IN_FLIGHT_REASON_TEMPLATE",
+             "UNKNOWN_RUN_REASON_TEMPLATE"])
+        for name, text in templates:
+            with self.subTest(template=name):
+                self.assertIn(
+                    "`result %s --batch <k> --run <id> --state", text)
+
+    def test_rendered_cancel_in_flight_hint_uses_batch_flag(self):
+        """渲染后的取消在途理由给出 CLI 接受的 result 命令形状。"""
+        reason = completion.CANCEL_IN_FLIGHT_REASON_TEMPLATE % (
+            "task-x", 1, "run-9", "task-x", "task-x")
+        self.assertIn(
+            "`result task-x --batch <k> --run <id> --state stopped",
+            reason)
+
+    def test_rendered_unknown_run_hint_uses_batch_flag(self):
+        """渲染后的 unknown run 理由给出 CLI 接受的 result 命令形状。"""
+        reason = completion.UNKNOWN_RUN_REASON_TEMPLATE % (
+            "task-x", 1, "run-9", "task-x")
+        self.assertIn(
+            "`result task-x --batch <k> --run <id> --state <s>", reason)
+
+
+# —— 5a. 在途放行 ——
 
 class TestInFlightPass(CompletionCase):
 
@@ -333,7 +382,7 @@ class TestInFlightPass(CompletionCase):
         self.assertEqual(self.load(self.tid)["status"], "active")
 
 
-# —— 4a-continuity. 放行前的延续性 hold（continuity） ——
+# —— 5a-continuity. 放行前的延续性 hold（continuity） ——
 
 def _iso_ahead(seconds):
     """当前 UTC 时刻偏移 seconds 秒的 ISO8601 串（毫秒精度 Z 形态）。"""
@@ -658,7 +707,7 @@ class TestContinuityVocabulary(unittest.TestCase):
         self.assertEqual(completion.COMPLETION_CHECKS[-1], "continuity")
 
 
-# —— 4b. submit ——
+# —— 5b. submit ——
 
 class TestSubmitBranch(CompletionCase):
 
@@ -693,7 +742,7 @@ class TestSubmitBranch(CompletionCase):
         self.assertIn("ListWorkflowRuns", result["reason"])
         self.assertIn("redispatch", result["reason"])
 
-# —— 5. ownership ——
+# —— 6. ownership ——
 
 class TestOwnershipCheck(CompletionCase):
 
@@ -746,7 +795,7 @@ class TestOwnershipCheck(CompletionCase):
         self.assertIn("rogue.txt", result["detail"]["out_of_scope"])
 
 
-# —— 6. 无 run 拦截 ——
+# —— 7. 无 run 拦截 ——
 
 class TestNoRunBlock(CompletionCase):
 
@@ -764,7 +813,7 @@ class TestNoRunBlock(CompletionCase):
         self.assertIn("launch", result["reason"])
 
 
-# —— 7. validation ——
+# —— 8. validation ——
 
 class TestValidationBranch(CompletionCase):
 
@@ -836,7 +885,7 @@ class TestValidationBranch(CompletionCase):
         self.assertEqual(result["detail"], {"stale": True})
         self.assertIn("validate %s passed" % self.tid, result["reason"])
 
-# —— 8. review ——
+# —— 9. review ——
 
 class TestReviewBranch(CompletionCase):
 
@@ -946,7 +995,7 @@ class TestReviewBranch(CompletionCase):
             result["detail"], {"verdict": "ship", "stale": True})
         self.assertIn("stale", result["reason"])
 
-# —— 9. 全过 → allow（就地完成） ——
+# —— 10. 全过 → allow（就地完成） ——
 
 class TestAllowBranch(CompletionCase):
 

@@ -10,7 +10,9 @@
 失、越界、验收过期、终审各分支、双仓库根）：
     - evaluate_completion 各失败分支出对应理由（恰好一条英文、可操
       作）：writer_guard（他人持有 → 点名持有者 task_id；活预约批次 +
-      守卫缺失 → missing writer reservation 拦截）、cancel / submit、
+      守卫缺失 → missing writer reservation 拦截，且该分支排序在 cancel
+      之后——M4：取消未确认 + 活预约 + 无持有者 → cancel 理由，守卫
+      冲突仍是第一查）、cancel / submit、
       ownership（越界路径逐条列出 + blocks 节点 id）、无 run 拦截、
       validation（缺失 / failed / 未覆盖新批次 / 交付变后过期）、终审
       （final_review=True 无 ship / fix-first / rethink 各用专模板 /
@@ -169,6 +171,36 @@ class TestGuardCheck(CompletionGuardCase):
         self.assertEqual(
             writer_guard.inspect(self.bound_root(self.tid))["task_id"],
             "other-task")
+        support.release_guard(self.bound_root(self.tid), "other-task")
+
+    def test_cancel_pending_beats_missing_reservation(self):
+        """取消未确认 + 活预约批次 + 守卫缺失 → cancel 分支先于 missing
+        writer reservation 分支（M4：取消中的任务不被告知重新拿预约）。"""
+        self.make_task(final_review=False)
+        number = support.compile_batch(self.repo, self.tid, [self.node()])
+        support.reserve(self.repo, self.tid, number)
+        support.release_guard(self.bound_root(self.tid), self.tid)
+        support.request_cancel(self.repo, self.tid)
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "cancel")
+        self.assertEqual(result["detail"], {"batches": [number]})
+        self.assertIn("finish %s cancel" % self.tid, result["reason"])
+        self.assertNotIn("missing writer reservation", result["reason"])
+
+    def test_guard_conflict_precedes_cancel_and_missing_reservation(self):
+        """持有者是别的任务 → 仍是第一查：即使取消未确认且守卫缺失。"""
+        self.make_task(final_review=False)
+        number = support.compile_batch(self.repo, self.tid, [self.node()])
+        support.reserve(self.repo, self.tid, number)
+        support.release_guard(self.bound_root(self.tid), self.tid)
+        support.acquire_guard(self.bound_root(self.tid), "other-task")
+        support.request_cancel(self.repo, self.tid)
+        result = self.evaluate()
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(result["check"], "writer_guard")
+        self.assertEqual(result["detail"], {"holder_task_id": "other-task"})
+        self.assertIn("other-task", result["reason"])
         support.release_guard(self.bound_root(self.tid), "other-task")
 
     def test_self_held_reservation_passes_check1(self):

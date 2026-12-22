@@ -12,7 +12,11 @@
     说明；worker 永不冲突；
   - --model → 来源 task；
   - 宿主状态文件缺失 / 损坏、工作区级目录不存在 / 不可读 → 按「没有」
-    处理（不猜测）。
+    处理（不猜测）；
+  - frontmatter 形状容忍（L8）：UTF-8 BOM 与纯 utf-8 同解析、前导
+    空行跳过、第一个非空行不是围栏 → {}、行内注释剥掉（引号内外）；
+    插件自带 agents/*.md 的 model / thoughtLevel 与手写期望一致；
+    模块 docstring 的观察链与代码同序（工作区级先于宿主，并存未证实）。
 
 夹具全部落临时目录（宿主状态文件路径与工作区级目录显式传参，绝不读
 真实宿主状态、绝不写 ~/.zcode）；仅 Python 3.7 标准库。
@@ -243,6 +247,82 @@ class TestResolveRoles(RolesCase):
             host_state_path=str(self.host_state_path),
             workspace_agents_dir=str(blocker))
         self.assertEqual(block["effective"]["scout"], "unknown")
+
+
+class TestFrontmatterParsing(RolesCase):
+    """L8：人手写的 frontmatter 形状（BOM / 前导空行 / 行内注释）仍解析。"""
+
+    def test_workspace_agent_file_with_utf8_bom_parses_like_plain_utf8(self):
+        # utf-8-sig 写入（带 BOM）的文件与纯 utf-8 同解析；resolve_roles
+        # 仍把它记为 workspace_agent 来源
+        content = AGENT_MD % ("conductor-scout",
+                              'model: "account:team-w/model-w"\n',
+                              "thoughtLevel: high\n")
+        self.workspace_dir.mkdir(parents=True, exist_ok=True)
+        bom_path = self.workspace_dir / "conductor-scout.md"
+        bom_path.write_text(content, encoding="utf-8-sig")
+        plain_path = self.home / "conductor-scout-plain.md"
+        plain_path.write_text(content, encoding="utf-8")
+        self.assertEqual(roles._parse_frontmatter(bom_path),
+                         roles._parse_frontmatter(plain_path))
+        block = self.resolve()
+        self.assertEqual(block["effective"]["scout"], "account:team-w/model-w")
+        self.assertEqual(block["sources"]["scout"], "workspace_agent")
+
+    def test_leading_blank_lines_before_fence_are_skipped(self):
+        # 围栏取第一个非空行（不是第 0 行）：开头两个空行不再隐藏块
+        path = self.home / "blank-lead.md"
+        path.write_text("\n\n---\nname: x\nmodel: a/b\n---\n", encoding="utf-8")
+        self.assertEqual(roles._parse_frontmatter(path),
+                         {"name": "x", "model": "a/b"})
+        # 不可读文件 → None（按「没有」处理）
+        self.assertIsNone(roles._parse_frontmatter(self.home / "no-such.md"))
+
+    def test_first_non_blank_line_not_a_fence_yields_empty_dict(self):
+        # 第一个非空行是正文 → {}（第三行的 --- 不救场）
+        path = self.home / "no-block.md"
+        path.write_text("\ntext line\n---\nmodel: a/b\n---\n", encoding="utf-8")
+        self.assertEqual(roles._parse_frontmatter(path), {})
+
+    def test_value_drops_inline_comment_and_paired_quotes(self):
+        # 行内注释剥掉（引号内外都截）；a#b 的 # 前无空白 → 整体保留
+        cases = [
+            ("model: a/b$max  # fast", "model", "a/b$max"),
+            ('model: "a/b$max" # fast', "model", "a/b$max"),
+            ("model: 'a/b$max'", "model", "a/b$max"),
+            ("model: a/b$max", "model", "a/b$max"),
+            ("thoughtLevel: low # note", "thoughtLevel", "low"),
+            ("model: a#b", "model", "a#b"),
+        ]
+        for line, key, expected in cases:
+            path = self.home / "value-shape.md"
+            path.write_text("---\n%s\n---\n" % line, encoding="utf-8")
+            self.assertEqual(roles._parse_frontmatter(path), {key: expected},
+                             msg=line)
+
+    def test_plugin_agent_files_parse_to_hand_written_expectation(self):
+        # 插件自带 agents/*.md 的 model / thoughtLevel 与手写期望一致
+        # （L8 的改动不得改变它们的解析结果）
+        agents_dir = (Path(roles.__file__).resolve().parents[1] / "agents")
+        scout = roles._parse_frontmatter(
+            agents_dir / "conductor-scout.md")
+        self.assertEqual(
+            scout.get("model"),
+            "account:bigmodel-individual-coding-plan/GLM-5.3-Flash")
+        self.assertEqual(scout.get("thoughtLevel"), "high")
+        reviewer = roles._parse_frontmatter(agents_dir / "glm-reviewer.md")
+        self.assertIsNone(reviewer.get("model"))
+        self.assertEqual(reviewer.get("thoughtLevel"), "max")
+
+    def test_module_docstring_orders_workspace_before_host(self):
+        # L8：模块 docstring 的观察链与代码同序——工作区级文件先于宿主
+        # 覆盖，并存时谁生效标注未证实（对 roles.__doc__ 断言，防止
+        # 注释漂移回去）
+        doc = roles.__doc__.replace("\n", "").replace(" ", "")
+        start = doc.index("依次看三处")
+        self.assertLess(doc.index("工作区级", start),
+                        doc.index("宿主", start))
+        self.assertIn("并存时谁生效未证实", doc)
 
 
 class TestRoleConflicts(RolesCase):

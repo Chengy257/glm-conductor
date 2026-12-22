@@ -14,10 +14,7 @@
       0. 任务缺失（无 state.json）→ ValueError（load_state 不静默）；
          status ∈ TERMINAL_STATUSES → allow（已结束，什么都不做）。
       1. writer_guard：生效仓库根上 writer_guard.inspect——持有者是别的
-         task_id → block {holder_task_id}；没有持有者且任务仍持有活预约
-         批次（task.live_reservation_batches 非空）→ block {missing_
-         writer_reservation, batches}（任务仍持有预约才能完成，先核实并
-         恢复预约）。
+         task_id → block {holder_task_id}。
       观测（整个判定只做这一次）：observed = delivery.observe(root,
       base_head=repository.start_head)；report = ownership.scope_report
       (observed["facts"], task.ownership_scopes(st),
@@ -26,11 +23,16 @@
       2. cancel：cancel 块非空且 confirmed_at 为 None → 在途批次非空 →
          block {batches, run_ids}；有已预约未提交或 submit == unknown 的
          批次 → block {batches}；否则 → block {}。
-      3. submit（无状态事实）：有 run 的 state == "unknown" → block
+      3. writer_guard（missing writer reservation 分支，排序在 cancel
+         之后——取消中的任务不被告知重新拿预约）：没有持有者且任务仍
+         持有活预约批次（task.live_reservation_batches 非空）→ block
+         {missing_writer_reservation, batches}（任务仍持有预约才能完成，
+         先核实并恢复预约）。
+      4. submit（无状态事实）：有 run 的 state == "unknown" → block
          {batches, run_ids, unknown_run: true}（没有证据不得推定为成功 /
          终结）。
-      4. 在途放行（不是一查，不进 COMPLETION_CHECKS）：先问延续性
-         （_continuity，本块新增）：自动续跑任务有活干而计时器没武装
+      5. 在途放行（不是一查，不进 COMPLETION_CHECKS）：先问延续性
+         （_continuity）：自动续跑任务有活干而计时器没武装
          好（unarmed / expired / 载体进程不在）→ block continuity
          （hold；detail 恰 {timer, carrier_id, reason} 三键）；评估不
          出（配置坏 / 文件读不出）→ 绝不拦。task.in_flight_batches 非
@@ -38,24 +40,24 @@
          out_of_scope（可能为空的越界路径清单），自动续跑任务再带
          continuity 键（{state, reason, liveness}；手动档 off / 终态
          not_applicable 不带），提示归调用外壳。
-      4. submit：已预约未提交的批次 → block {batches}；submit == "unknown"
+      5. submit：已预约未提交的批次 → block {batches}；submit == "unknown"
          的批次 → block {batches, unknown: true}（先核实再处置，不重派）。
-      5. ownership：scope_report 的 out_of_scope 桶非空 → block
+      6. ownership：scope_report 的 out_of_scope 桶非空 → block
          {out_of_scope, block_ids}。
-      6. 无 run 拦截：没有任何带 run 的批次 → block（check 恒为
+      7. 无 run 拦截：没有任何带 run 的批次 → block（check 恒为
          "validation"，detail 为 {"no_run": true}）——实施必须交给工作流
          （compile → reserve → 提交 → launch），「主会话不实施」由这一
          步获得机械保证。
-      7. validation：无记录或 status != "passed" → block {status}；有带
+      8. validation：无记录或 status != "passed" → block {status}；有带
          run 的批次号不在 validation.batches 里 → block {uncovered_
          batches}；delivery.compare(observed, validation.delivery) 为假
          → block {stale: true}。
-      8. review（policy.final_review 为真时）：无记录 → block（点名缺
+      9. review（policy.final_review 为真时）：无记录 → block（点名缺
          失）；pending 且 dispatch.state == "interrupted" → block
          {pending_interrupted: true}——重录 `review <task> <reviewer>
          pending --dispatch <agent id>` 把中断的终审放回在途（终审在
          途时回合可结束）；pending → 交付一致 → 先问延续性
-         （同第 4 步的 hold，block continuity 可拦）→ pass 放行等结果
+         （同第 5 步的 hold，block continuity 可拦）→ pass 放行等结果
          （detail {review_pending, reviewer}，自动续跑任务再带
          continuity 键），不一致 → block {verdict, stale: true}；
          fix-first / rethink → block（各自专模板）；ship 且交付一致 →
@@ -118,7 +120,7 @@ GUARD_REASON_TEMPLATE = (
     "If the holding task has already ended, the next reserve for "
     "this repository clears its leftover record automatically.")
 
-# 查 1 失败理由：任务仍持有活预约批次而守卫预约缺失（missing writer
+# 查 3 失败理由：任务仍持有活预约批次而守卫预约缺失（missing writer
 # reservation——任务仍持有预约才能完成；先核实并恢复预约）
 RESERVATION_MISSING_REASON_TEMPLATE = (
     "Completion blocked: task %s still holds live batch reservations "
@@ -140,8 +142,9 @@ CANCEL_IN_FLIGHT_REASON_TEMPLATE = (
     "- Batches in flight: %s\n"
     "- Runs in flight: %s\n"
     "Stop the runs on the host side (TaskStop), then register the "
-    "terminal fact per batch: `result %s <k> --run <id> --state "
-    "stopped --stop-reason model --source host_observed`; once no "
+    "terminal fact per batch: `result %s --batch <k> --run <id> "
+    "--state stopped --stop-reason model --source host_observed`; "
+    "once no "
     "batch is in flight, run `finish %s cancel`.")
 
 # 查 2 失败理由：取消请求已登记未确认，且有已预约未提交或提交结果未
@@ -166,7 +169,7 @@ CANCEL_REASON_TEMPLATE = (
     "Run `finish %s cancel` to confirm the cancellation and release "
     "the writer guard.")
 
-# 查 3 失败理由：有 run 没有任何状态事实（state == "unknown"）——没有
+# 查 4 失败理由：有 run 没有任何状态事实（state == "unknown"）——没有
 # 证据不得推定为成功 / 终结；先核实再登记，不重派
 UNKNOWN_RUN_REASON_TEMPLATE = (
     "Completion blocked: task %s has bound runs with no state facts "
@@ -175,10 +178,11 @@ UNKNOWN_RUN_REASON_TEMPLATE = (
     "- Batches: %s\n"
     "- Runs: %s\n"
     "Verify each run with GetWorkflowRun / ListWorkflowRuns, then "
-    "register the fact per batch: `result %s <k> --run <id> --state "
-    "<s> --source host_observed`; do not redispatch the workflow.")
+    "register the fact per batch: `result %s --batch <k> --run <id> "
+    "--state <s> --source host_observed`; do not redispatch the "
+    "workflow.")
 
-# 查 4 失败理由：已预约未提交——提交脚本并 launch 绑定，或显式释放
+# 查 5 失败理由：已预约未提交——提交脚本并 launch 绑定，或显式释放
 SUBMIT_NOT_SUBMITTED_REASON_TEMPLATE = (
     "Completion blocked: task %s has reserved batches that were not "
     "submitted yet.\n"
@@ -187,7 +191,7 @@ SUBMIT_NOT_SUBMITTED_REASON_TEMPLATE = (
     "--batch <k>`), or release the reservation instead (`reserve %s "
     "--batch <k> --release`), then request completion again.")
 
-# 查 4 失败理由：提交结果未知——先用宿主查询核实，有 run 就绑定，确认
+# 查 5 失败理由：提交结果未知——先用宿主查询核实，有 run 就绑定，确认
 # 没有才释放，绝不重派
 SUBMIT_UNKNOWN_REASON_TEMPLATE = (
     "Completion blocked: task %s has batches whose submission outcome "
@@ -198,7 +202,7 @@ SUBMIT_UNKNOWN_REASON_TEMPLATE = (
     "reservation only after confirming no run exists (`reserve %s "
     "--batch <k> --release`); do not redispatch the workflow.")
 
-# 查 5 失败理由：ownership 越界（头行 / 逐路径行 / 未覆盖说明 / 处置脚注）
+# 查 6 失败理由：ownership 越界（头行 / 逐路径行 / 未覆盖说明 / 处置脚注）
 OWNERSHIP_REASON_HEADER_TEMPLATE = (
     "Completion blocked: the following actually changed paths are "
     "outside the ownership union of the task's blocks (task %s):")
@@ -225,14 +229,14 @@ NO_RUN_REASON_TEMPLATE = (
     "reports, record validation (`validate %s passed`) and request "
     "completion again.")
 
-# 查 7 失败理由：验收缺失 / 未通过（点名当前 validation.status）
+# 查 8 失败理由：验收缺失 / 未通过（点名当前 validation.status）
 VALIDATION_MISSING_REASON_TEMPLATE = (
     "Completion blocked: task %s has no passed validation record "
     "yet (validation.status=%r).\n"
     "Complete the implementation workflow, then record a passed "
     "result (`validate %s passed`), and request completion again.")
 
-# 查 7 失败理由：验收未通过且块结果里确有未成功块（逐块点名
+# 查 8 失败理由：验收未通过且块结果里确有未成功块（逐块点名
 # status / gate，理由模板补上对应的操作说明——修复工作流 → 重验收）
 VALIDATION_BLOCKS_NOT_PASSED_REASON_TEMPLATE = (
     "Completion blocked: task %s has no passed validation record "
@@ -243,7 +247,7 @@ VALIDATION_BLOCKS_NOT_PASSED_REASON_TEMPLATE = (
     "re-validate (`validate %s passed`) and request completion "
     "again.")
 
-# 查 7 失败理由：验收未覆盖新批次（点名批次）
+# 查 8 失败理由：验收未覆盖新批次（点名批次）
 VALIDATION_UNCOVERED_REASON_TEMPLATE = (
     "Completion blocked: the validation record does not cover every "
     "batch that has a bound run (task %s).\n"
@@ -251,14 +255,14 @@ VALIDATION_UNCOVERED_REASON_TEMPLATE = (
     "Re-record a passed validation (`validate %s passed`) covering "
     "these batches, and request completion again.")
 
-# 查 7 失败理由：验收后交付又变了（Git 交付身份清单相等口径）
+# 查 8 失败理由：验收后交付又变了（Git 交付身份清单相等口径）
 VALIDATION_STALE_REASON_TEMPLATE = (
     "Completion blocked: the validation record is stale — the "
     "delivery changed after validation (task %s).\n"
     "Re-record a passed validation (`validate %s passed`) and "
     "request completion again.")
 
-# 查 8 失败理由：终审未 ship——无记录与未知裁决用缺失模板；
+# 查 9 失败理由：终审未 ship——无记录与未知裁决用缺失模板；
 # fix-first / rethink 各用专模板（先修复 / 回分析，不在未修复代码上
 # 重派 glm-reviewer）；pending 被中断与过期走下面两个专模板
 REVIEW_MISSING_REASON_TEMPLATE = (
@@ -268,7 +272,7 @@ REVIEW_MISSING_REASON_TEMPLATE = (
     "the verdict (`review %s <reviewer> <verdict>`), then request "
     "completion.")
 
-# 查 8 失败理由：pending 被中断——先续接审查者或读其转录，找到裁决
+# 查 9 失败理由：pending 被中断——先续接审查者或读其转录，找到裁决
 # 就登记一次，确无裁决才重派；重录 `pending --dispatch <agent id>`
 # 把中断的终审放回在途（终审在途时回合可结束）
 REVIEW_PENDING_INTERRUPTED_REASON_TEMPLATE = (
@@ -281,7 +285,7 @@ REVIEW_PENDING_INTERRUPTED_REASON_TEMPLATE = (
     "<reviewer> pending --dispatch <agent id>` - the turn may then end "
     "while it works.")
 
-# 查 8 失败理由：fix-first 专模板——先写修复块走新工作流、重新验收，
+# 查 9 失败理由：fix-first 专模板——先写修复块走新工作流、重新验收，
 # 再派新审查者（不在未修复代码上重派 glm-reviewer）
 FIX_FIRST_REASON_TEMPLATE = (
     "Completion blocked: the final review returned fix-first for "
@@ -290,14 +294,14 @@ FIX_FIRST_REASON_TEMPLATE = (
     "again, then dispatch a new glm-reviewer and record its verdict "
     "(`review %s <reviewer> <verdict>`).")
 
-# 查 8 失败理由：rethink 专模板——回分析面重写块规格，再验收评审
+# 查 9 失败理由：rethink 专模板——回分析面重写块规格，再验收评审
 RETHINK_REASON_TEMPLATE = (
     "Completion blocked: the final review returned rethink for "
     "task %s.\n"
     "Go back to analysis, write new block specs, hand them to a "
     "workflow, then accept and review again.")
 
-# 查 8 失败理由：评审后交付又变了（重新验收、重新终审；pending 与
+# 查 9 失败理由：评审后交付又变了（重新验收、重新终审；pending 与
 # ship 共用同一模板）
 REVIEW_STALE_REASON_TEMPLATE = (
     "Completion blocked: the review record is stale — the delivery "
@@ -392,7 +396,7 @@ def _guard_reason(task_id, holder) -> str:
 
 
 def _reservation_missing_reason(task_id, batch_numbers) -> str:
-    """查 1 失败理由（守卫预约缺失）：点名批次号；先核实并恢复预约。"""
+    """查 3 失败理由（守卫预约缺失）：点名批次号；先核实并恢复预约。"""
     return RESERVATION_MISSING_REASON_TEMPLATE % (
         task_id, ", ".join(str(n) for n in batch_numbers),
         task_id, task_id)
@@ -421,7 +425,7 @@ def _cancel_reason(task_id) -> str:
 
 
 def _unknown_run_reason(task_id, batch_numbers, run_ids) -> str:
-    """查 3 失败理由：先核实再登记事实，不重派。"""
+    """查 4 失败理由：先核实再登记事实，不重派。"""
     return UNKNOWN_RUN_REASON_TEMPLATE % (
         task_id, ", ".join(str(n) for n in batch_numbers),
         ", ".join(str(run_id) for run_id in run_ids),
@@ -429,7 +433,7 @@ def _unknown_run_reason(task_id, batch_numbers, run_ids) -> str:
 
 
 def _submit_not_submitted_reason(task_id, reserved_pairs) -> str:
-    """查 4 失败理由（已预约未提交）：逐批列 script，给 launch / release
+    """查 5 失败理由（已预约未提交）：逐批列 script，给 launch / release
     两条出路。"""
     lines = []
     for number, script in reserved_pairs:
@@ -439,14 +443,14 @@ def _submit_not_submitted_reason(task_id, reserved_pairs) -> str:
 
 
 def _submit_unknown_reason(task_id, batch_numbers) -> str:
-    """查 4 失败理由（提交结果未知）：先核实再绑定 / 释放，不重派。"""
+    """查 5 失败理由（提交结果未知）：先核实再绑定 / 释放，不重派。"""
     return SUBMIT_UNKNOWN_REASON_TEMPLATE % (
         task_id, ", ".join(str(n) for n in batch_numbers),
         task_id, task_id)
 
 
 def _ownership_reason(task_id, out_of_scope, block_ids) -> str:
-    """查 5 失败理由：越界路径逐条列出，附参与比对的 blocks 节点 id。"""
+    """查 6 失败理由：越界路径逐条列出，附参与比对的 blocks 节点 id。"""
     lines = [OWNERSHIP_REASON_HEADER_TEMPLATE % task_id]
     for path in out_of_scope:
         lines.append(OWNERSHIP_REASON_PATH_LINE_TEMPLATE % path)
@@ -459,7 +463,7 @@ def _ownership_reason(task_id, out_of_scope, block_ids) -> str:
 
 
 def _validation_missing_reason(task_id, status) -> str:
-    """查 7 失败理由（未通过分支）：点名当前 validation.status。"""
+    """查 8 失败理由（未通过分支）：点名当前 validation.status。"""
     return VALIDATION_MISSING_REASON_TEMPLATE % (task_id, status, task_id)
 
 
@@ -479,7 +483,7 @@ def _blocks_not_passed(results) -> "list[dict]":
 
 
 def _validation_blocks_reason(task_id, failing) -> str:
-    """查 7 失败理由（块未成功分支）：逐块点名 status / gate，理由给
+    """查 8 失败理由（块未成功分支）：逐块点名 status / gate，理由给
     修复工作流 → 重验收的操作路径。"""
     lines = [
         "- %s: status=%s gate=%s" % (item["id"], item["status"],
@@ -496,18 +500,18 @@ def _no_run_reason(task_id) -> str:
 
 
 def _validation_uncovered_reason(task_id, uncovered) -> str:
-    """查 7 失败理由（未覆盖分支）：点名未覆盖的批次。"""
+    """查 8 失败理由（未覆盖分支）：点名未覆盖的批次。"""
     return VALIDATION_UNCOVERED_REASON_TEMPLATE % (
         task_id, ", ".join(str(n) for n in uncovered), task_id)
 
 
 def _validation_stale_reason(task_id) -> str:
-    """查 7 失败理由（过期分支）：验收后交付又变了。"""
+    """查 8 失败理由（过期分支）：验收后交付又变了。"""
     return VALIDATION_STALE_REASON_TEMPLATE % (task_id, task_id)
 
 
 def _review_missing_reason(task_id, verdict) -> str:
-    """查 8 失败理由（无 ship 分支）：按裁决分叉——fix-first / rethink
+    """查 9 失败理由（无 ship 分支）：按裁决分叉——fix-first / rethink
     各用专模板；无记录与其它未知裁决保持缺失模板（点名当前 verdict）。"""
     if verdict == "fix-first":
         return FIX_FIRST_REASON_TEMPLATE % (task_id, task_id)
@@ -517,7 +521,7 @@ def _review_missing_reason(task_id, verdict) -> str:
 
 
 def _review_pending_interrupted_reason(task_id) -> str:
-    """查 8 失败理由（pending 被中断）：先续接 / 读转录，找到裁决就登
+    """查 9 失败理由（pending 被中断）：先续接 / 读转录，找到裁决就登
     记一次，确无裁决才重派；重录 `pending --dispatch <agent id>` 把
     中断的终审放回在途（终审在途时回合可结束）。"""
     return REVIEW_PENDING_INTERRUPTED_REASON_TEMPLATE % (
@@ -525,7 +529,7 @@ def _review_pending_interrupted_reason(task_id) -> str:
 
 
 def _review_stale_reason(task_id) -> str:
-    """查 8 失败理由（过期分支）：评审后交付又变了（重新验收、重新终审）。"""
+    """查 9 失败理由（过期分支）：评审后交付又变了（重新验收、重新终审）。"""
     return REVIEW_STALE_REASON_TEMPLATE % (task_id, task_id, task_id)
 
 
@@ -627,7 +631,7 @@ def evaluate(repo_root, task_id) -> dict:
     六查全过 → runtime.task.complete 后返回 allow——这是本函数唯一的写
     操作；在途放行返回 pass 且 detail 恒为 {"in_flight": True,
     "batches": [...], "run_ids": [...], "out_of_scope": [...]}（自动续
-    跑任务再带 continuity 键）；终审进行中（查 8 的 pending 分支）返
+    跑任务再带 continuity 键）；终审进行中（查 9 的 pending 分支）返
     回 pass 且 detail 为 {"review_pending": True, "reviewer": ...}（自
     动续跑任务同样再带 continuity 键）；任何一查失败 → 返回 block（不
     落盘、不改状态、不动守卫）。
@@ -648,21 +652,15 @@ def evaluate(repo_root, task_id) -> dict:
     start_head = repository.get("start_head")
     batches = _batches_of(st)
 
-    # 1. writer_guard：持有者是别的任务 → 拦截；没有持有者且任务仍持有
-    #    活预约批次 → missing writer reservation 拦截（完成前必须仍持有
-    #    守卫；无预约记账放行）
+    # 1. writer_guard：持有者是别的任务 → 拦截（missing writer
+    #    reservation 分支排序在 cancel 之后，见第 3 步——取消中的任务
+    #    不被告知重新拿预约）
     holder = writer_guard.inspect(effective_root)
     if holder is not None and holder.get("task_id") != task_id:
         return _block(
             "writer_guard",
             {"holder_task_id": holder.get("task_id")},
             _guard_reason(task_id, holder))
-    live = task.live_reservation_batches(st)
-    if holder is None and live:
-        return _block(
-            "writer_guard",
-            {"missing_writer_reservation": True, "batches": _numbers(live)},
-            _reservation_missing_reason(task_id, _numbers(live)))
 
     # 观测（整个判定只做这一次）：交付观测 + 所有权三桶
     observed = delivery.observe(effective_root, base_head=start_head)
@@ -696,7 +694,17 @@ def evaluate(repo_root, task_id) -> dict:
                 _cancel_pending_submit_reason(task_id, pending))
         return _block("cancel", {}, _cancel_reason(task_id))
 
-    # 3. 无状态事实的 run（state == "unknown"）→ submit 查拦截
+    # 3. writer_guard（missing writer reservation 分支，排序在 cancel
+    #    之后）：没有持有者且任务仍持有活预约批次 → 拦截（完成前必须
+    #    仍持有守卫；无预约记账放行）
+    live = task.live_reservation_batches(st)
+    if holder is None and live:
+        return _block(
+            "writer_guard",
+            {"missing_writer_reservation": True, "batches": _numbers(live)},
+            _reservation_missing_reason(task_id, _numbers(live)))
+
+    # 4. 无状态事实的 run（state == "unknown"）→ submit 查拦截
     unknown_batches = [
         batch for batch in batches
         if _run_of(batch) is not None
@@ -709,11 +717,11 @@ def evaluate(repo_root, task_id) -> dict:
             _unknown_run_reason(task_id, _numbers(unknown_batches),
                                 _run_ids(unknown_batches)))
 
-    # 4a. 在途放行（不是一查）：running 的 run 在后台，放行等完成通知；
+    # 5a. 在途放行（不是一查）：running 的 run 在后台，放行等完成通知；
     #     放行前先问延续性（_continuity）：自动续跑任务有活干而计时器
     #     没武装好（unarmed / expired / 载体进程不在）→ continuity hold
     #     拦截；评估不出（配置坏 / 文件读不出）→ 绝不拦。unknown 已在
-    #     第 3 步接走，这里只剩 running
+    #     第 4 步接走，这里只剩 running
     in_flight = task.in_flight_batches(st)
     if in_flight:
         hold, verdict = _continuity(repo_root, st, task_id)
@@ -730,7 +738,7 @@ def evaluate(repo_root, task_id) -> dict:
             detail["continuity"] = continuity_detail
         return _pass(detail)
 
-    # 4b. submit：已预约未提交 / 提交结果未知
+    # 5b. submit：已预约未提交 / 提交结果未知
     not_submitted = [
         batch for batch in batches
         if batch.get("reservation") == "reserved"
@@ -750,7 +758,7 @@ def evaluate(repo_root, task_id) -> dict:
                        "unknown": True},
             _submit_unknown_reason(task_id, _numbers(unknown_submit)))
 
-    # 5. ownership：实际改动 ⊆ blocks ownership 并集（越界路径逐条点名）
+    # 6. ownership：实际改动 ⊆ blocks ownership 并集（越界路径逐条点名）
     if report["out_of_scope"]:
         return _block(
             "ownership",
@@ -758,7 +766,7 @@ def evaluate(repo_root, task_id) -> dict:
              "block_ids": block_ids},
             _ownership_reason(task_id, report["out_of_scope"], block_ids))
 
-    # 6. 无 run 拦截（check 名复用 "validation"）：任务还没有任何实施
+    # 7. 无 run 拦截（check 名复用 "validation"）：任务还没有任何实施
     #    run——验收与终审都无从谈起，实施必须交给工作流（compile →
     #    reserve → 提交 → launch），「主会话不实施」由这一步机械保证
     run_batches = [batch for batch in batches if _run_of(batch) is not None]
@@ -766,10 +774,10 @@ def evaluate(repo_root, task_id) -> dict:
         return _block("validation", {"no_run": True},
                       _no_run_reason(task_id))
 
-    # 7. validation：通过、覆盖全批、交付未变
+    # 8. validation：通过、覆盖全批、交付未变
     validation = _section(st.get("validation"))
     if validation.get("status") != "passed":
-        # 块未成功分支（判定序不变：仍属同一查 7 的未通过拦截）：块
+        # 块未成功分支（判定序不变：仍属同一查 8 的未通过拦截）：块
         # 结果里确有未成功块时逐块点名并给修复操作说明
         failing = _blocks_not_passed(task.block_results(st))
         if failing:
@@ -800,7 +808,7 @@ def evaluate(repo_root, task_id) -> dict:
             "validation", {"stale": True},
             _validation_stale_reason(task_id))
 
-    # 8. review：final_review 为 False → 无独立终审义务，跳过本步
+    # 9. review：final_review 为 False → 无独立终审义务，跳过本步
     if _section(st.get("policy")).get("final_review"):
         review = st.get("review")
         if not isinstance(review, dict):
@@ -818,7 +826,7 @@ def evaluate(repo_root, task_id) -> dict:
             recorded_review = review.get("delivery")
             if isinstance(recorded_review, dict) \
                     and delivery.compare(observed, recorded_review):
-                # 放行前先问延续性（同第 4 步的 hold）：自动续跑任务
+                # 放行前先问延续性（同第 5 步的 hold）：自动续跑任务
                 # 有活干而计时器没武装好 → continuity hold 拦截
                 hold, verdict = _continuity(repo_root, st, task_id)
                 if hold is not None:

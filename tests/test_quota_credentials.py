@@ -4,7 +4,8 @@
 
 覆盖：
   - env 优先：GLM_CONDUCTOR_QUOTA_API_KEY 非空 str 命中 → ("env", 值)；
-    空串 / 非 str 按未设置处理，走回退路径；
+    空串 / 非 str / 含 \r、\n、\x00 控制字符的值按未设置处理（L3），
+    走回退路径；
   - ZCode provider 配置回退（tempdir JSON 三种命中形态）：
     标准结构命中 → ("zcode-provider", 值)；provider 键缺失 /
     apiKey 空串 → (None, None)；
@@ -33,6 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 
+from runtime.quota import credentials as credentials_module  # noqa: E402
 from runtime.quota.credentials import (CREDENTIAL_SOURCES, DEFAULT_CONFIG_PATH,
                                        ENV_VAR, PROVIDER_KEY,
                                        resolve_credential)
@@ -113,6 +115,39 @@ class EnvPriorityTest(TempDirFixture):
         self.assertEqual(
             resolve_credential(config_path, environ={ENV_VAR: "env-key"}),
             ("env", "env-key"))
+
+
+class EnvControlCharacterTest(TempDirFixture):
+    """L3：env 值含 \r / \n / \x00 按未设置处理，回落配置文件路径。"""
+
+    def test_env_with_control_characters_falls_back_to_config(self):
+        # 配置文件有干净 key：env 值带控制字符 → 不产生 env 凭证，
+        # 配置回退路径被读取并命中（与空串同一口径）
+        config_path = self.write_config(standard_payload())
+        cases = (
+            ("trailing-newline", FAKE_KEY + "\n"),
+            ("carriage-return", FAKE_KEY + "\r"),
+            ("nul", FAKE_KEY + "\x00"),
+            ("crlf", FAKE_KEY + "\r\n"),
+            ("newline-only", "\n"),
+        )
+        for label, bad_env in cases:
+            with self.subTest(case=label):
+                self.assertEqual(
+                    resolve_credential(config_path,
+                                       environ={ENV_VAR: bad_env}),
+                    ("zcode-provider", FAKE_KEY))
+
+    def test_is_nonempty_str_rejects_control_characters(self):
+        # 凭证层谓词直接锚定：含任一禁用字符 → False；干净值 → True
+        for label, value in (
+                ("trailing-newline", FAKE_KEY + "\n"),
+                ("carriage-return", FAKE_KEY + "\r"),
+                ("nul", FAKE_KEY + "\x00"),
+                ("crlf", FAKE_KEY + "\r\n")):
+            with self.subTest(case=label):
+                self.assertFalse(credentials_module._is_nonempty_str(value))
+        self.assertTrue(credentials_module._is_nonempty_str(FAKE_KEY))
 
 
 class ConfigFallbackTest(TempDirFixture):

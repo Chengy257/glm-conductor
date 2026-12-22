@@ -16,6 +16,12 @@ tempdir）。
   - 无凭证 → UNKNOWN 且 reset_at 为 None；
   - 网络异常不外泄消息（只取 kind 分类，绝不透传异常文本）；
   - 缓存损坏 JSON 视同无缓存；
+  - 凭据来源路由（M12）：zcode-provider 凭据只发给 bigmodel（zai
+    fake 的 fetch 零调用，family=bigmodel）；env 凭据保持 zai →
+    bigmodel 探测序；zcode-provider 凭据 + 探测名单全被过滤 →
+    stale 缓存 / UNKNOWN，绝不 fetch 被排除的 provider；
+  - 时钟回拨容差（M13）：来自未来的缓存 30 秒 → cache_fresh；
+    120 秒 → 重新抓取（provider 可用）或 stale 回退（provider 失败）；
   - family：provider 层取探测名，cache 层取缓存 provider 键，无数据
     → None；未知 provider 键 → None；
   - now 注入贯通：reset_at 的「未来」判定随注入 now 走；
@@ -35,7 +41,7 @@ import re
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -288,6 +294,120 @@ class IdentityBindingTest(WindowCase):
         self.assertIsNone(result["remaining_percent"])
         self.assertIsNone(result["reset_at"])
         self.assertIsNone(result["family"])
+
+
+class CredentialRoutingTest(WindowCase):
+    """凭据来源路由（M12）：zcode-provider 凭据只发给 bigmodel。
+
+    探测名单过滤只读 PROVIDER_NAMES_BY_CREDENTIAL_SOURCE；env / None
+    来源不过滤。过滤后无可用探测时降级链原样（stale 缓存 → UNKNOWN），
+    绝不换用被排除的 provider。
+    """
+
+    def _patch_source(self, source, key="k1"):
+        return mock.patch.object(resolver, "resolve_credential",
+                                 return_value=(source, key))
+
+    def test_zcode_provider_credential_goes_to_bigmodel_only(self):
+        # zcode-provider 凭据：zai fake 的 fetch 绝不被调用，
+        # bigmodel 探测成功 → family=bigmodel
+        zai = FakeProvider(GOOD_SNAPSHOT)
+        bigmodel = FakeProvider(GOOD_SNAPSHOT)
+        factory = fake_factory([("zai", zai), ("bigmodel", bigmodel)])
+        with self._patch_source("zcode-provider"), \
+                mock.patch.object(resolver, "_build_providers", factory):
+            result = self.resolve()
+        self.assertEqual(result["source"], "provider")
+        self.assertEqual(result["family"], "bigmodel")
+        self.assertEqual(zai.calls, [])          # 被来源过滤：zai 零探测
+        self.assertEqual(bigmodel.calls, [True])
+
+    def test_env_credential_keeps_zai_then_bigmodel_order(self):
+        # env 凭据不过滤：zai 先试、成功即用（与今天完全一致）
+        zai = FakeProvider(GOOD_SNAPSHOT)
+        bigmodel = FakeProvider(GOOD_SNAPSHOT)
+        factory = fake_factory([("zai", zai), ("bigmodel", bigmodel)])
+        with self._patch_source("env"), \
+                mock.patch.object(resolver, "_build_providers", factory):
+            result = self.resolve()
+        self.assertEqual(result["source"], "provider")
+        self.assertEqual(result["family"], "zai")
+        self.assertEqual(zai.calls, [True])
+        self.assertEqual(bigmodel.calls, [])  # zai 成功即用：bigmodel 零探测
+
+    def test_zcode_provider_credential_without_allowed_provider_degrades(self):
+        # zcode-provider 凭据 + 只装 zai fake：探测名单全被过滤：
+        # 过期缓存（同身份）→ cache_stale；无缓存 → UNKNOWN；全程零 fetch
+        self.write_cache("PRESSURE", fetched_at=OLD_MS_ISO, identity="k1")
+        zai = FakeProvider(GOOD_SNAPSHOT)
+        factory = fake_factory([("zai", zai)])
+        with self._patch_source("zcode-provider"), \
+                mock.patch.object(resolver, "_build_providers", factory):
+            result = self.resolve()
+        self.assertEqual(result["source"], "cache_stale")
+        self.assertEqual(result["status"], "PRESSURE")
+        self.assertEqual(result["family"], "zai")  # family 取缓存 provider 键
+        self.assertEqual(zai.calls, [])  # 被排除的 provider 绝不 fetch
+        self.assertEqual(factory.recorded, ["k1"])  # 构造发生（构造零网络）
+
+        # 无缓存：直落 UNKNOWN（绝不换用被排除的 provider）
+        os.remove(resolver._cache_path(self.root))
+        with self._patch_source("zcode-provider"), \
+                mock.patch.object(resolver, "_build_providers", factory):
+            result = self.resolve()
+        self.assertEqual(result["status"], "UNKNOWN")
+        self.assertEqual(result["source"], "none")
+        self.assertEqual(zai.calls, [])
+
+
+class FreshCacheSkewTest(WindowCase):
+    """时钟回拨容差（M13）：来自未来的缓存的负年龄容差。
+
+    缓存 fetched_at 在未来 CLOCK_SKEW_TOLERANCE_SECONDS（60 秒）内仍
+    视为新鲜（cache_fresh，零网络）；更远的未来视为过期——provider
+    可用则重新抓取（provider），失败则原样回退 stale 缓存（cache_stale）。
+    """
+
+    @staticmethod
+    def _ms_iso(moment):
+        """aware datetime → 缓存 fetched_at 同口径的毫秒 ISO 串。"""
+        return "%s.%03dZ" % (moment.strftime("%Y-%m-%dT%H:%M:%S"),
+                             moment.microsecond // 1000)
+
+    def test_cache_30s_in_future_is_fresh(self):
+        # 30 秒未来：负年龄在 60 秒容差内 → cache_fresh，零网络
+        self.write_cache("PRESSURE", fetched_at=self._ms_iso(
+            NOW + timedelta(seconds=30)))
+        factory = fake_factory([("zai", FakeProvider(GOOD_SNAPSHOT))])
+        with self.patch_credential(), \
+                mock.patch.object(resolver, "_build_providers", factory):
+            result = self.resolve()
+        self.assertEqual(result["source"], "cache_fresh")
+        self.assertEqual(result["status"], "PRESSURE")
+        self.assertEqual(factory.recorded, [])  # 零网络：工厂未被调用
+
+    def test_cache_120s_in_future_with_working_provider_refetches(self):
+        # 120 秒未来（超出容差）：provider 可用 → 重新抓取
+        self.write_cache("PRESSURE", fetched_at=self._ms_iso(
+            NOW + timedelta(seconds=120)))
+        factory = fake_factory([("zai", FakeProvider(GOOD_SNAPSHOT))])
+        with self.patch_credential(), \
+                mock.patch.object(resolver, "_build_providers", factory):
+            result = self.resolve()
+        self.assertEqual(result["source"], "provider")
+        self.assertEqual(result["status"], "AVAILABLE")  # GOOD_SNAPSHOT 评估
+        self.assertEqual(factory.recorded, ["test-key-value"])
+
+    def test_cache_120s_in_future_with_failing_provider_serves_stale(self):
+        # 120 秒未来（超出容差）：provider 失败 → 原样 stale 回退
+        self.write_cache("PRESSURE", fetched_at=self._ms_iso(
+            NOW + timedelta(seconds=120)))
+        factory = fake_factory([("zai", FakeProvider(Exception("boom")))])
+        with self.patch_credential(), \
+                mock.patch.object(resolver, "_build_providers", factory):
+            result = self.resolve()
+        self.assertEqual(result["source"], "cache_stale")
+        self.assertEqual(result["status"], "PRESSURE")  # 缓存值
 
 
 class DegradationTest(WindowCase):

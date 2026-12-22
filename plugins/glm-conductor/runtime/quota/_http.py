@@ -163,8 +163,9 @@ class HttpQuotaProvider(QuotaProvider):
     """Z.ai / BigModel 共享 HTTP quota 适配器基类。
 
     构造参数：
-      - api_key：非空 str，否则 ValueError；只存 self._api_key，
-        绝不进入日志 / 异常消息 / 文件；
+      - api_key：非空 str，否则 ValueError；含 \r / \n / \x00 任一
+        控制字符 → 构造期 QuotaProviderError(kind="auth")（消息不
+        回显值）；只存 self._api_key，绝不进入日志 / 异常消息 / 文件；
       - name：provider 标识（"zai" / "bigmodel"），host 默认经
         _PROVIDER_HOSTS 注册表解析；显式传 host 仅供测试构造
         非法 host 场景，同样受 allowlist 严格校验；
@@ -185,6 +186,12 @@ class HttpQuotaProvider(QuotaProvider):
         if not isinstance(api_key, str) or api_key == "":
             # 消息不回显任何值（防御：值本身可能近似凭证）
             raise ValueError("api_key must be a non-empty string")
+        if any(ch in api_key for ch in "\r\n\x00"):
+            # 含 \r / \n / \x00 的 key 进 http.client 会炸出裸
+            # ValueError（也可能携带 header 注入面）——构造期拒绝；
+            # 消息不回显任何值
+            raise QuotaProviderError(
+                "api_key contains a control character", "auth")
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
                 or timeout <= 0:
             raise ValueError("timeout must be a positive number (seconds)")
@@ -241,7 +248,10 @@ class HttpQuotaProvider(QuotaProvider):
         - force=True 或缓存过期 → 真实请求；
         - 任何失败都不写缓存、不清缓存；
         - 失败抛 QuotaProviderError（分类见模块 docstring），不返回
-          None、不抛裸异常。
+          None、不抛裸异常；
+        - 传输异常不挂链（raise ... from None）：the transport
+          exception is not chained to the QuotaProviderError——消息
+          已带异常类型名，原始异常文本可能携带 URL / 响应体。
         """
         if not force and self._cache is not None:
             elapsed = (datetime.now(timezone.utc)
@@ -260,13 +270,15 @@ class HttpQuotaProvider(QuotaProvider):
         except urllib.error.HTTPError as exc:
             # 非 2xx / 被禁重定向（默认传输路径）；401/403 → auth，
             # 3xx → network（重定向被禁），其余 → unavailable
-            raise self._status_error(exc.code) from exc
+            raise self._status_error(exc.code) from None
         except (urllib.error.URLError, socket.timeout, OSError,
                 http.client.HTTPException) as exc:
             # HTTPException（IncompleteRead / BadStatusLine 等响应层
             # 异常）与 URLError 家族同归 network——传输层任何分类内
-            # 异常都不得裸泄漏出 fetch（不返回 None、不抛裸异常）
-            raise self._network_error(type(exc).__name__) from exc
+            # 异常都不得裸泄漏出 fetch（不返回 None、不抛裸异常）；
+            # 传输异常不挂链（from None）：消息已带异常类型名，原始
+            # 异常文本可能携带 URL / 响应体
+            raise self._network_error(type(exc).__name__) from None
 
         if not 200 <= status < 300:
             # 注入 transport 返回非 2xx 状态（含 3xx 兜底）

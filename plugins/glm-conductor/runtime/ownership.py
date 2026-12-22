@@ -33,6 +33,13 @@
     声明」，绝不做目录展开或猜测式放宽；未命中即 out_of_scope，
     完成守卫据此拦截完成门。
 
+大小写口径（L11）：
+    Windows 的文件系统大小写不敏感，scope 模式在其上以
+    re.IGNORECASE 编译（_CASE_INSENSITIVE_FS），匹配大小写不敏感，
+    报告路径保持 git 给出的原样大小写。编译期重叠判定
+    scopes_overlap 恒大小写敏感；POSIX 检出 core.ignorecase=true
+    的情形不做探测（ownership 不运行 git）。
+
 编译期阶段规划：
     plan_stages() 把已校验静态节点（runtime.work_unit /
     runtime.dependency）规划为 ownership 两两不相交的并行阶段；
@@ -47,6 +54,7 @@
     runtime/state.py / runtime/journal.py。
 """
 
+import os
 import re
 
 from runtime import delivery
@@ -59,6 +67,7 @@ from runtime.delivery import (
     effective_git_timeout as effective_git_timeout,
     end_status_sharing as end_status_sharing,
     get_git_timeout as get_git_timeout,
+    is_conductor_internal as is_conductor_internal,
     set_git_deadline as set_git_deadline,
 )
 
@@ -75,6 +84,12 @@ class OwnershipError(Exception):
 
 # "**" 段的主体占位：零或多段（跨 "/" 的任意段序列，含空串）
 _GLOBSTAR = "[^/]*(?:/[^/]*)*"
+
+
+# L11：Windows 的文件系统大小写不敏感，scope 模式在其上按大小写不
+# 敏感匹配（re.IGNORECASE 编译）；其余平台恒大小写敏感。报告路径
+# 保持 git 给出的原样大小写，不改写。
+_CASE_INSENSITIVE_FS = (os.name == "nt")
 
 
 # —— 路径归一 ——
@@ -140,12 +155,21 @@ def compile_pattern(pattern) -> "re.Pattern":
            - 相邻双星（"**/**"）视为冗余合法——折叠为单个 "**"，允许。
 
     非字符串输入同样抛 OwnershipError（结构性错误）。
+
+    大小写（L11）：Windows 上（_CASE_INSENSITIVE_FS）两个 re.compile
+    都带 re.IGNORECASE——文件系统大小写不敏感，匹配随之不敏感；其余
+    平台不带任何 flag（恒大小写敏感）。报告路径保持 git 给出的原样
+    大小写，不改写；编译期重叠判定 scopes_overlap 恒大小写敏感，
+    POSIX 检出 core.ignorecase=true 的情形不做探测（ownership 不
+    运行 git）。
     """
     if not isinstance(pattern, str):
         raise OwnershipError(
             "ownership pattern must be a string, got %s"
             % type(pattern).__name__)
     normalized = normalize_path(pattern)
+    # L11：Windows 文件系统大小写不敏感 → 匹配随之大小写不敏感
+    flags = re.IGNORECASE if _CASE_INSENSITIVE_FS else 0
     segments = normalized.split("/")
     for seg in segments:
         if seg == "":
@@ -164,7 +188,7 @@ def compile_pattern(pattern) -> "re.Pattern":
     # 纯字面量模式（无 * 与 ?）：exact + 目录前缀双语义（规则 5）。
     # 含通配符的模式不走该分支，严格按声明形状匹配。
     if not any(ch in normalized for ch in "*?"):
-        return re.compile("^" + re.escape(normalized) + "(?:/.*)?$")
+        return re.compile("^" + re.escape(normalized) + "(?:/.*)?$", flags)
     parts = []
     for i, seg in enumerate(folded):
         if seg == "**":
@@ -183,7 +207,7 @@ def compile_pattern(pattern) -> "re.Pattern":
             if i > 0 and not (i == 1 and folded[0] == "**"):
                 parts.append("/")
             parts.append(_translate_segment(seg))
-    return re.compile("^" + "".join(parts) + "$")
+    return re.compile("^" + "".join(parts) + "$", flags)
 
 
 # —— 匹配 / 分桶 ——
@@ -280,8 +304,12 @@ def scope_report(facts, scopes, dirty_at_start):
     既有改动豁免：某路径当前的全部 index / worktree / untracked 层记
     录与 dirty_at_start 里该路径的记录完全相同（清单相等）、且该路径
     没有 committed 层记录 → pre_existing，不进另两桶；committed 层记
-    录永不豁免。其余路径（含 R / C 的 orig_path）被任一 ownership 模
-    式命中 → in_scope，否则 out_of_scope。
+    录永不豁免。其余路径（含 R / C 的 orig_path）在 `.glm-conductor/`
+    下的候选（路径自身或 rename 的 orig_path，重命名哪一侧都一样）
+    一概不进任何桶，一条事实的候选全部是内部路径时该事实不贡献任何
+    桶；其余候选被任一 ownership 模式命中 → in_scope，否则
+    out_of_scope（与 delivery.observe 的 facts 过滤共用
+    delivery.is_conductor_internal 这一条规则）。
     """
     dirty_by_path = {}
     for record in dirty_at_start:
@@ -293,6 +321,10 @@ def scope_report(facts, scopes, dirty_at_start):
     out_of_scope = set()
     pre_existing = set()
     for path, records in current_by_path.items():
+        if delivery.is_conductor_internal(path):
+            # 编排器自身账本：既非 in_scope / out_of_scope，也非
+            # pre_existing（哪怕与起始快照全等也不豁免进桶）
+            continue
         committed = [r for r in records if r["layer"] == "committed"]
         others = [r for r in records if r["layer"] != "committed"]
         if committed:
@@ -304,7 +336,8 @@ def scope_report(facts, scopes, dirty_at_start):
             continue
         candidates = set([path])
         for record in records:
-            if record["orig_path"]:
+            if record["orig_path"] and \
+                    not delivery.is_conductor_internal(record["orig_path"]):
                 candidates.add(record["orig_path"])
         for candidate in candidates:
             if match_path(candidate, scopes):

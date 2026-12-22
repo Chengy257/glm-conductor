@@ -65,6 +65,10 @@ _WEEKLY_NUMBER = 1
 # epoch 毫秒起点（UTC）
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
+# epoch 毫秒可信下限：低于 10**11 的毫秒值落在 1973-03-03 之前——
+# 几乎总是毫秒位给了秒级时间戳（单位错误）——一律 None（不猜单位）
+_MIN_EPOCH_MS = 10 ** 11
+
 
 # —— 数值归一助手（纯函数） ——
 
@@ -87,16 +91,21 @@ def coerce_percent(value):
 def epoch_ms_to_iso(value):
     """把 epoch 毫秒时间戳转为 UTC ISO8601 秒精度字符串。
 
-    - 数值（bool 除外）且 > 0 → "YYYY-MM-DDTHH:MM:SSZ" 形式
-      （如 "2026-08-28T06:45:02Z"，秒精度，毫秒截断）；
-    - 其余一律 None：None / 非数值 / <= 0 / nan / inf / 超出
-      datetime 可表示范围。
+    - 数值（bool 除外）且 ≥ _MIN_EPOCH_MS（10**11；1973-03-03 之前
+      的毫秒时刻几乎总是毫秒位给了秒级时间戳——单位错误，不猜）→
+      "YYYY-MM-DDTHH:MM:SSZ" 形式（如 "2026-08-28T06:45:02Z"，
+      秒精度，毫秒截断）；
+    - 其余一律 None：None / 非数值 / <= 0 / 低于 _MIN_EPOCH_MS /
+      nan / inf / 超出 datetime 可表示范围。
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     if not math.isfinite(value):
         return None
     if value <= 0:
+        return None
+    if value < _MIN_EPOCH_MS:
+        # 低于 10**11 ms（1973-03-03 之前）：秒级时间戳给错单位，不猜
         return None
     total_seconds = int(value) // 1000
     try:
@@ -294,8 +303,8 @@ def _evaluate_window(item, threshold):
     - item 非 dict → 整窗 UNKNOWN（fail-open，明细保留）；
     - used_percent 未知（None / 非数值）→ 该窗 UNKNOWN（锁定规则
       第一优先；显式未知优于猜测）；
-    - used >= 100 或 remaining == 0 → EXHAUSTED；
-    - remaining <= threshold（含 0 < remaining）→ PRESSURE；
+    - used >= 100 或 remaining <= 0 → EXHAUSTED；
+    - 0 < remaining <= threshold → PRESSURE；
     - 否则 AVAILABLE。remaining 取 snapshot 的 remaining_percent，
       缺失时用 100 - used 推导；两者都不可得已并入 UNKNOWN 分支。
     """
@@ -313,7 +322,7 @@ def _evaluate_window(item, threshold):
         remaining = None
     if not has_used or remaining is None:
         status = "UNKNOWN"
-    elif float(used) >= 100 or remaining == 0:
+    elif float(used) >= 100 or remaining <= 0:
         status = "EXHAUSTED"
     elif remaining <= threshold:
         status = "PRESSURE"

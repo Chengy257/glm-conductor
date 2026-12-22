@@ -11,7 +11,9 @@
 行为与 opener 组成）外，另以 127.0.0.1 本地回环 http.server 做端到端
 锚定（限长读取真上限 / 真实 urllib 路径的重定向禁用），仍
 不触 allowlist/https 逻辑、不访问任何外网。
-覆盖：八条安全条款逐条锚定 + 错误分类矩阵 + 缓存语义。
+覆盖：八条安全条款逐条锚定 + 错误分类矩阵 + 缓存语义
++ api_key 控制字符构造期拒绝（kind=auth，消息不回显值）
++ 传输异常不挂链（__cause__ 为 None、__suppress_context__ 为 True）。
 """
 
 import http.client
@@ -205,6 +207,28 @@ class TestErrorClassification(unittest.TestCase):
                     StubTransport(exc=http_error(code)))
                 self.assertEqual(result.kind, kind)
 
+    def test_transport_errors_not_chained(self):
+        """L5：传输异常不挂链——HTTPError / URLError → QuotaProviderError
+        的 __cause__ 为 None 且 __suppress_context__ 为 True；kind 与
+        消息形状不变（状态错误带 HTTP 码、网络错误带异常类型名）。"""
+        for label, exc, kind, fragment in (
+                ("HTTPError-401", http_error(401), "auth",
+                 "quota endpoint returned HTTP 401"),
+                ("HTTPError-302", http_error(302), "network",
+                 "quota endpoint returned HTTP 302"),
+                ("URLError", urllib.error.URLError("conn refused"),
+                 "network", "error_type=URLError")):
+            with self.subTest(case=label):
+                provider = ZaiQuotaProvider(
+                    FAKE_KEY, transport=StubTransport(exc=exc))
+                with self.assertRaises(QuotaProviderError) as ctx:
+                    provider.fetch()
+                error = ctx.exception
+                self.assertIsNone(error.__cause__)
+                self.assertTrue(error.__suppress_context__)
+                self.assertEqual(error.kind, kind)
+                self.assertIn(fragment, error.message)
+
     def test_non_json_body_malformed(self):
         """200 但 body 非 JSON → malformed。"""
         exc = self._fetch_raises(StubTransport(
@@ -294,6 +318,31 @@ class TestSecurity(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             ZaiQuotaProvider(b"byte-key")
         self.assertNotIn("byte-key", str(ctx.exception))
+
+    def test_control_character_key_refused_at_construction(self):
+        """L3：api_key 含 \r / \n / \x00 → 构造期 QuotaProviderError
+        （kind="auth"），str(exc) 绝不回显 key；空串 / 非 str 仍是
+        ValueError（两条校验互不吞并）。"""
+        cases = (
+            ("trailing-newline", FAKE_KEY + "\n"),
+            ("carriage-return", FAKE_KEY + "\r"),
+            ("nul", FAKE_KEY + "\x00"),
+            ("crlf", FAKE_KEY + "\r\n"),
+            ("newline-only", "\n"),
+        )
+        for factory in (ZaiQuotaProvider, BigModelQuotaProvider):
+            for label, bad_key in cases:
+                with self.subTest(factory=factory.__name__, case=label):
+                    with self.assertRaises(QuotaProviderError) as ctx:
+                        factory(bad_key)
+                    self.assertEqual(ctx.exception.kind, "auth")
+                    text = str(ctx.exception)
+                    self.assertNotIn(FAKE_KEY, text)
+                    self.assertNotIn(bad_key, text)
+                    # 消息固定、不含任何值
+                    self.assertEqual(
+                        ctx.exception.message,
+                        "api_key contains a control character")
 
     def test_snapshot_has_no_auth_or_raw_fields(self):
         """成功 snapshot 不含 Authorization / key / 任何原始响应字段

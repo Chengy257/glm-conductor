@@ -6,24 +6,28 @@
     cd <repo-root> && PYTHONUTF8=1 python3 -m unittest tests.test_recovery -v
 
 覆盖（规格逐项）：
-    - next_action：恰十一值各有正例 + 顺序边界（review_pending 先于
-      running；unknown 先于 running；running 先于 verify_submit；
-      verify_submit 先于 await_submit；有批次但从未提交 run → 第 8 步
-      先于验收面；取消已请求未确认 → 第 9 步短路 ready_to_finish，
-      在途 run / 活预约仍先于短路；验收之后又有新 run → await_accept
-      被接走（验收覆盖检查先于终审面）；fix-first 交付未变 →
-      await_submit / 交付已变 → await_review；ship 交付已变 →
-      await_review；final_review 假 + 验收通过 → ready_to_finish；
-      非 dict → await_submit 保守兜底）；
+    - next_action：恰十一值各有正例 + 顺序边界（unknown 先于 running；
+      running 先于 verify_submit；verify_submit 先于 await_submit；有
+      批次但从未提交 run → 第 7 步先于验收面与取消短路；取消已请求未
+      确认 → 第 8 步短路 ready_to_finish，在途 run / 活预约仍先于短
+      路；取消请求、unknown run 与缺失验收各先于终审进行中（review_
+      pending / review_verify）——次序沿 completion.evaluate；验收之后
+      又有新 run → await_accept 被接走（验收覆盖检查先于终审面）；
+      fix-first 交付未变 → await_submit / 交付已变 → await_review；
+      ship 交付已变 → await_review；final_review 假 + 验收通过 →
+      ready_to_finish；非 dict → await_submit 保守兜底）；
     - build_recovery_summary：条目恰十三键；batches 逐批字段 / 批号升
       序 / run None → run_id / state None；cancel_requested 真假两例；
       policy 恰两键投影 + max_fix_rounds；resume 原样透传；goal 截断
       120；tasks 按 task_id 排序；旧账本（无 schema 键）→
       needs_migration 桶且不进 tasks；扫描与读取之间损坏 → 跳过；
-    - render_resume_context：六行形态；十一种下一步的 Hint 关键片段
-      逐字锚定（含命令文本与 <k> / <state> / <status> 替换）；
-      needs_migration / orphaned 行逐字 + +N more 截断；三桶单独有内
-      容仍有输出；四桶全空 → ""；非 dict → ""。
+    - render_resume_context：六行形态；无取消请求时十一种下一步的
+      Hint 关键片段逐字锚定（含命令文本与 <k> / <state> / <status>
+      替换）；取消已请求时四个 run 事实值（running / unknown /
+      verify_submit / await_submit）的 Hint 换取消版模板（next_action
+      值不变；await_submit 无已预约未提交批次时复用 ready_to_finish
+      的取消收尾模板）；needs_migration / orphaned 行逐字 + +N more
+      截断；三桶单独有内容仍有输出；四桶全空 → ""；非 dict → ""。
 
 全部离线：状态 fixture 直写 state.json 原始字节（读路径不做 schema
 校验，恢复路径按容错读消费；不经 start_task 的 git 交付观测，零子
@@ -341,7 +345,7 @@ class TestNextAction(TempRepoCase):
             recovery.NEXT_ACTION_READY_TO_FINISH)
 
     def test_review_pending(self):
-        # 第 3 步：pending → 终审面进行中（无 interrupted 派遣事实）
+        # 第 11 步：pending → 终审面进行中（无 interrupted 派遣事实）
         self.assertEqual(
             recovery.next_action(base_state("t", batches=[
                 make_batch(1, submit="accepted", run=make_run())],
@@ -350,7 +354,7 @@ class TestNextAction(TempRepoCase):
             recovery.NEXT_ACTION_REVIEW_PENDING)
 
     def test_review_verify(self):
-        # 第 3 步分叉：pending + dispatch.state == "interrupted" →
+        # 第 11 步分叉：pending + dispatch.state == "interrupted" →
         # review_verify（终审待核实）
         self.assertEqual(
             recovery.next_action(base_state("t", batches=[
@@ -364,25 +368,50 @@ class TestNextAction(TempRepoCase):
 class TestNextActionOrdering(TempRepoCase):
     """next_action 顺序边界（首中即返的先后关系）。"""
 
-    def test_review_pending_precedes_running(self):
-        # 第 3 步先于第 5 步：终审进行中时在途 run 不改判 running
+    def test_running_precedes_review_pending(self):
+        # 终审进行中不再先于一切 run 事实（次序沿 completion.evaluate）：
+        # 在途 run 未终结时先报 running；interrupted 派遣的在途 run 亦然
         self.assertEqual(
             recovery.next_action(base_state("t", batches=[
                 make_batch(1, run=make_run(run_state="running"))],
                 review=make_review("pending"))),
-            recovery.NEXT_ACTION_REVIEW_PENDING)
-
-    def test_review_verify_precedes_running(self):
-        # 第 3 步分叉先于第 5 步：pending + interrupted → review_verify
+            recovery.NEXT_ACTION_RUNNING)
         self.assertEqual(
             recovery.next_action(base_state("t", batches=[
                 make_batch(1, run=make_run(run_state="running"))],
                 review=make_review("pending",
                                    dispatch_state="interrupted"))),
-            recovery.NEXT_ACTION_REVIEW_VERIFY)
+            recovery.NEXT_ACTION_RUNNING)
+
+    def test_unknown_run_precedes_review_pending(self):
+        # 第 3 步先于第 11 步：终审进行中但 run 无状态事实 → unknown
+        self.assertEqual(
+            recovery.next_action(base_state("t", batches=[
+                make_batch(1, run=make_run("run-1", "unknown"))],
+                review=make_review("pending"))),
+            recovery.NEXT_ACTION_UNKNOWN)
+
+    def test_cancel_requested_precedes_review_pending(self):
+        # 第 8 步先于第 11 步：取消已请求未确认 + 终审进行中 + 验收通过
+        # → ready_to_finish（取消规则先于终审面）
+        self.assertEqual(
+            recovery.next_action(base_state("t", batches=[
+                make_batch(1, submit="accepted", run=make_run())],
+                validation=make_validation("passed"),
+                review=make_review("pending"),
+                cancel={"requested_at": TS, "confirmed_at": None})),
+            recovery.NEXT_ACTION_READY_TO_FINISH)
+
+    def test_missing_acceptance_precedes_review_pending(self):
+        # 第 9 步先于第 11 步：验收缺失 → await_accept，不进终审面
+        self.assertEqual(
+            recovery.next_action(base_state("t", batches=[
+                make_batch(1, submit="accepted", run=make_run())],
+                review=make_review("pending"))),
+            recovery.NEXT_ACTION_AWAIT_ACCEPT)
 
     def test_unknown_precedes_running(self):
-        # 第 4 步先于第 5 步：unknown 也在途清单里，但无状态事实优先
+        # 第 3 步先于第 4 步：unknown 也在途清单里，但无状态事实优先
         self.assertEqual(
             recovery.next_action(base_state("t", batches=[
                 make_batch(1, run=make_run("run-1", "running")),
@@ -390,7 +419,7 @@ class TestNextActionOrdering(TempRepoCase):
             recovery.NEXT_ACTION_UNKNOWN)
 
     def test_running_precedes_verify_submit(self):
-        # 第 5 步先于第 6 步：在途 run 优先于提交未知
+        # 第 4 步先于第 5 步：在途 run 优先于提交未知
         self.assertEqual(
             recovery.next_action(base_state("t", batches=[
                 make_batch(1, run=make_run(run_state="running")),
@@ -398,7 +427,7 @@ class TestNextActionOrdering(TempRepoCase):
             recovery.NEXT_ACTION_RUNNING)
 
     def test_verify_submit_precedes_await_submit(self):
-        # 第 6 步先于第 7 步：提交未知优先于已预约未提交
+        # 第 5 步先于第 6 步：提交未知优先于已预约未提交
         self.assertEqual(
             recovery.next_action(base_state("t", batches=[
                 make_batch(1, submit="unknown"),
@@ -406,7 +435,7 @@ class TestNextActionOrdering(TempRepoCase):
             recovery.NEXT_ACTION_VERIFY_SUBMIT)
 
     def test_no_run_beats_missing_validation(self):
-        # 第 8 步先于验收面：有批次但从未提交过 run → await_submit，
+        # 第 7 步先于验收面：有批次但从未提交过 run → await_submit，
         # 不进验收面（validation 也缺失）
         self.assertEqual(
             recovery.next_action(base_state("t", batches=[
@@ -430,7 +459,7 @@ class TestNextActionOrdering(TempRepoCase):
             recovery.NEXT_ACTION_AWAIT_SUBMIT)
 
     def test_cancel_requested_no_run_at_all_is_await_submit(self):
-        # 第 8 步先于取消短路（插入点锚定）：取消已请求但从未提交过
+        # 第 7 步先于取消短路（插入点锚定）：取消已请求但从未提交过
         # run → await_submit，不进取消短路
         self.assertEqual(
             recovery.next_action(base_state("t", batches=[
@@ -967,6 +996,84 @@ class TestRender(TempRepoCase):
         self.assertIn("Next action: await_submit", text)
         self.assertIn("Batch 1 is reserved but not submitted", text)
         self.assertIn("reserve rec-pipe-2b --batch 1 --release", text)
+
+
+class TestCancelAwareHints(TempRepoCase):
+    """取消已请求时四个 run 事实值的取消版提示（守卫与下一步文本一致）。
+
+    next_action 值不变（十一值词汇冻结）；带取消请求的条目 Hint 换成
+    与守卫 cancel 拦截同口径的取消版模板；无取消请求时既有提示不变
+    （TestRender 的既有用例逐字锚定，必须原样通过）。
+    """
+
+    def test_cancel_running_hint(self):
+        # 取消已请求未确认 + 在途 run → next_action 仍是 running，Hint
+        # 是取消版（停 run → result 登记 → finish cancel，口径沿守卫）
+        self.start("rec-cancel-run-1a", batches=[
+            make_batch(1, run=make_run(run_state="running"))],
+            cancel={"requested_at": TS, "confirmed_at": None})
+        text = self.render()
+        self.assertIn("Next action: running", text)
+        expected = recovery.ACTION_HINT_CANCEL_IN_FLIGHT.replace(
+            "<task_id>", "rec-cancel-run-1a").replace("<k>", "1")
+        self.assertIn("Hint: " + expected, text)
+        # 旧的无取消提示不再出现
+        self.assertNotIn("the turn can end while waiting", text)
+        self.assertNotIn("validate rec-cancel-run-1a passed", text)
+
+    def test_cancel_unknown_hint(self):
+        # 取消已请求 + 无状态事实的 run → next_action 仍是 unknown，
+        # Hint 是取消版（<run_id> / <s> 保持占位字面量，与既有 unknown
+        # 提示同一口径）
+        self.start("rec-cancel-unk-2b", batches=[
+            make_batch(1, run=make_run("run-1", "unknown"))],
+            cancel={"requested_at": TS, "confirmed_at": None})
+        text = self.render()
+        self.assertIn("Next action: unknown", text)
+        expected = recovery.ACTION_HINT_CANCEL_UNKNOWN.replace(
+            "<task_id>", "rec-cancel-unk-2b").replace("<k>", "1")
+        self.assertIn("Hint: " + expected, text)
+        self.assertNotIn("do not assume", text)
+
+    def test_cancel_verify_submit_hint(self):
+        # 取消已请求 + 提交结果未知 → next_action 仍是 verify_submit，
+        # Hint 是取消版（never re-submit 口径沿守卫的 cancel 分支）
+        self.start("rec-cancel-sub-3c", batches=[
+            make_batch(1, submit="unknown")],
+            cancel={"requested_at": TS, "confirmed_at": None})
+        text = self.render()
+        self.assertIn("Next action: verify_submit", text)
+        expected = recovery.ACTION_HINT_CANCEL_SUBMIT_UNKNOWN.replace(
+            "<task_id>", "rec-cancel-sub-3c").replace("<k>", "1")
+        self.assertIn("Hint: " + expected, text)
+        self.assertNotIn("do not re-submit", text)
+
+    def test_cancel_await_submit_reserved_release_hint(self):
+        # 取消已请求 + 已预约未提交 → next_action 仍是 await_submit，
+        # Hint 是取消版释放指引（口径沿守卫 cancel 的 reserved-not-
+        # submitted 分支：显式释放）
+        self.start("rec-cancel-res-4d", batches=[
+            make_batch(1, reservation="reserved")],
+            cancel={"requested_at": TS, "confirmed_at": None})
+        text = self.render()
+        self.assertIn("Next action: await_submit", text)
+        expected = recovery.ACTION_HINT_CANCEL_AWAIT_SUBMIT.replace(
+            "<task_id>", "rec-cancel-res-4d").replace("<k>", "1")
+        self.assertIn("Hint: " + expected, text)
+        # 旧的无取消提交指引不再出现
+        self.assertNotIn("CreateWorkflow", text)
+
+    def test_cancel_await_submit_no_batches_ready_to_finish_hint(self):
+        # 取消已请求 + 从未提交过 run（无任何批次）→ next_action 仍是
+        # await_submit（第 7 步先于取消短路），Hint 复用 ready_to_
+        # finish 的取消收尾模板（无批次、无预约 → 唯一该做的是收尾）
+        self.start("rec-cancel-nob-5e", batches=[],
+                   cancel={"requested_at": TS, "confirmed_at": None})
+        text = self.render()
+        self.assertIn("Next action: await_submit", text)
+        expected = recovery.ACTION_HINT_READY_TO_FINISH_CANCEL.replace(
+            "<task_id>", "rec-cancel-nob-5e")
+        self.assertIn("Hint: " + expected, text)
 
 
 if __name__ == "__main__":

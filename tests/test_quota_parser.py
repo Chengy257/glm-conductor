@@ -7,6 +7,9 @@
 
 全部离线：11 个 fixture（tests/fixtures/quota/）逐一断言 +
 语义字段判窗 / 回退 / malformed / 助手函数边界用例，不发任何网络请求。
+覆盖四态评估边界（remaining <= 0 → EXHAUSTED，含负 remaining 与
+used_percent > 100 的推导路径）与 epoch_ms_to_iso 的可信下限
+（低于 _MIN_EPOCH_MS = 10**11 → None；边界值 10**11 → 1973-03-03）。
 """
 
 import json
@@ -374,6 +377,14 @@ class TestEpochMsToIso(unittest.TestCase):
         self.assertEqual(parser.epoch_ms_to_iso(1787899502999), RESET_FIVE)
         self.assertEqual(parser.epoch_ms_to_iso(1788265200000), RESET_WEEKLY)
 
+    def test_min_epoch_ms_lower_bound(self):
+        """L4：低于 _MIN_EPOCH_MS（10**11 ms，1973-03-03 之前）→ None
+        （秒级时间戳给错单位，不猜）；边界值 10**11 本身合法。"""
+        self.assertIsNone(parser.epoch_ms_to_iso(1787899502))  # 秒级时间戳
+        self.assertIsNone(parser.epoch_ms_to_iso(10 ** 11 - 1))
+        self.assertEqual(parser.epoch_ms_to_iso(10 ** 11),
+                         "1973-03-03T09:46:40Z")
+
     def test_roundtrip_parseable(self):
         """合法值输出可被 ISO 解析回同一 UTC 时刻。"""
         raw = 1787899502000
@@ -383,11 +394,60 @@ class TestEpochMsToIso(unittest.TestCase):
         self.assertEqual(int(parsed.timestamp() * 1000), raw)
 
     def test_invalid_values_return_none(self):
+        # 扩展（L4）：秒级时间戳与 10**11 - 1 同入非法清单
         for bad in (None, "1787899502000", "", True, False, 0, -1,
                     -1787899502000, float("nan"), float("inf"),
+                    1787899502, 10 ** 11 - 1,
                     10 ** 15):  # 超出 datetime 表示范围
             with self.subTest(value=bad):
                 self.assertEqual(parser.epoch_ms_to_iso(bad), None)
+
+
+# —— 四态评估边界（L4：remaining <= 0 → EXHAUSTED） ——
+
+class TestEvaluateWindowBoundaries(unittest.TestCase):
+    """L4：负 remaining 不再 PRESSURE——remaining <= 0 即 EXHAUSTED。
+
+    remaining 来自 snapshot 的 remaining_percent，或 used>100 时由
+    100 - used 推导为负；used/remaining 皆缺失仍 UNKNOWN（显式未知
+    优于猜测，规则不变）。
+    """
+
+    @staticmethod
+    def _window(used, remaining):
+        return {"kind": "five_hour", "used_percent": used,
+                "remaining_percent": remaining, "reset_at": RESET_FIVE}
+
+    def test_negative_remaining_is_exhausted(self):
+        # remaining_percent=-1（used<100）：修复前分类 PRESSURE → 现在
+        # EXHAUSTED
+        evaluation = parser.evaluate({"windows": [self._window(50.0, -1.0)]})
+        self.assertEqual(evaluation["status"], "EXHAUSTED")
+        self.assertEqual(evaluation["windows"][0]["status"], "EXHAUSTED")
+
+    def test_zero_remaining_is_exhausted(self):
+        # remaining=0：原规则保持（回归防护）
+        evaluation = parser.evaluate({"windows": [self._window(50.0, 0.0)]})
+        self.assertEqual(evaluation["status"], "EXHAUSTED")
+
+    def test_used_over_100_derives_negative_remaining(self):
+        # used_percent=105 且无 remaining_percent：推导 remaining=-5 →
+        # EXHAUSTED（总体与逐窗一致）
+        evaluation = parser.evaluate({"windows": [self._window(105.0, None)]})
+        self.assertEqual(evaluation["status"], "EXHAUSTED")
+        self.assertEqual(evaluation["windows"][0]["status"], "EXHAUSTED")
+
+    def test_small_positive_remaining_still_pressure(self):
+        # 0 < remaining <= 阈值（缺省 10.0）：PRESSURE 规则不变
+        evaluation = parser.evaluate({"windows": [self._window(90.0, 10.0)]})
+        self.assertEqual(evaluation["status"], "PRESSURE")
+
+    def test_missing_both_still_unknown(self):
+        # used/remaining 皆缺失：UNKNOWN 规则不变（显式未知优于猜测）
+        evaluation = parser.evaluate({"windows": [
+            {"kind": "five_hour", "used_percent": None,
+             "remaining_percent": None, "reset_at": RESET_FIVE}]})
+        self.assertEqual(evaluation["status"], "UNKNOWN")
 
 
 if __name__ == "__main__":

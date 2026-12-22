@@ -11,10 +11,13 @@
 reset），进程探针一律 mock 注入，绝不 spawn 真实进程表查询；
 task_owning_carrier 组经共享夹具（tests.support_v32）走 task 正门在
 临时 git 仓库构造武装任务——同样零网络（额度解析走离线口径）。
+PlanForTests / PreTaskPlanTests 另覆盖含空格检出路径（L9）的唤醒行
+引用：repo 单引号包字面量、shlex.split 读回路径完整。
 """
 
 import os
 import pathlib
+import shlex
 import sys
 import tempfile
 import time
@@ -27,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 from tests import support_v32 as support  # noqa: E402
 from runtime import config, task  # noqa: E402
+from runtime.resume import shell_single_quote  # noqa: E402
 from runtime.continuity import (  # noqa: E402
     CONTINUITY_STATES,
     DEFAULT_PROBE_TIMEOUT_SECONDS,
@@ -455,6 +459,22 @@ class PlanForTests(unittest.TestCase):
                         "2020-09-01T10:05:30Z")
         self.assertEqual(plan, {"action": "none", "reason": "no_reset_at"})
 
+    def test_spaced_repo_still_plans_background(self):
+        # L9：含空格的检出路径照常规划出后台计时器——唤醒行里的 repo
+        # 单引号包字面量，shlex.split 读回后路径完整一词；command 仍是
+        # "sleep <n>; echo <单引号字面量>"
+        spaced = os.path.join(os.path.abspath("repo"), "with space")
+        expected = repo_path_posix(spaced)
+        plan = plan_for(spaced, "t-1", _st(), self.cfg, RESET_AHEAD,
+                        now=NOW)
+        self.assertEqual(plan["action"], "background")
+        self.assertIn(" --repo '%s'" % expected, plan["message"])
+        self.assertIn(expected, shlex.split(plan["message"]))
+        self.assertEqual(
+            plan["command"],
+            "sleep %d; echo %s" % (plan["delay_seconds"],
+                                   shell_single_quote(plan["message"])))
+
 
 class PreTaskPlanTests(unittest.TestCase):
     """pre_task_plan：任务前计时器的规划面（repo 夹具取平台中立的
@@ -501,6 +521,20 @@ class PreTaskPlanTests(unittest.TestCase):
     def test_bad_now_raises(self):
         with self.assertRaises(ValueError):
             pre_task_plan(self.repo, self.cfg, RESET_AHEAD, now="bogus")
+
+    def test_spaced_repo_message_splits_back_to_one_word(self):
+        # L9：含空格的检出路径——任务前唤醒行里的 repo 单引号包字面量，
+        # shlex.split 读回后路径完整一词
+        spaced = os.path.join(os.path.abspath("repo"), "with space")
+        expected = repo_path_posix(spaced)
+        plan = pre_task_plan(spaced, self.cfg, RESET_AHEAD, now=NOW)
+        self.assertEqual(plan["action"], "background")
+        self.assertIn(" --repo '%s'" % expected, plan["message"])
+        self.assertIn(expected, shlex.split(plan["message"]))
+        self.assertEqual(
+            plan["command"],
+            "sleep %d; echo %s" % (plan["delay_seconds"],
+                                   shell_single_quote(plan["message"])))
 
 
 class EvaluateTaskTests(unittest.TestCase):

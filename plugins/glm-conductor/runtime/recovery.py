@@ -13,8 +13,10 @@
         三个发现桶的排序目录名列表）；
       - render_resume_context(summary)：把摘要渲染为 resume context
         文本；每个 NEXT_ACTIONS 词汇内的下一步动作都有可操作提示
-        （英文，<task_id> 等占位以实际事实替换）；无任何内容时返回
-        ""（钩子据此完全静默，零噪音）。
+        （英文，<task_id> 等占位以实际事实替换）；取消已请求时
+        running / unknown / verify_submit / await_submit 四个 run 事
+        实值的提示是取消版（值不变，与守卫 cancel 拦截同口径）；
+        无任何内容时返回 ""（钩子据此完全静默，零噪音）。
 
 纯本地红线：
     本模块不调模型、不联网、不执行 implementation、不消耗 quota、
@@ -192,6 +194,36 @@ ACTION_HINT_READY_TO_FINISH_CANCEL = (
     "Cancellation was requested and no run is in flight: run "
     "`finish <task_id> cancel`.")
 
+# 取消已请求时四个 run 事实值的取消版提示（守卫与恢复文本一致：
+# next_action 值不变，提示换守卫 cancel 拦截同口径——在途停 run 登
+# 记 result 后 finish cancel；预约未提交显式释放；无批次直接收尾）
+ACTION_HINT_CANCEL_IN_FLIGHT = (
+    "Cancellation was requested and batch <k>'s run is still in flight: "
+    "stop it on the host side (TaskStop), then register the terminal fact "
+    "with `result <task_id> --batch <k> --run <run_id> --state stopped "
+    "--stop-reason model --source host_observed`; once no batch is in "
+    "flight, run `finish <task_id> cancel`.")
+
+ACTION_HINT_CANCEL_UNKNOWN = (
+    "Cancellation was requested and batch <k> has a run without state "
+    "facts: verify it with GetWorkflowRun / ListWorkflowRuns, then "
+    "register the fact with `result <task_id> --batch <k> --run <run_id> "
+    "--state <s> --source host_observed`; once no batch is in flight, run "
+    "`finish <task_id> cancel`.")
+
+ACTION_HINT_CANCEL_SUBMIT_UNKNOWN = (
+    "Cancellation was requested and batch <k>'s submission outcome is "
+    "unknown: verify it on the host first - bind the run you find "
+    "(`launch <task_id> <run_id> --batch <k>`), or release the "
+    "reservation (`reserve <task_id> --batch <k> --release`) only after "
+    "confirming no run was started; never re-submit; then run `finish "
+    "<task_id> cancel`.")
+
+ACTION_HINT_CANCEL_AWAIT_SUBMIT = (
+    "Cancellation was requested and batch <k> is reserved but was never "
+    "submitted: release the reservation (`reserve <task_id> --batch <k> "
+    "--release`), then run `finish <task_id> cancel`.")
+
 # 字段缺失 / 形状异常时的占位值（恢复层照实呈现不猜测）
 FALLBACK_NO_GOAL = "(no goal)"
 FALLBACK_UNKNOWN = "unknown"
@@ -247,23 +279,25 @@ def next_action(task_state) -> str:
     """由批次 / 验收 / 终审的事实派生下一步动作（纯函数，NEXT_ACTIONS
     词汇；不读 git、不比时间戳）。
 
-    优先级自上而下首中即返：
+    优先级自上而下首中即返（次序沿 completion.evaluate：取消请求、
+    unknown run 与缺失验收各先于终审面）：
       1. status ∈ TERMINAL_STATUSES → terminal；
       2. status == "waiting_user" → waiting_user；
-      3. review.verdict == "pending" → dispatch.state == "interrupted"
-         → review_verify，否则 review_pending；
-      4. 有 run 的 state == "unknown" → unknown；
-      5. in_flight_batches 非空 → running（unknown 已被第 4 步接走，
+      3. 有 run 的 state == "unknown" → unknown；
+      4. in_flight_batches 非空 → running（unknown 已被第 3 步接走，
          这里只剩 running）；
-      6. 有批次 submit == "unknown" → verify_submit；
-      7. 活预约里有批次的 run 为 None（已预约未提交）→ await_submit；
-      8. 没有任何带 run 的批次 → await_submit；
-      9. cancel 非空且 confirmed_at 为 None（取消已请求未确认；走到
+      5. 有批次 submit == "unknown" → verify_submit；
+      6. 活预约里有批次的 run 为 None（已预约未提交）→ await_submit；
+      7. 没有任何带 run 的批次 → await_submit；
+      8. cancel 非空且 confirmed_at 为 None（取消已请求未确认；走到
          这里已无在途 run、无未知提交、无活预约、有过 run——唯一该
          做的是收尾）→ ready_to_finish；
-      10. validation 缺失或 status != "passed" → await_accept；
-      11. 有带 run 的批次号不在 validation.batches 里（验收之后又有
+      9. validation 缺失或 status != "passed" → await_accept；
+      10. 有带 run 的批次号不在 validation.batches 里（验收之后又有
           新 run）→ await_accept；
+      11. review.verdict == "pending" → dispatch.state == "interrupted"
+          → review_verify，否则 review_pending（终审面排在 run 事实、
+          取消规则与验收检查之后——次序沿 completion.evaluate）；
       12. policy.final_review 为真：
           - review 缺失 → await_review；
           - ship：交付与验收一致 → ready_to_finish，不一致 →
@@ -273,6 +307,9 @@ def next_action(task_state) -> str:
           - rethink → await_submit（回分析重写块规格）；
           - 其它 → await_review；
       13. ready_to_finish。
+    取消请求不改变 run 事实各步（3-7）的值（词汇冻结）；取消已请求
+    时它们的提示取取消版——守卫的取消拦截先于这些事实，恢复面与守
+    卫一致（见 _hint_for_action 的取消分支）。
     非 dict（不可能形状）→ await_submit（保守兜底）。
     """
     if not isinstance(task_state, dict):
@@ -282,14 +319,6 @@ def next_action(task_state) -> str:
         return NEXT_ACTION_TERMINAL
     if status == "waiting_user":
         return NEXT_ACTION_WAITING_USER
-    # 终审进行中 / 被中断（先于一切 run 事实——审查者派出期间 run
-    # 已终结并验收，在途判定不得覆盖终审面）
-    review = _section(task_state.get("review"))
-    if review.get("verdict") == "pending":
-        dispatch = _section(review.get("dispatch"))
-        if dispatch.get("state") == "interrupted":
-            return NEXT_ACTION_REVIEW_VERIFY
-        return NEXT_ACTION_REVIEW_PENDING
     batch_list = _iter_batches(task_state)
     # run 无任何状态事实（先于在途判定——unknown 也在途清单里）
     for batch in batch_list:
@@ -326,6 +355,15 @@ def next_action(task_state) -> str:
            and batch.get("batch") not in validated_set
            for batch in batch_list):
         return NEXT_ACTION_AWAIT_ACCEPT
+    # 终审进行中 / 被中断（次序沿 completion.evaluate：取消请求、
+    # unknown run 与缺失验收各先于终审面——run 事实平静、无取消请求
+    # 且验收已过时，终审面才轮到）
+    review = _section(task_state.get("review"))
+    if review.get("verdict") == "pending":
+        dispatch = _section(review.get("dispatch"))
+        if dispatch.get("state") == "interrupted":
+            return NEXT_ACTION_REVIEW_VERIFY
+        return NEXT_ACTION_REVIEW_PENDING
     # 终审面（policy.final_review 为真才有独立终审义务）
     policy = _section(task_state.get("policy"))
     if policy.get("final_review") is True:
@@ -520,12 +558,63 @@ def _await_submit_hint(entry):
             _referenced_batch(entry, batches).get("batch"), None)
 
 
+def _cancel_hint(action, entry):
+    """取消已请求时四个 run 事实动作的取消版提示（返回 (模板, 批次号,
+    run 状态) 或 None——无对应批次事实 → None，落回原分支）。
+
+    分支沿规格表（批次选择与 _hint_for_action 同名分支一致）：running
+    取首个在途批次（run_id 已设且 state 非终结）；unknown 取首个
+    state == "unknown" 的批次；verify_submit 取首个 submit == "unknown"
+    的批次；await_submit 取首个已预约未提交（reservation == "reserved"
+    且 run_id 为 None）的批次——没有这样的批次（无预约且无 run，取消
+    面的收尾形态）→ 复用 ACTION_HINT_READY_TO_FINISH_CANCEL 收尾模
+    板。其余动作 → None（词汇外动作与 ready_to_finish 等落回原分支）。
+    """
+    batch_list = _entry_batches(entry)
+    if action == NEXT_ACTION_RUNNING:
+        in_flight = [batch for batch in batch_list
+                     if batch.get("run_id") is not None
+                     and batch.get("state") not in state.TERMINAL_RUN_STATES]
+        if not in_flight:
+            return None
+        return (ACTION_HINT_CANCEL_IN_FLIGHT, in_flight[0].get("batch"),
+                in_flight[0].get("state"))
+    if action == NEXT_ACTION_UNKNOWN:
+        unknown = _runs_with_state(batch_list, "unknown")
+        if not unknown:
+            return None
+        return (ACTION_HINT_CANCEL_UNKNOWN, unknown[0].get("batch"),
+                unknown[0].get("state"))
+    if action == NEXT_ACTION_VERIFY_SUBMIT:
+        unknown_submit = [batch for batch in batch_list
+                          if batch.get("submit") == "unknown"]
+        if not unknown_submit:
+            return None
+        return (ACTION_HINT_CANCEL_SUBMIT_UNKNOWN,
+                unknown_submit[0].get("batch"), None)
+    if action == NEXT_ACTION_AWAIT_SUBMIT:
+        for batch in batch_list:
+            if batch.get("reservation") == "reserved" \
+                    and batch.get("run_id") is None:
+                return (ACTION_HINT_CANCEL_AWAIT_SUBMIT,
+                        batch.get("batch"), None)
+        return (ACTION_HINT_READY_TO_FINISH_CANCEL, None, None)
+    return None
+
+
 def _hint_for_action(action, entry, task_id):
     """按下一步动作取 (模板, 批次号, run 状态)（词汇外动作 → None）。
 
-    await_submit / await_accept / ready_to_finish 按事实分叉（规格表
-    逐行）；其余动作走 ACTION_HINT_TEMPLATES 单模板。
+    取消已请求（cancel_requested 真值）时取消分支最先判定：四个 run
+    事实动作换取消版模板；无对应批次事实 / 其余动作 → None 落回原分
+    支（ready_to_finish 的取消收尾分支保持不变）。之后 await_submit /
+    await_accept / ready_to_finish 按事实分叉（规格表逐行）；其余动
+    作走 ACTION_HINT_TEMPLATES 单模板。
     """
+    if entry.get("cancel_requested"):
+        cancel_aware = _cancel_hint(action, entry)
+        if cancel_aware is not None:
+            return cancel_aware
     batch_list = _entry_batches(entry)
     if action == NEXT_ACTION_AWAIT_SUBMIT:
         return _await_submit_hint(entry)

@@ -17,6 +17,9 @@
 凭证纪律（tests/test_quota_credentials.py 逐条锚定）：
     - 本模块绝不 print / log / raise key 值：任何路径不调用 print，
       不把 key 拼进任何异常消息，返回值之外零副作用；
+    - 含 \r / \n / \x00 控制字符的值一律视为「未设置」（_FORBIDDEN）：
+      这类 env 值 / apiKey 值不产生凭证，回落配置文件路径或无凭证
+      ——这样的值喂给 http.client 会炸出裸 ValueError；
     - 不修改配置文件（只读打开，不写不删）；
     - 文件级失败（OSError / JSON 解析失败 / 结构不符）一律静默降级
       为 (None, None)——解析层不报告原因。
@@ -46,6 +49,10 @@ DEFAULT_CONFIG_PATH = None
 # 固定回退路径（仅供 config_path=None 时 expanduser 展开；实测）
 _DEFAULT_ZCODE_CONFIG = "~/.zcode/v2/config.json"
 
+# 凭证值中的禁用控制字符（任何其一在场即视为「未设置」）：这类值进
+# http.client 会炸裸 ValueError（review L3 的根因）
+_FORBIDDEN = "\r\n\x00"
+
 
 def _default_config_path():
     """config_path 缺省时的展开路径：~/.zcode/v2/config.json。"""
@@ -53,8 +60,12 @@ def _default_config_path():
 
 
 def _is_nonempty_str(value):
-    """值是否为非空 str（空串与一切非 str 一律视为「未设置」）。"""
-    return isinstance(value, str) and value != ""
+    """值是否为可信非空 str：非 str / 空串 / 含 \r、\n、\x00 任一
+    控制字符（_FORBIDDEN）一律 False（视为「未设置」——这样的值喂给
+    http.client 会炸出裸 ValueError）。绝不 raise、绝不 print。
+    """
+    return isinstance(value, str) and value != "" \
+        and not any(ch in value for ch in _FORBIDDEN)
 
 
 def resolve_credential(config_path=None, *, environ=None):

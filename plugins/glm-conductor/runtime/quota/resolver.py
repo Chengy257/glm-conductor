@@ -16,7 +16,9 @@
 
     1. fresh cache    本地缓存存在、属于当前凭证身份且距上次抓取
                       ≤ CACHE_TTL_FRESH_SECONDS（300 秒）→ 直接采信
-                      缓存 status，绝不发网络；
+                      缓存 status，绝不发网络（缓存来自未来时最多
+                      CLOCK_SKEW_TOLERANCE_SECONDS 秒的负年龄仍按
+                      新鲜处理，更远的未来视为过期、重新抓取）；
     2. provider fetch 缓存缺失 / 过期 → 解析凭证并经 provider 抓取
                       → parser.evaluate 四态 → 原子写缓存 → 采信
                       provider 结果；
@@ -28,7 +30,10 @@
 纪律（本模块的硬边界）：
     - 绝不重试网络：provider 探测按 _PROVIDER_ORDER 装配顺序
       （zai → bigmodel，任一成功即用）逐个尝试一轮后立即放弃，不对
-      同一 provider 二次尝试；
+      同一 provider 二次尝试；zcode-provider 来源的凭据只发给
+      PROVIDER_NAMES_BY_CREDENTIAL_SOURCE 允许的探测名（env / None
+      等未收录来源不过滤、保持装配序），过滤后无可用探测也绝不换用
+      被排除的 provider，按降级链直落 stale 缓存 / UNKNOWN；
     - 异常绝不外泄：QuotaProviderError 只取 kind 分类、其余异常只取
       类型名进内部降级原因——绝不透传异常文本（可能携带 URL / 响应
       体）；resolve_window 本身恒不抛；
@@ -77,6 +82,11 @@ QUOTA_SOURCES = ("cache_fresh", "provider", "cache_stale", "none")
 # 绝不发网络（层级 1；过期后走 provider，失败再回退 stale 缓存）
 CACHE_TTL_FRESH_SECONDS = 300
 
+# 缓存来自未来时仍按新鲜处理的容差（秒）：文件由快一点的时钟写入 /
+# 本机时钟被回拨时，只有这么多的负年龄还算新鲜；更远的未来视为过期，
+# 重新抓取（抓取失败时仍按层级 3 充当 stale 回退）
+CLOCK_SKEW_TOLERANCE_SECONDS = 60.0
+
 # 缓存文件名（恒在 <repo_root>/.glm-conductor/ 下——与账本同目录，
 # 不新增顶层散落文件）
 CACHE_FILE_NAME = "quota-cache.json"
@@ -84,6 +94,11 @@ CACHE_FILE_NAME = "quota-cache.json"
 # provider 探测顺序：zai 在前 bigmodel 在后，任一成功即用（provider
 # 类与凭证形态的对应关系以此为准）
 _PROVIDER_ORDER = (("zai", ZaiQuotaProvider), ("bigmodel", BigModelQuotaProvider))
+
+# 凭据来源 → 允许接收这把凭据的 provider 探测名。ZCode 的
+# builtin:bigmodel-coding-plan 提供方配置里的密钥只发给 bigmodel；
+# 未收录的来源（env / None）不过滤，按 _PROVIDER_ORDER 逐个探测
+PROVIDER_NAMES_BY_CREDENTIAL_SOURCE = {"zcode-provider": ("bigmodel",)}
 
 # 应答家族词汇：缓存文件 provider 键 / provider 探测名只认这两值，
 # 其余一律按未知家族（family=None）处理
@@ -195,6 +210,11 @@ def _resolve_window(repo_root, now):
     绝不透出给 resolve_window 的返回值。family 取 provider 探测名
     （层级 2）或缓存 provider 键（层级 1 / 3，未知值 → None）；
     层级 4 无数据 → None。
+
+    层级 2 的探测名单按凭证来源过滤：source == "zcode-provider" 的
+    凭据只发给 PROVIDER_NAMES_BY_CREDENTIAL_SOURCE["zcode-provider"]
+    （即 bigmodel）；env / None 等未收录来源不过滤，保持 zai →
+    bigmodel 的探测顺序。
     """
     moment = _normalize_now(now)
     evaluated_at = _format_iso_ms_z(moment)
@@ -223,7 +243,8 @@ def _resolve_window(repo_root, now):
     # 无指纹缓存一律不视为本身份的新鲜快照。
     if cache is not None and same_identity:
         age_seconds = (moment - cached_at).total_seconds()
-        if age_seconds <= CACHE_TTL_FRESH_SECONDS:
+        if (-CLOCK_SKEW_TOLERANCE_SECONDS <= age_seconds
+                <= CACHE_TTL_FRESH_SECONDS):
             return {
                 "status": cached_status,
                 "source": "cache_fresh",
@@ -239,9 +260,16 @@ def _resolve_window(repo_root, now):
         if not isinstance(api_key, str) or api_key == "":
             cause = "no-credential"  # 无凭证：不构造 provider，直接降级
         else:
+            # 凭据来源过滤探测名单：zcode-provider 来源只发 bigmodel；
+            # 未收录来源（env / None）→ allowed=None，不过滤
+            allowed = (PROVIDER_NAMES_BY_CREDENTIAL_SOURCE.get(
+                _credential_source)
+                if isinstance(_credential_source, str) else None)
             provider_name = None
             snapshot = None
             for name, provider in _build_providers(api_key):
+                if allowed is not None and name not in allowed:
+                    continue  # 来源不允许此 provider：跳过，绝不换用
                 try:
                     # force=True：本模块每次新建 provider 实例，实例
                     # 缓存本就不可能命中

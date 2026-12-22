@@ -212,6 +212,10 @@ CLI_WAKE_AT_REQUIRES_ARMED = (
 CLI_WAKE_RESUME_TERMINAL = (
     "wake --resume: task %s is already in terminal state %r;"
     " a terminal task cannot resume.")
+CLI_WAKE_RESUME_BUDGET_DAMAGED = (
+    "wake: the resume block of task %s is damaged (%s must be a "
+    "non-negative integer, bool excluded); nothing was written - repair "
+    ".glm-conductor/tasks/%s/state.json by hand, or start a new task")
 # wake --armed 的载体核实（cli._verify_carrier）：探针报载体进程不在
 # 进程表 → 拒绝登记并指回 wake 计划的 command（先起后台命令再登记）
 TASK_ARM_CARRIER_NOT_RUNNING = (

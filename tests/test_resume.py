@@ -6,9 +6,14 @@
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_resume -v
 
 全部离线（纯函数面，零 I/O 零网络）：只对纯函数断言固定 UTC 时刻，
-不触真实时钟。
+不触真实时钟。覆盖面：模板逐字填充与 shell_word 引用口径（安全集
+逐字、其余单引号包字面量）、含空格路径的唤醒行经 shlex.split 读回
+路径完整、不安全字符路径（$ / 空格 / 反斜杠 / 非 ASCII / 单引号）
+的唤醒行经 shlex.split 读回路径一个词且逐字还原、decide /
+arm_instruction 对损坏预算字段（非普通 int）的类型闸。
 """
 
+import shlex
 import sys
 import unittest
 from datetime import datetime, timezone
@@ -34,6 +39,7 @@ from runtime.resume import (  # noqa: E402
     plan_wake,
     pre_task_instruction,
     shell_single_quote,
+    shell_word,
     shift_out_of_peak,
     wake_message,
 )
@@ -620,6 +626,116 @@ class ArmCarrierTests(unittest.TestCase):
             self.assertNotIn("carrier_id", result)
 
 
+class BudgetTypeGuardTests(unittest.TestCase):
+    """损坏预算字段（非普通 int）不抛 TypeError：decide → noop、
+    arm_instruction → none + budget_zero（坏 max）/ budget_exhausted
+    （坏 count）。"""
+
+    def test_decide_bad_count_gives_noop(self):
+        for count in ("1", None, 1.5, True):
+            self.assertEqual(
+                decide("running", {"mode": "auto", "count": count,
+                                   "max": 3}),
+                ACTION_NOOP, repr(count))
+
+    def test_decide_bad_max_gives_noop(self):
+        for maximum in ("3", None, 1.5, True):
+            self.assertEqual(
+                decide("running", {"mode": "auto", "count": 0,
+                                   "max": maximum}),
+                ACTION_NOOP, repr(maximum))
+
+    def test_arm_bad_max_gives_budget_zero(self):
+        for maximum in ("3", None, 1.5, True):
+            result = arm_instruction(**_arm(
+                {"resume_block": {"mode": "auto", "count": 0,
+                                  "max": maximum}}))
+            self.assertEqual(
+                result, {"action": "none", "reason": "budget_zero"},
+                repr(maximum))
+
+    def test_arm_bad_count_gives_budget_exhausted(self):
+        for count in ("1", None, 1.5, True):
+            result = arm_instruction(**_arm(
+                {"resume_block": {"mode": "auto", "count": count,
+                                  "max": 3}}))
+            self.assertEqual(
+                result, {"action": "none", "reason": "budget_exhausted"},
+                repr(count))
+
+    def test_arm_plain_int_budget_still_arms_and_exhausts(self):
+        # 普通 int 预算：既有判定逐字不变（0/3 仍武装；3/3 仍 exhausted）
+        armed = arm_instruction(**_arm(
+            {"resume_block": {"mode": "auto", "count": 0, "max": 3}}))
+        self.assertEqual(armed["action"], "background")
+        exhausted = arm_instruction(**_arm(
+            {"resume_block": {"mode": "auto", "count": 3, "max": 3}}))
+        self.assertEqual(exhausted,
+                         {"action": "none", "reason": "budget_exhausted"})
+
+    def test_negative_plain_int_keeps_today_behavior(self):
+        # 负的普通 int 不在本块的范围规则内：max=-1 走既有 max <= 0 闸
+        result = arm_instruction(**_arm(
+            {"resume_block": {"mode": "auto", "count": 0, "max": -1}}))
+        self.assertEqual(result,
+                         {"action": "none", "reason": "budget_zero"})
+        self.assertEqual(
+            decide("running", {"mode": "auto", "count": -2, "max": 3}),
+            ACTION_RESUME_CANDIDATE)
+
+    def test_none_and_non_dict_block_keep_today_values(self):
+        # None / 非 dict 块：mode 按 manual、缺省 count/max 为普通 int
+        # 0 —— 返回值与既有完全一致
+        self.assertEqual(
+            arm_instruction(**_arm({"resume_block": None})),
+            {"action": "none", "reason": "manual"})
+        self.assertEqual(
+            arm_instruction(**_arm({"resume_block": "garbage"})),
+            {"action": "none", "reason": "manual"})
+        self.assertEqual(decide("running", "garbage"), ACTION_NOOP)
+
+
+class SpacedPathWakeLineTests(unittest.TestCase):
+    """含空格路径的唤醒行（L9）：shlex.split 读回后路径仍是完整一词，
+    command 仍是 "sleep <n>; echo <单引号字面量>"。"""
+
+    CLI_PATH = "C:/Users/Me Myself/z/cli.py"
+    SPACED_REPO = "/r repo"
+
+    def test_arm_message_splits_back_with_path_intact(self):
+        result = arm_instruction(**_arm({"repo_root": self.SPACED_REPO,
+                                         "cli_path": self.CLI_PATH}))
+        self.assertEqual(result["action"], "background")
+        parts = shlex.split(result["message"])
+        self.assertEqual(
+            parts,
+            ["[glm-conductor", "wake]", "task", "t-1:", "run", "python3",
+             self.CLI_PATH, "wake", "t-1", "--resume", "--carrier",
+             result["carrier_id"], "--repo", self.SPACED_REPO])
+        self.assertEqual(
+            result["command"],
+            "sleep %d; echo %s" % (result["delay_seconds"],
+                                   shell_single_quote(result["message"])))
+
+    def test_pre_task_message_splits_back_with_path_intact(self):
+        plan = pre_task_instruction(self.CLI_PATH, self.SPACED_REPO,
+                                    now=NOW,
+                                    reset_at="2026-09-01T10:05:30Z",
+                                    grace_minutes=5, auto=True,
+                                    max_resumes=3)
+        self.assertEqual(plan["action"], "background")
+        parts = shlex.split(plan["message"])
+        self.assertEqual(
+            parts,
+            ["[glm-conductor", "wake]", "pre-task", "timer:", "run",
+             "python3", self.CLI_PATH, "wake", "--pre-task", "--carrier",
+             plan["carrier_id"], "--repo", self.SPACED_REPO])
+        self.assertEqual(
+            plan["command"],
+            "sleep %d; echo %s" % (plan["delay_seconds"],
+                                   shell_single_quote(plan["message"])))
+
+
 class ShellSingleQuoteTests(unittest.TestCase):
     """shell_single_quote 三种路径。"""
 
@@ -633,6 +749,49 @@ class ShellSingleQuoteTests(unittest.TestCase):
     def test_double_quotes_and_dollar_pass_through(self):
         self.assertEqual(shell_single_quote('say "$x" ok'),
                          '\'say "$x" ok\'')
+
+
+class ShellWordTests(unittest.TestCase):
+    """shell_word：安全集原样返回、其余包成单引号字面量。"""
+
+    def test_safe_words_pass_through_unchanged(self):
+        # 安全集（字母数字 _ . / : @ % + = , -）逐字原样返回：今天在用
+        # 的路径（cli.py / /repo / C:/repo 形态）全在其中
+        for text in ("cli.py", "/repo", "C:/repo", "a-b_c.d:e@f%g+h=i,j"):
+            self.assertEqual(shell_word(text), text, text)
+
+    def test_path_with_space_is_single_quoted(self):
+        self.assertEqual(shell_word("C:/Users/Me Myself/z/cli.py"),
+                         "'C:/Users/Me Myself/z/cli.py'")
+
+    def test_embedded_single_quote_becomes_quote_form(self):
+        # 路径内嵌单引号 → '"'"' 转写形态
+        self.assertEqual(shell_word("/o'brien/repo"),
+                         "'/o'\"'\"'brien/repo'")
+
+    def test_empty_string_becomes_empty_literal(self):
+        self.assertEqual(shell_word(""), "''")
+
+    def test_unsafe_characters_are_quoted(self):
+        # $、括号、反斜杠、非 ASCII 都不在安全集 → 单引号字面量
+        for text in ("/a$(boom)", "/a(b)", "C:\\repo", "/仓库"):
+            self.assertEqual(shell_word(text), shell_single_quote(text))
+
+    def test_wake_line_splits_back_unsafe_path_as_one_word(self):
+        # L9 收尾：不安全字符路径（$ / 空格 / 反斜杠 / 非 ASCII / 单引
+        # 号）包成单引号字面量后，整条唤醒行经 shlex.split 读回时路径
+        # 仍是一个词、逐字还原（不丢空格、不做变量展开、不裂词）。
+        # cli_path 与 repo_root 两个槽位逐一验证。
+        for path in ("$HOME/x y", "C:\\repo", "/仓库", "/o'brien"):
+            for slot in ("cli_path", "repo_root"):
+                if slot == "cli_path":
+                    line = wake_message("t-9", "/r", path, "c0ffee01")
+                else:
+                    line = wake_message("t-9", path, "cli.py", "c0ffee01")
+                parts = shlex.split(line)
+                self.assertEqual(parts.count(path), 1,
+                                 (slot, path, parts))
+                self.assertIn(path, parts, (slot, path, parts))
 
 
 class WakeMessageTests(unittest.TestCase):
@@ -651,9 +810,28 @@ class WakeMessageTests(unittest.TestCase):
             "[glm-conductor wake] task t-9: run python3 cli.py"
             " wake t-9 --resume --carrier c0ffee01 --repo /r")
 
+    def test_spaced_paths_quoted_rest_of_line_unchanged(self):
+        # L9：含空格的 cli_path / repo_root 单引号包字面量，行的其余
+        # 部分与既有输出一致
+        self.assertEqual(
+            wake_message("t-9", "/r repo",
+                         "C:/Users/Me Myself/z/cli.py", "c0ffee01"),
+            "[glm-conductor wake] task t-9: run python3"
+            " 'C:/Users/Me Myself/z/cli.py' wake t-9 --resume --carrier"
+            " c0ffee01 --repo '/r repo'")
+
+    def test_quote_inside_path_becomes_quote_form(self):
+        # 路径内嵌单引号 → '"'"' 转写；command 的 echo 参数经
+        # shell_single_quote 整体包字面量后引号逐字保真
+        self.assertEqual(
+            wake_message("t-9", "/o'brien", "cli.py", "c0ffee01"),
+            "[glm-conductor wake] task t-9: run python3 cli.py"
+            " wake t-9 --resume --carrier c0ffee01"
+            " --repo '/o'\"'\"'brien'")
+
 
 class PlanTimerTests(unittest.TestCase):
-    """plan_timer 与 arm_instruction 第 6-9 步的逐字对齐（parity）。"""
+    """plan_timer 与 arm_instruction 第 8-11 步的逐字对齐（parity）。"""
 
     def test_no_reset_at_parity(self):
         # reset_at=None：arm 给 none/no_reset_at，plan_timer 给

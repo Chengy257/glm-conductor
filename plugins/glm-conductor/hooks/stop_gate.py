@@ -18,35 +18,36 @@
     副本，需要的名字在函数内按名导入。
     摘要：
       0. 终态任务 → allow（已结束，无可评估）；
-      1. writer_guard：被其他任务持有 → 拦截并点名持有者 task_id；没
-         有持有者且任务仍持有活预约批次 → 拦截（missing writer
-         reservation——先核实并恢复预约）；
+      1. writer_guard：被其他任务持有 → 拦截并点名持有者 task_id；
       观测（整个判定只做这一次）：delivery.observe(root, base_head=
       repository.start_head) + ownership.scope_report 三桶；
       2. cancel：取消请求已登记未确认 → 按批次事实分三支（在途 → 停
          run 登记 result 后 finish cancel；预约未提交 / 提交未知 → 显
          式释放；否则直接 finish cancel）；
-      3. submit（无状态事实）：run.state == "unknown" → 拦截（先核实
+      3. writer_guard（missing writer reservation 分支，排序在 cancel
+         之后）：没有持有者且任务仍持有活预约批次 → 拦截（完成前必须
+         仍持有守卫；无预约记账放行）；
+      4. submit（无状态事实）：run.state == "unknown" → 拦截（先核实
          再登记，不重派）；
-      4. 在途放行：先问延续性：自动续跑任务有活干而计时器没武装好
-         （unarmed / expired / 载体进程不在）→ block continuity（恰一
-         条重武装理由）；评估不出（配置坏 / 文件读不出）→ 绝不拦。有
-         running 的 run → pass 放行不完成，detail 带批次号 / run_id、
-         可能为空的越界路径清单 out_of_scope，自动续跑任务再带
-         continuity 键（{state, reason, liveness}），提示归本外壳；
-      4. submit：已预约未提交 → 拦截（提交并 launch 或显式释放）；提
-         交结果未知 → 拦截（先核实再处置，不重派）；
-      5. ownership：实际改动 ⊆ blocks ownership scope 并集；
-      6. 无 run 拦截：没有任何带 run 的批次 → block（check 名复用
+      5a. 在途放行：先问延续性：自动续跑任务有活干而计时器没武装好
+          （unarmed / expired / 载体进程不在）→ block continuity（恰一
+          条重武装理由）；评估不出（配置坏 / 文件读不出）→ 绝不拦。
+          有 running 的 run → pass 放行不完成，detail 带批次号 / run_id、
+          可能为空的越界路径清单 out_of_scope，自动续跑任务再带
+          continuity 键（{state, reason, liveness}），提示归本外壳；
+      5b. submit：已预约未提交 → 拦截（提交并 launch 或显式释放）；提
+          交结果未知 → 拦截（先核实再处置，不重派）；
+      6. ownership：实际改动 ⊆ blocks ownership scope 并集；
+      7. 无 run 拦截：没有任何带 run 的批次 → block（check 名复用
          "validation"）；
-      7. validation：passed、覆盖全部带 run 批次且交付未变；
-      8. review：final_review 为 True 时，verdict 必须 ship 且交付一
-         致；pending 且交付一致 → 先问延续性（同第 4 步的 hold，block
+      8. validation：passed、覆盖全部带 run 批次且交付未变；
+      9. review：final_review 为 True 时，verdict 必须 ship 且交付一
+         致；pending 且交付一致 → 先问延续性（同第 5a 步的 hold，block
          continuity 可拦）→ pass 放行不完成（终审进行中）；pending 被
          中断 → 拦截（先续接 / 读转录，确无裁决才重派）。
     fix-first / rethink 永不满足完成；验收 / 评审的新鲜度统一锚定 Git
     交付身份（清单相等口径）；无任何实施 run 的任务同样永不满足（第
-    6 步拦截）。
+    7 步拦截）。
 
 触发域：
     账本根 discover_tasks 的 active 桶中 status == "active" 的 v3

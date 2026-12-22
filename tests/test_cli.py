@@ -24,6 +24,11 @@ auto_approve_workflow 的 null（TestConfig）。
 v3.2.0 补救（p0-hooks-hardening，M10）覆盖：doctor 在
 auto_approve_workflow 为 path / all（不查账本与信任清单的宽档）时
 记 warn 并点名档位，conductor / off 保持 ok（TestDoctor）。
+
+v3.2.0 补救（p1-fix-wake-budget）覆盖：wake --resume（带与不带
+--carrier）在任何写盘之前核实 resume.count / resume.max 是普通
+int——坏值（str / null / bool / 浮点）退出码 2、error 点名坏键与
+任务、账本字节不变、零 journal 事件（TestWakeResumeBudgetGuard）。
 """
 
 import io
@@ -2561,6 +2566,102 @@ class TestWake(CliCase):
             tzinfo=timezone.utc)
         self.assertGreater(
             wake_moment, datetime(2026, 9, 1, 10, 0, tzinfo=timezone.utc))
+
+
+class TestWakeResumeBudgetGuard(CliCase):
+    """resume 预算字段损坏的拒绝面（p1-fix-wake-budget）：wake --resume
+    （带与不带 --carrier）在任何写盘之前核实 resume.count / resume.max
+    是普通 int——坏值（str / null / bool / 浮点）一律退出码 2、error
+    点名坏键与任务、账本字节不变、零 journal 事件。"""
+
+    def damage_resume(self, task_id, **overrides):
+        """手改账本 resume 块的 count / max（不经任何写入口的直写）。"""
+        path = (Path(self.repo) / ".glm-conductor" / "tasks" / task_id
+                / "state.json")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["resume"].update(overrides)
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def assert_wake_refused(self, task_id, *keys, extra_args=()):
+        """wake --resume 拒绝面：退出码 2、error 点名每个坏键与任务、
+        账本字节不变、journal 事件零增。"""
+        before_bytes = self.state_bytes(task_id)
+        before_events = journal.read_events(self.repo, task_id)
+        code, p = self.run_cli("wake", task_id, "--resume", *extra_args,
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("error", p)
+        for key in keys:
+            self.assertIn(key, p["error"])
+        self.assertIn(task_id, p["error"])
+        self.assertEqual(self.state_bytes(task_id), before_bytes)
+        self.assertEqual(journal.read_events(self.repo, task_id),
+                         before_events)
+        return p
+
+    def test_wake_resume_damaged_count_refused_without_carrier(self):
+        # count 坏值（"2" / null / true / 1.5）不带载体 → 退出码 2，
+        # error 点名 resume.count 与任务，账本与 journal 原样
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        for bad_count in ("2", None, True, 1.5):
+            self.damage_resume("t-1", count=bad_count)
+            self.assert_wake_refused("t-1", "resume.count")
+
+    def test_wake_resume_damaged_max_refused_without_carrier(self):
+        # max 坏值（"3" / null / false）不带载体 → 同一拒绝面，error
+        # 点名 resume.max
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        for bad_max in ("3", None, False):
+            self.damage_resume("t-1", max=bad_max)
+            self.assert_wake_refused("t-1", "resume.max")
+
+    def test_wake_resume_damaged_count_refused_with_carrier(self):
+        # 带载体（--resume --carrier <id>）的应答同样拒绝：坏值在任何
+        # 记账（record_wake_fired）之前被拦下，wake_state 保持 armed
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.run_cli("wake", "t-1", "--armed", "bg-1",
+                     "--wake-at", EXPECTED_WAKE_AT, "--repo", self.repo)
+        for bad_count in ("2", None, True, 1.5):
+            self.damage_resume("t-1", count=bad_count)
+            self.assert_wake_refused(
+                "t-1", "resume.count", extra_args=("--carrier", "bg-1"))
+            loaded = state.load_state(self.repo, "t-1")
+            self.assertEqual(loaded["resume"]["wake_state"], "armed")
+
+    def test_wake_resume_both_keys_damaged_named_together(self):
+        # 两键同坏 → 同一 error 内点名 resume.count, resume.max
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.damage_resume("t-1", count="2", max="3")
+        code, p = self.run_cli("wake", "t-1", "--resume",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("resume.count, resume.max", p["error"])
+        self.assertIn("t-1", p["error"])
+
+    def test_wake_resume_damaged_refusal_spans_no_write_entry(self):
+        # 拒绝零落盘的 journal 侧写：拒绝前后事件清单逐条一致（无
+        # wake_resumed / wake_fired / status 类事件混入）
+        blocks = self.blocks_file()
+        self.run_cli("start", "t-1", "goal", "--blocks", blocks,
+                     "--repo", self.repo)
+        self.damage_resume("t-1", count="2")
+        before = [e.get("event") for e in
+                  journal.read_events(self.repo, "t-1")]
+        code, p = self.run_cli("wake", "t-1", "--resume",
+                               "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("resume.count", p["error"])
+        after = [e.get("event") for e in
+                 journal.read_events(self.repo, "t-1")]
+        self.assertEqual(after, before)
 
 
 class TestContinuityGate(CliCase):

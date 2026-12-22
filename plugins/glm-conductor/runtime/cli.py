@@ -1817,7 +1817,9 @@ def _cmd_wake(args):
     plan（单独给出）/ register（--armed + --wake-at）/ fired（
     --carrier；载体已被某未完成任务收编时按该任务的 wake <task_id>
     --resume --carrier <id> 应答，输出多带 line: "pre_task" 键）。
-    --resume 与只读形态的输出增加 next_action（recovery.next_action）。"""
+    --resume 与只读形态的输出增加 next_action（recovery.next_action）。
+    resume 预算字段损坏（resume.count / resume.max 非普通 int）在任何
+    写盘之前拒绝：退出码 2，error 点名坏键与任务，零落盘。"""
     positions, flags, _multi = _parse_args(
         "wake", args,
         value_flags=("--armed", "--wake-at", "--carrier", "--repo"),
@@ -1983,6 +1985,12 @@ def _cmd_wake(args):
         mode = block.get("mode")
         count = block.get("count", 0)
         mx = block.get("max", 0)
+        bad = [name for name, value in (("resume.count", count),
+                                        ("resume.max", mx))
+               if isinstance(value, bool) or not isinstance(value, int)]
+        if bad:
+            raise ValueError(messages.CLI_WAKE_RESUME_BUDGET_DAMAGED
+                             % (task_id, ", ".join(bad), task_id))
         action_word = "resume"
         if carrier is not None:
             # 带载体：唤醒到点时任务的下一步动作决定计数档（WORK_

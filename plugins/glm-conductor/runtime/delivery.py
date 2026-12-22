@@ -194,6 +194,15 @@ def _decode(bytes_value) -> str:
     return bytes_value.decode("utf-8", errors="replace")
 
 
+def is_conductor_internal(path) -> bool:
+    """path（正斜杠相对路径）是否在编排器自身的 .glm-conductor 目录下。
+
+    该目录自身及其下路径一律不算用户仓库改动——observe 的 facts 过滤与
+    ownership.scope_report 的候选过滤共用这一条规则。
+    """
+    return path == ".glm-conductor" or path.startswith(".glm-conductor/")
+
+
 def _copy_observation(observation) -> dict:
     """观测结果复制（facts 数组与每条事实 dict 都换新；调用方改动不
     污染共享缓存。十二键的值都是标量，dict 浅复制足够）。"""
@@ -491,21 +500,43 @@ def _fetch_blob_texts(repo_root, oids) -> dict:
 
 
 def _hash_paths(repo_root, paths) -> dict:
-    """批量求工作区文件的真实对象号：一次 git hash-object --stdin-paths
-    （不带 -w，只读；新行分隔路径，输出顺序与输入一致）。返回
-    {path: oid}。"""
+    """批量求工作区文件的真实对象号（不带 -w，只读）。返回 {path: oid}。
+
+    --stdin-paths 以换行分隔路径：文件名里含换行 / 回车的路径无法
+    安全地进批（会破坏逐行配对），这一类逐个用 `git hash-object --
+    <path>`（参数数组不经 shell，"--" 后参数不再是选项位）求值；
+    其余路径保持一次批调用（--stdin-paths，无名字含换行时恒一次
+    git 调用，输出顺序与输入一致）。结果键序 = 输入顺序，每个输入
+    路径恰一条记录。
+    """
     ordered = list(paths)
     if not ordered:
         return {}
-    payload = "".join(p + "\n" for p in ordered).encode("utf-8")
-    stdout = _run_git(repo_root, ["hash-object", "--stdin-paths"],
-                      "hash-object --stdin-paths", input_bytes=payload)
-    lines = [line for line in _decode(stdout).splitlines() if line != ""]
-    if len(lines) != len(ordered):
-        raise DeliveryError(
-            "git hash-object returned %d oids for %d paths (repo=%s)"
-            % (len(lines), len(ordered), repo_root))
-    return dict(zip(ordered, lines))
+    plain = [p for p in ordered if "\n" not in p and "\r" not in p]
+    odd = [p for p in ordered if "\n" in p or "\r" in p]
+    results = {}
+    if plain:
+        payload = "".join(p + "\n" for p in plain).encode("utf-8")
+        stdout = _run_git(repo_root, ["hash-object", "--stdin-paths"],
+                          "hash-object --stdin-paths", input_bytes=payload)
+        lines = [line for line in _decode(stdout).splitlines() if line != ""]
+        if len(lines) != len(plain):
+            raise DeliveryError(
+                "git hash-object returned %d oids for %d paths (repo=%s)"
+                % (len(lines), len(plain), repo_root))
+        results.update(zip(plain, lines))
+    for path in odd:
+        # --stdin-paths is newline-separated: a name with a line break in
+        # it cannot travel in the batch, so each one is asked for on its own
+        stdout = _run_git(repo_root, ["hash-object", "--", path],
+                          "hash-object (single path)")
+        oid = _decode(stdout).strip()
+        if oid == "" or "\n" in oid:
+            raise DeliveryError(
+                "git hash-object returned no single oid for a path (repo=%s)"
+                % (repo_root,))
+        results[path] = oid
+    return {path: results[path] for path in ordered}
 
 
 def _empty_tree_oid(repo_root) -> str:
@@ -730,8 +761,7 @@ def _observe_impl(repo_root, base_head):
     # `.glm-conductor` 目录自身及其下路径一律不出现在 facts（编排器
     # 自身账本，不属于用户仓库改动；与 git_touched_files 豁免同口径）
     facts = [fact for fact in facts
-             if not (fact["path"] == ".glm-conductor"
-                     or fact["path"].startswith(".glm-conductor/"))]
+             if not is_conductor_internal(fact["path"])]
     facts.sort(key=lambda item: (item["path"], item["layer"]))
     return {
         "head": head,
@@ -755,17 +785,30 @@ def commit_summary(repo_root, base_head, limit=50) -> list:
     """基线到当前 HEAD 的已提交摘要（只读）。
 
     返回 [{"oid", "subject"}]，最多 limit 条，新的在前（git log 缺省
-    顺序）。base_head 为 None → 空清单；非 None 且不是完整 git 对象号
+    顺序）。limit 为 int（bool 除外）时：count = max(int(limit), 0)，
+    log 恒带 -n <count>（由 git 侧截断，不再整段打印后 Python 侧切
+    片）；count == 0 → 空清单，不发起任何 git 调用。其余 limit（如
+    None）：不带 -n（无界），返回前按 entries[:limit] 截断。
+    base_head 为 None → 空清单；非 None 且不是完整 git 对象号
     （40 / 64 位十六进制）→ DeliveryError（在任何 git 调用之前拒绝）；
     解析失败（非零返回码，含基线不可解析 / 超出仓库历史）→ 空清单。
-    格式串用 %H%x00%s%x00（NUL 分隔），不与 -z 混用。"""
+    格式串用 %H%x00%s%x00（NUL 分隔），不与 -z 混用。主题为空的提交
+    保留为 {"oid": oid, "subject": ""}，只有空对象号跳过（L11：不再
+    丢弃空主题提交）。"""
     base_head = _require_oid(base_head, "base_head")
     if base_head is None:
         return []
+    count = None
+    if isinstance(limit, int) and not isinstance(limit, bool):
+        count = max(int(limit), 0)
+        if count == 0:
+            return []
+    args = ["log"]
+    if count is not None:
+        args += ["-n", str(count)]
+    args += ["--format=%H%x00%s%x00", "%s..HEAD" % base_head, "--"]
     code, stdout, _stderr = spawn_git(
-        repo_root,
-        ["log", "--format=%H%x00%s%x00", "%s..HEAD" % base_head, "--"],
-        "commit summary (git log base..HEAD)")
+        repo_root, args, "commit summary (git log base..HEAD)")
     if code != 0:
         return []
     fields = _decode(stdout).split("\x00")
@@ -773,7 +816,9 @@ def commit_summary(repo_root, base_head, limit=50) -> list:
     for index in range(0, max(0, len(fields) - 1), 2):
         oid = fields[index]
         subject = fields[index + 1]
-        if oid == "" or subject == "":
+        if oid == "":
             continue
         entries.append({"oid": oid, "subject": subject})
+    if count is not None:
+        return entries
     return entries[:limit]

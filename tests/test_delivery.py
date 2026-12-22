@@ -14,7 +14,11 @@ compare（observed_at 忽略）/ 未合并冲突阻塞 / `.glm-conductor/` 豁
 一次子进程）/ base_head 必须是完整 git 对象号（H4：非对象号在任何
 git 调用之前 DeliveryError、注入目标文件不存在；None 与 40/64 hex
 对象号放行）/ 修订参数以 "--" 结尾（committed 层 diff 与
-commit_summary 的 log）。
+commit_summary 的 log）/ _hash_paths 分流（名字含换行 / 回车的路径
+逐个 `git hash-object -- <path>`，普通名字保持一次 --stdin-paths
+批；单路径调用空输出 → DeliveryError）/ commit_summary 的
+`-n <limit>` 截断、空主题提交保留为 subject==""、limit=0 无 git 调
+用、limit=None 无 -n。
 
 全部离线：git fixture 在 tempfile.TemporaryDirectory 内（git init +
 config + 初始提交，subprocess 调 git），绝不触碰仓库内真实账本；
@@ -831,6 +835,71 @@ class TestCommitSummary(GitRepoFixture):
             delivery.commit_summary(
                 self.repo, "e" * 40), [])
 
+    def test_log_gets_n_limit_and_ends_with_dash_dash(self):
+        for subject in ("commit one", "commit two"):
+            (self.repo / "f.txt").write_bytes(
+                (subject + "\n").encode("utf-8"))
+            run_git(self.repo, "add", ".")
+            run_git(self.repo, "commit", "-m", subject)
+        calls = []
+        original = delivery.spawn_git
+
+        def recording(repo_root, args, purpose, input_bytes=None):
+            calls.append(list(args))
+            return original(repo_root, args, purpose, input_bytes)
+
+        with mock.patch.object(delivery, "spawn_git", side_effect=recording):
+            entries = delivery.commit_summary(self.repo, self.base, limit=2)
+        self.assertEqual([e["subject"] for e in entries],
+                         ["commit two", "commit one"])
+        log_calls = [args for args in calls if args and args[0] == "log"]
+        self.assertTrue(log_calls, repr(calls))
+        args = log_calls[0]
+        self.assertIn("-n", args)
+        self.assertEqual(args[args.index("-n") + 1], "2")
+        self.assertEqual(args[-1], "--")
+
+    def test_limit_zero_returns_empty_without_git_call(self):
+        with mock.patch.object(delivery, "spawn_git",
+                               side_effect=AssertionError(
+                                   "spawn_git must not be called")):
+            self.assertEqual(
+                delivery.commit_summary(self.repo, self.base, limit=0), [])
+
+    def test_limit_none_has_no_n_flag(self):
+        (self.repo / "f.txt").write_bytes(b"one\n")
+        run_git(self.repo, "add", ".")
+        run_git(self.repo, "commit", "-qm", "first delivery commit")
+        calls = []
+        original = delivery.spawn_git
+
+        def recording(repo_root, args, purpose, input_bytes=None):
+            calls.append(list(args))
+            return original(repo_root, args, purpose, input_bytes)
+
+        with mock.patch.object(delivery, "spawn_git", side_effect=recording):
+            entries = delivery.commit_summary(self.repo, self.base, limit=None)
+        self.assertEqual([e["subject"] for e in entries],
+                         ["first delivery commit"])
+        log_calls = [args for args in calls if args and args[0] == "log"]
+        self.assertTrue(log_calls, repr(calls))
+        self.assertNotIn("-n", log_calls[0])
+        self.assertEqual(log_calls[0][-1], "--")
+
+    def test_empty_subject_commit_is_kept(self):
+        (self.repo / "f.txt").write_bytes(b"one\n")
+        run_git(self.repo, "add", ".")
+        run_git(self.repo, "commit", "-qm", "normal")
+        # 空主题提交（--allow-empty-message -m ""；无暂存改动故再带
+        # --allow-empty 制造空提交）——不再被丢弃，保留为 subject == ""
+        run_git(self.repo, "commit", "--allow-empty", "--allow-empty-message",
+                "-m", "")
+        entries = delivery.commit_summary(self.repo, self.base)
+        self.assertEqual([e["subject"] for e in entries], ["", "normal"])
+        empty = entries[0]
+        self.assertEqual(empty["oid"], self.head())
+        self.assertEqual(sorted(empty.keys()), ["oid", "subject"])
+
 
 # —— 16. base_head 必须是完整 git 对象号（H4）——
 
@@ -927,6 +996,106 @@ class TestRevisionTerminator(GitRepoFixture):
         log_calls = [args for args in calls if args and args[0] == "log"]
         self.assertTrue(log_calls, repr(calls))
         self.assertEqual(log_calls[0][-1], "--")
+
+
+# —— 18. _hash_paths 分流：名字含换行 / 回车不走批（M6）——
+
+class TestHashPathsSplit(TempDirCase):
+    """_hash_paths 分流：普通名字保持一次 --stdin-paths 批（M6 接口
+    不变式：无换行名 → 恰一次 git 调用、返回同样的 dict）；名字含
+    \\n / \\r 的路径逐个 `git hash-object -- <path>`（--stdin-paths
+    以换行分隔路径，名字带换行会破坏逐行配对）。"""
+
+    def test_plain_names_make_one_batch_call_and_same_dict(self):
+        records = []
+
+        def fake_run_git(repo_root, args, purpose, input_bytes=None):
+            records.append((list(args), input_bytes))
+            return b"oid-a\noid-b\n"
+
+        with mock.patch.object(delivery, "_run_git",
+                               side_effect=fake_run_git):
+            result = delivery._hash_paths("r", ["a.txt", "b.txt"])
+        self.assertEqual(len(records), 1)  # 恰一次 git 调用
+        self.assertEqual(records[0][0], ["hash-object", "--stdin-paths"])
+        self.assertEqual(records[0][1], b"a.txt\nb.txt\n")
+        self.assertEqual(result, {"a.txt": "oid-a", "b.txt": "oid-b"})
+        self.assertEqual(list(result), ["a.txt", "b.txt"])  # 输入序
+
+    def test_split_batch_and_single_path_calls(self):
+        records = []
+
+        def fake_run_git(repo_root, args, purpose, input_bytes=None):
+            records.append((list(args), input_bytes))
+            if "--stdin-paths" in args:
+                return b"oid-a\noid-d\n"
+            return b"oid-b\n"
+
+        with mock.patch.object(delivery, "_run_git",
+                               side_effect=fake_run_git):
+            result = delivery._hash_paths(
+                "r", ["a.txt", "b\nc.txt", "d.txt"])
+        self.assertEqual(
+            list(result), ["a.txt", "b\nc.txt", "d.txt"])  # 输入序
+        self.assertEqual(result, {"a.txt": "oid-a", "b\nc.txt": "oid-b",
+                                  "d.txt": "oid-d"})
+        batch_calls = [r for r in records if "--stdin-paths" in r[0]]
+        single_calls = [r for r in records
+                        if r[0][:2] == ["hash-object", "--"]]
+        self.assertEqual(len(batch_calls), 1)
+        self.assertEqual(len(single_calls), 1)
+        self.assertEqual(single_calls[0][0],
+                         ["hash-object", "--", "b\nc.txt"])
+        # 批 payload 只携带普通名字
+        self.assertEqual(batch_calls[0][1], b"a.txt\nd.txt\n")
+
+    def test_carriage_return_name_goes_single_path_too(self):
+        records = []
+
+        def fake_run_git(repo_root, args, purpose, input_bytes=None):
+            records.append((list(args), input_bytes))
+            if "--stdin-paths" in args:
+                return b"oid-a\n"
+            return b"oid-r\n"
+
+        with mock.patch.object(delivery, "_run_git",
+                               side_effect=fake_run_git):
+            result = delivery._hash_paths("r", ["a.txt", "e\rf.txt"])
+        singles = [r for r in records if r[0][:2] == ["hash-object", "--"]]
+        self.assertEqual(singles[0][0], ["hash-object", "--", "e\rf.txt"])
+        self.assertEqual(result, {"a.txt": "oid-a", "e\rf.txt": "oid-r"})
+
+    def test_single_path_empty_output_raises(self):
+        def fake_run_git(repo_root, args, purpose, input_bytes=None):
+            if "--stdin-paths" in args:
+                return b"oid-a\n"
+            return b""  # 单路径调用空输出
+
+        with mock.patch.object(delivery, "_run_git",
+                               side_effect=fake_run_git):
+            with self.assertRaises(delivery.DeliveryError) as ctx:
+                delivery._hash_paths("r", ["a.txt", "x\ny.txt"])
+        self.assertIn("no single oid", str(ctx.exception))
+
+
+# —— 19. _hash_paths 真实 git：换行名字与直连 hash-object 一致（M6）——
+
+@unittest.skipUnless(shutil.which("git") and os.name != "nt",
+                     "needs git; Windows refuses a newline in file names")
+class TestHashPathsNewlineNameRealGit(GitRepoFixture):
+
+    def test_newline_name_hashed_individually_matches_direct_git(self):
+        odd_name = "b\nc.txt"
+        try:
+            self.write(odd_name, b"odd content\n")
+        except OSError:
+            self.skipTest("file system refuses a newline in a file name")
+        expected = run_git(self.repo, "hash-object", "--", odd_name).strip()
+        result = delivery._hash_paths(str(self.repo), ["base.txt", odd_name])
+        self.assertEqual(result[odd_name], expected)
+        # 普通名字同批、键序 = 输入序
+        self.assertEqual(list(result), ["base.txt", "b\nc.txt"])
+        self.assertTrue(result["base.txt"])
 
 
 if __name__ == "__main__":

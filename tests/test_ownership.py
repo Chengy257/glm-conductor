@@ -8,6 +8,11 @@
 git_touched_files 的用例需要真实 git 仓库 fixture（tempdir 内
 git init + config + add/commit，subprocess 调 git）；环境无 git
 可执行时自动 skipTest（CI 有 git，正常执行）。
+
+scope_report 的用例为纯装置构造（无 git）：`.glm-conductor/` 下的
+候选（路径自身或 rename 的 orig_path）不进任何桶（M5）；Windows 上
+scope 匹配大小写不敏感、报告路径保持 git 原样大小写（L11）；大小写
+敏感断言在 Windows 上 skip（行为仅存在于大小写敏感的 POSIX）。
 """
 
 import sys, unittest
@@ -465,3 +470,93 @@ class TestScopeReport(unittest.TestCase):
         self.assertEqual(report["in_scope"], ["src/auth/x.ts"])
         self.assertEqual(report["out_of_scope"], [])
         self.assertEqual(report["pre_existing"], [])
+
+
+class TestScopeReportConductorInternal(unittest.TestCase):
+    """`.glm-conductor/` 下的候选不进任何桶（M5）：与 delivery.observe
+    的 facts 过滤共用 delivery.is_conductor_internal 这一条规则。"""
+
+    def test_rename_out_of_conductor_dir_in_scope_once(self):
+        # rename 出编排器目录：orig_path 在 .glm-conductor/ 下 → 只按
+        # 新路径分桶（内部路径不进 out_of_scope，不重复计数）
+        fact = _fact("docs/x.md", "committed", "R",
+                     orig_path=".glm-conductor/x", index_oid="b" * 40)
+        report = ownership.scope_report([fact], ["docs/**"], [])
+        self.assertEqual(report["in_scope"], ["docs/x.md"])
+        self.assertEqual(report["out_of_scope"], [])
+        self.assertNotIn(".glm-conductor/x", report["in_scope"])
+        self.assertNotIn(".glm-conductor/x", report["out_of_scope"])
+        self.assertEqual(report["pre_existing"], [])
+
+    def test_internal_path_lands_in_no_bucket_not_even_pre_existing(self):
+        # 路径自身在 .glm-conductor/ 下：与起始快照全等也不豁免进
+        # pre_existing——三个桶全空
+        record = _fact(".glm-conductor/x", "worktree", "M",
+                       worktree_oid="a" * 40)
+        report = ownership.scope_report([record], ["src/**"], [dict(record)])
+        self.assertEqual(report["in_scope"], [])
+        self.assertEqual(report["out_of_scope"], [])
+        self.assertEqual(report["pre_existing"], [])
+
+    def test_rename_into_conductor_dir_contributes_nothing(self):
+        # rename 进编排器目录（新路径是内部路径）：整条事实按路径自
+        # 身跳过，外部 orig_path 也不单独分桶（真实观测里 observe 已
+        # 把 path 在 .glm-conductor/ 下的事实整体过滤）
+        fact = _fact(".glm-conductor/y", "committed", "R",
+                     orig_path="docs/old.md", index_oid="b" * 40)
+        report = ownership.scope_report([fact], ["docs/**"], [])
+        self.assertEqual(report, {"in_scope": [], "out_of_scope": [],
+                                  "pre_existing": []})
+
+    def test_paths_outside_stay_bucketed_as_today(self):
+        # 对照（M5 接口不变式）：路径与 orig_path 都在 .glm-conductor/
+        # 之外 → 分桶与既有口径完全一致
+        fact = _fact("docs/x.md", "committed", "R",
+                     orig_path="docs/old.md", index_oid="b" * 40)
+        report = ownership.scope_report([fact], ["docs/x.md"], [])
+        self.assertEqual(report["in_scope"], ["docs/x.md"])
+        self.assertEqual(report["out_of_scope"], ["docs/old.md"])
+        self.assertEqual(report["pre_existing"], [])
+
+
+class TestScopeReportCaseSensitivity(unittest.TestCase):
+    """Windows 文件系统大小写不敏感 → scope 匹配在其上大小写不敏感
+    （L11）；报告路径保持 git 给出的原样大小写。"""
+
+    def test_compile_flags_follow_case_insensitive_fs(self):
+        # 两个 re.compile 都按 _CASE_INSENSITIVE_FS 决定 flag：Windows
+        # 上带 IGNORECASE，POSIX 上不带任何 flag（大小写敏感）
+        for pattern in ("README.md", "src/*.ts"):
+            compiled = ownership.compile_pattern(pattern)
+            self.assertEqual(
+                bool(compiled.flags & re.IGNORECASE),
+                ownership._CASE_INSENSITIVE_FS,
+                msg="flag mismatch for %r" % (pattern,))
+
+    @unittest.skipIf(os.name != "nt",
+                     "case-insensitive scope match is Windows-only"
+                     " behaviour (the Windows file system is"
+                     " case-insensitive)")
+    def test_windows_scope_covers_case_variant(self):
+        # scope README.md 覆盖 git 报告的 readme.md；报告路径保持
+        # git 的原样大小写（不归一、不改写）
+        fact = _fact("readme.md", "worktree", "M", worktree_oid="d" * 40)
+        report = ownership.scope_report([fact], ["README.md"], [])
+        self.assertEqual(report["in_scope"], ["readme.md"])
+        self.assertEqual(report["out_of_scope"], [])
+        self.assertNotIn("README.md", report["in_scope"])
+
+    @unittest.skipIf(os.name == "nt",
+                     "the case-sensitive scope match exists only on"
+                     " POSIX; on Windows the file system is"
+                     " case-insensitive so scopes match"
+                     " case-insensitively (_CASE_INSENSITIVE_FS)")
+    def test_posix_scope_match_is_case_sensitive(self):
+        fact = _fact("readme.md", "worktree", "M", worktree_oid="d" * 40)
+        report = ownership.scope_report([fact], ["README.md"], [])
+        self.assertEqual(report["out_of_scope"], ["readme.md"])
+        self.assertEqual(report["in_scope"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,6 +6,8 @@
   - 家族词汇事实源：resolver._PROVIDER_ORDER 恰为 ("zai", "bigmodel")
     及其装配顺序（family 词汇的单一事实源；credentials 常量已随
     describe_modes / discover_families 一并退役）；
+  - 凭据来源路由（M12）：PROVIDER_NAMES_BY_CREDENTIAL_SOURCE 把
+    zcode-provider 来源限定到 bigmodel（探测名单过滤的常量锚定）；
   - family 输出面：provider 层取探测名；cache 层取缓存 provider 键
     （fresh / stale 同口径）；无数据 → None；未知缓存 provider 键
     → None；
@@ -60,6 +62,12 @@ class FamilyVocabularyTest(unittest.TestCase):
         self.assertEqual(resolver._KNOWN_FAMILIES,
                          tuple(name for name, _cls in
                                resolver._PROVIDER_ORDER))
+
+    def test_zcode_provider_source_maps_to_bigmodel_only(self):
+        # M12 常量锚定：zcode-provider 来源只允许 bigmodel；未收录
+        # 来源（env / None）不在映射表内 → 不过滤
+        self.assertEqual(resolver.PROVIDER_NAMES_BY_CREDENTIAL_SOURCE,
+                         {"zcode-provider": ("bigmodel",)})
 
 
 class FakeProvider(object):

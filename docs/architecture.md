@@ -109,7 +109,7 @@ A batch record has `batch` (a local ordinal, monotonic, never reused), `kind` (`
 
 One record per path per layer with status, `orig_path` for renames and copies, and both sides' mode and object id. The identity is `head + branch + facts`, compared by list equality: any Git-visible change — a commit, a mode flip, a rename — changes it. `git hash-object` runs without `-w`; nothing is written to the object store. Unsupported Git states (unmerged entries, unreadable submodules) raise `DeliveryError` instead of being ignored.
 
-`ownership.scope_report` sorts the observed facts into three buckets: `in_scope` (inside the blocks' ownership union), `out_of_scope` (blocks the guard), and `pre_existing` (identical to the `dirty_at_start` baseline recorded when the task started, exempt).
+`ownership.scope_report` sorts the observed facts into three buckets: `in_scope` (inside the blocks' ownership union), `out_of_scope` (blocks the guard), and `pre_existing` (identical to the `dirty_at_start` baseline recorded when the task started, exempt). A path under `.glm-conductor/` is in none of the three buckets, whichever side of a rename it is on. On Windows the scope patterns match case-insensitively.
 
 ## Journal
 
