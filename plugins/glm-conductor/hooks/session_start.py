@@ -34,7 +34,9 @@
 stdin 纪律：
     SessionStart 事件输入（source matcher 值等）不消费——事件发生即
     工作。stdin 读取只做容错（空串 / 非法 JSON / 读取异常一律不影响
-    流程，与既有钩子外壳的 read_payload 同口径）。
+    流程，与既有钩子外壳的 read_payload 同口径）；最多读
+    MAX_STDIN_BYTES（1 MiB）+ 1 字节，超出部分直接丢弃（M11：大载荷
+    不拖垮钩子）。
 
 会话见证：
     hooks.json 本条目 args 在脚本路径后追加 "${CLAUDE_SESSION_ID}"
@@ -43,8 +45,10 @@ stdin 纪律：
     下）。main 读 sys.argv[1]（可能缺省 / 空串 / 占位原文）：仅当值
     形如 "sess_" 前缀 + 非空余量、且不含 "{"/"}" 占位残留时，把
     {"session_id": <id>, "updated_at": <UTC ISO>} 原子写
-    <repo_root>/.glm-conductor/session-witness.json（json.dump 单行
-    JSON；目录不存在即建；临时文件 + os.replace 原子替换）。
+    <repo_root>/.glm-conductor/session-witness.json（经
+    runtime.durable_io.atomic_write_json：每次调用唯一临时名 + os.
+    replace，仍为单行 JSON 且 session_id 键在前——两个会话同时启动
+    不再共抢一个固定临时名，M14）。
     该见证文件是 OS 载体唤醒命令取会话 id 的唯一可靠来源。fail-open
     同口径：任何异常 / 形态不符 → 跳过见证写、主流程恢复注入照常
     （绝不因见证写失败影响注入）。
@@ -62,6 +66,7 @@ repo_root 口径：
 import json
 import os
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -70,10 +75,44 @@ from pathlib import Path
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PLUGIN_ROOT))
 
+# —— 钩子预算与 stdin 上限（hooks.json SessionStart timeoutMs=5000 的
+#    进程内镜像，不读文件；与 permission_request_workflow 同口径） ——
+HOOK_TIMEOUT_MS = 5000.0
+RESERVE_MS = 600.0
+# stdin 字节上限（M11）：载荷再大也只读这么多，超出部分直接丢弃
+MAX_STDIN_BYTES = 1024 * 1024
+
 # 降级报文模板（fail-open 契约的 stderr 一行；ENFORCEMENT DEGRADED
 # 前缀不变）
 DEGRADED_FAILURE_MESSAGE_TEMPLATE = (
     "ENFORCEMENT DEGRADED: session_start failed: %r\n")
+
+# 恢复上下文被预算截停的降级报文（M11：预算耗尽 → 跳过注入，stdout
+# 恒空，fail-open 不阻塞会话启动）
+BUDGET_EXHAUSTED_MESSAGE = (
+    "ENFORCEMENT DEGRADED: session_start skipped the resume context: "
+    "hook budget exhausted")
+
+
+def warn_stderr(message):
+    """向 stderr 写一行提示（M14：UTF-8 字节写，失败吞掉）。
+
+    走 sys.stderr.buffer 显式 UTF-8 字节写：Windows 管道默认 locale 编
+    码（如 cp936）对非 ASCII 报文可能编码失败——本钩子的降级报文带
+    %r 异常原文，非 ASCII 的仓库路径在文本流上会再抛，把 fail-open 外
+    壳本身打破（M14 的破口）。写入本身也容错——提示失败绝不能反过来
+    让钩子崩溃。
+    """
+    text = message.rstrip("\n") + "\n"
+    try:
+        stream = getattr(sys.stderr, "buffer", None)
+        if stream is not None:
+            stream.write(text.encode("utf-8", "replace"))
+            stream.flush()
+        else:  # 防御：无 buffer（如被重载的文本流）时退回文本写
+            sys.stderr.write(text)
+    except Exception:
+        pass
 
 
 def repo_root():
@@ -83,14 +122,20 @@ def repo_root():
 
 
 def read_stdin_tolerant():
-    """容错读取 stdin 全文并返回（内容不消费，仅为事件形态兼容）。
+    """容错读取 stdin 并返回已解码文本（内容不消费，仅为事件形态兼容）。
 
     SessionStart 的恢复决策只依赖本地任务状态，事件输入（含 source
     matcher 值）一律不解读；读取异常 / 非文本输入返回 ""，绝不因
-    stdin 形态异常降级。
+    stdin 形态异常降级。M11 字节上限：最多读 MAX_STDIN_BYTES + 1 字节
+    （载荷再大也不拖垮钩子），超出部分直接丢弃——本钩子不解读 stdin，
+    截断无损语义。
     """
     try:
-        return sys.stdin.read()
+        stream = getattr(sys.stdin, "buffer", None)
+        if stream is not None:
+            return stream.read(MAX_STDIN_BYTES + 1).decode("utf-8",
+                                                           "replace")
+        return sys.stdin.read(MAX_STDIN_BYTES + 1)
     except Exception:
         return ""
 
@@ -102,9 +147,10 @@ def write_session_witness(raw_session_id):
     仅当 raw_session_id 形如 "sess_" 前缀 + 非空余量、且不含 "{"/"}"
     占位残留（宿主未展开 "${CLAUDE_SESSION_ID}" 模板变量时脚本收到
     占位原文，兜底跳过）才写；载荷 {"session_id": <id>, "updated_at":
-    <UTC ISO>}（json.dump 单行 JSON）原子写 <repo_root>/.glm-conductor/
-    session-witness.json——目录不存在即建，临时文件 + os.replace 原子
-    替换（读者只见完整旧文或完整新文）。任何异常吞掉返回：见证写是
+    <UTC ISO>} 经 runtime.durable_io.atomic_write_json 原子写
+    <repo_root>/.glm-conductor/session-witness.json——目录不存在即
+    建，唯一临时名 + os.replace（读者只见完整旧文或完整新文；两个
+    会话同时启动各自拿唯一临时名，不再共抢固定临时名，M14）。任何异常吞掉返回：见证写是
     纯增量面，OS 载体唤醒命令的会话 id 来源，缺它只降级载体创建，
     与恢复注入零耦合。
     """
@@ -119,14 +165,14 @@ def write_session_witness(raw_session_id):
         witness_dir = Path(repo_root()) / ".glm-conductor"
         witness_dir.mkdir(parents=True, exist_ok=True)
         witness_path = witness_dir / "session-witness.json"
-        tmp_path = witness_dir / "session-witness.json.tmp"
         payload = {
             "session_id": raw,
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh)
-        os.replace(tmp_path, witness_path)
+        # M14: runtime 只在函数内导入——唯一临时名 + os.replace 原子替换
+        import runtime.durable_io
+        runtime.durable_io.atomic_write_json(
+            str(witness_path), payload, indent=None, sort_keys=False)
     except Exception:
         return
 
@@ -143,6 +189,9 @@ def main():
     - 任何异常由模块入口 fail-open 兜底（stderr 降级标记 + exit 0，
       绝不阻塞会话启动）。
     """
+    # 共享单调截止期先行（M11）：5000 ms 宿主预算 − 600 ms 安全余量
+    deadline = time.monotonic() + (HOOK_TIMEOUT_MS - RESERVE_MS) / 1000.0
+
     read_stdin_tolerant()
 
     # 会话见证写：argv[1] 形态合规才落盘；自吞异常，
@@ -153,6 +202,12 @@ def main():
     # import 放在函数内（模块顶部 sys.path 接线已就绪），
     # import 失败会被外层 fail-open 捕获
     from runtime import recovery
+
+    if time.monotonic() >= deadline:
+        # M11：预算耗尽 → 跳过恢复注入（stdout 恒空，stderr 一行降级
+        # 报文，exit 0）——绝不因恢复面的耗时把会话启动拖过宿主硬杀
+        warn_stderr(BUDGET_EXHAUSTED_MESSAGE)
+        return 0
 
     text = recovery.render_resume_context(
         recovery.build_recovery_summary(repo_root()))
@@ -174,5 +229,5 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except Exception as exc:  # fail-open：恢复提示层降级可见，绝不阻塞启动
-        sys.stderr.write(DEGRADED_FAILURE_MESSAGE_TEMPLATE % (exc,))
+        warn_stderr(DEGRADED_FAILURE_MESSAGE_TEMPLATE % (exc,))
         sys.exit(0)

@@ -2399,7 +2399,10 @@ def _cmd_doctor(args):
     （.glm-conductor/quota-cache.json）（自身成功时恒退出 0；任一检
     查 fail → 顶层 "ok": false）。ledger 检查点出 needs_migration 桶
     （最多 5 个目录名，非 0 即 warn）；writer_guard 的 detail 只报持
-    有者任务。"""
+    有者任务；项目文件想放宽而用户级是天花板时（capped 非空）config
+    检查记 warn 并点名被忽略的键；auto_approve_workflow 为 path / all
+    （既不查账本也不查信任清单的宽档）时 auto_approve 检查记 warn 并
+    点名档位（M10）。"""
     positions, flags, _multi = _parse_args(
         "doctor", args,
         value_flags=("--repo",),
@@ -2490,18 +2493,42 @@ def _cmd_doctor(args):
                    "SessionStart, Stop, PermissionRequest"
                    " (all process scripts present)")
 
-    # config + auto_approve（config 失败时 auto_approve 降级为 warn）
+    # config + auto_approve（config 失败时 auto_approve 降级为 warn）；
+    # 项目文件想放宽而用户级是天花板时（capped 非空）→ config 记 warn
+    # 并点名被忽略的键
     try:
-        cfg = config.load_config(repo)
+        cfg_result = config.load_config_with_sources(repo)
+        cfg = cfg_result["config"]
+        capped = cfg_result.get("capped") or []
     except config.ConfigError as exc:
         _check("config", "fail", str(exc))
         _check("auto_approve", "warn", "unavailable: %s" % exc)
         cfg = None
     else:
-        _check("config", "ok",
-               "merged config loaded (user + project layers)")
-        _check("auto_approve", "ok",
-               str(cfg.get("auto_approve_workflow")))
+        if capped:
+            _check("config", "warn",
+                   "merged config loaded; the project file asked for a"
+                   " wider setting than the user level allows for: %s; the"
+                   " user level is the ceiling" % ", ".join(capped))
+        else:
+            _check("config", "ok",
+                   "merged config loaded (user + project layers)")
+        auto_mode = str(cfg.get("auto_approve_workflow"))
+        if auto_mode in ("path", "all"):
+            # M10：path / all 不查账本也不查信任清单（该语义只有用户级
+            # 能选）——启用期间 doctor 记 warn 并点名档位；warn 不是
+            # fail（顶层 ok 不变）
+            if auto_mode == "path":
+                detail = ("path approves any script file inside the"
+                          " repository without consulting the ledger or"
+                          " the user's trust list")
+            else:
+                detail = ("all approves every submission without"
+                          " consulting the ledger or the user's trust"
+                          " list")
+            _check("auto_approve", "warn", detail)
+        else:
+            _check("auto_approve", "ok", auto_mode)
 
     # ledger：非终态任务数 / corrupt 数 / needs_migration 数（corrupt
     # 或 needs_migration 非 0 → warn；needs_migration 点名目录，最多

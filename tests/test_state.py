@@ -10,12 +10,28 @@
     - 各子校验器的正例与错误消息（repository / policy / roles /
       batches / run / delivery / validation / review / cancel /
       resume / schema / status / fix_rounds / blocks）；
-    - 批次两条不变量（活预约至多一个；run_id 全任务唯一）；
+    - repository.start_head 必须是完整 git 对象号（40 / 64 hex）或
+      None（H4：非 str 保留旧错，str 非 oid 用新错 NOT_OID）；
+    - 批次两条不变量（活预约至多一个；run_id 全任务唯一）+ 逐批不
+      变量（released 批次 submit 不得为 unknown）；可选第十键
+      script_sha256（None 或 64 位小写 hex；九键旧账本照旧合法）；
+      第十键叫别的名字仍报 STATE_BATCH_KEYS_MISMATCH；
     - new_task_state 构造形状、浅拷贝与缺参 / 错型 TypeError；
     - 旧账本（pre-3.2）三态：只读可载入 / 写入口拒绝且 mutate 不被
       应用、盘面字节不变 / 进 needs_migration 桶；
     - save/load 往返、损坏拒绝、非法迁移拒绝、终态不可变；
-    - discover_tasks 五分类。
+    - 文件存在而内容是 JSON null → corrupt 而非 missing（fix round 2
+      must-fix，_STATE_MISSING 哨兵区分「文件缺失」与「解析为 null」
+      ：load_state 抛 not-a-dict ValueError、发现进 corrupt 桶、
+      start_task 拒绝且字节不变）；false / 0 / "" / [1, 2] 等其余非
+      对象内容口径不变（corrupt）；
+    - update_task_state(lock_timeout_seconds=...)：None 缺省不传
+      timeout_seconds、非 bool 且 >= 0 的数字转发、非法取值在取锁前
+      抛 ValueError(STATE_TX_LOCK_TIMEOUT_INVALID)；
+    - discover_tasks 五分类；发现先看 schema 后归一标识（L12：缺
+      task_id 的 pre-3.2 旧账本归 needs_migration，schema-3 缺
+      task_id 仍归 corrupt，raw 非 dict 归 corrupt 且 reason 无残留
+      %s）。
 
 仅 Python 3 标准库（unittest + tempfile），零第三方依赖。
 """
@@ -25,6 +41,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 
@@ -311,6 +328,40 @@ class TestValidateState(TempRepoTest):
 
 
 # —— 3. repository ——
+
+class TestRepositoryStartHead(TempRepoTest):
+    """start_head 必须是完整 git 对象号（H4）：40 / 64 位十六进制或
+    None；非 str 保留旧错 STATE_REPOSITORY_START_HEAD_INVALID，str 非
+    对象号用新错 STATE_REPOSITORY_START_HEAD_NOT_OID。"""
+
+    OID40 = COMMIT
+    OID64 = ("e3b0c44298fc1c149afbf4c8996fb924"
+             "27ae41e4649b934ca495991b7852b855")
+
+    def test_valid_oids_and_none_accepted(self):
+        for ok in (None, self.OID40, self.OID40.upper(), self.OID64):
+            st = make_state(repository=valid_repository("C:/r",
+                                                        start_head=ok))
+            self.assertEqual(state.validate_state(st), [], repr(ok))
+
+    def test_non_oid_strings_rejected_with_not_oid_error(self):
+        for bad in ("--output=/tmp/evil", "HEAD", "main", "",
+                    "0f9e8d7",                      # 7 位
+                    COMMIT[:-1],                    # 39 位
+                    COMMIT + "e"):                  # 41 位
+            st = make_state(repository=valid_repository("C:/r",
+                                                        start_head=bad))
+            errors = state.validate_state(st)
+            self.assertEqual(
+                errors,
+                [messages.STATE_REPOSITORY_START_HEAD_NOT_OID % bad],
+                repr(bad))
+
+    def test_non_string_keeps_invalid_error(self):
+        st = make_state(repository=valid_repository("C:/r", start_head=42))
+        errors = state.validate_state(st)
+        self.assertIn(messages.STATE_REPOSITORY_START_HEAD_INVALID, errors)
+
 
 class TestRepositoryPolicyRoles(TempRepoTest):
 
@@ -746,6 +797,62 @@ class TestBatches(TempRepoTest):
                         run=valid_run(("b1",))["run"],
                         submit="accepted")])
         self.assertEqual(state.validate_state(finished), [])
+
+    def test_released_batch_unknown_submit_rejected(self):
+        """逐批不变量（H1 兜底）：reservation=released 且 submit=unknown
+        是错误（STATE_BATCH_RELEASED_WITH_UNKNOWN_SUBMIT，点名批号）；
+        released + not_submitted、released + rejected、reserved +
+        unknown（无 run）都不是这条错。"""
+        error = self._expect_single_error(
+            valid_batch(reservation="released", submit="unknown"))
+        self.assertEqual(
+            error,
+            messages.STATE_BATCH_RELEASED_WITH_UNKNOWN_SUBMIT % 0)
+        # released + not_submitted：合法（释放即回到未提交初值）
+        self.assertEqual(state.validate_state(make_state(batches=[
+            valid_batch(reservation="released")])), [])
+        # released + rejected：合法（被拒是已知的提交结果）
+        self.assertEqual(state.validate_state(make_state(batches=[
+            valid_batch(reservation="released", submit="rejected")])), [])
+        # reserved + unknown（无 run）：合法（活预约不变量不覆盖这条
+        # 组合——「有 run 必须 accepted」不变量管不到它）
+        self.assertEqual(state.validate_state(make_state(batches=[
+            valid_batch(reservation="reserved", submit="unknown")])), [])
+        # reserved + unknown 带 run：只报「有 run 必须 accepted」
+        error = self._expect_single_error(
+            valid_run(("b1",), reservation="reserved", submit="unknown"))
+        self.assertEqual(
+            error,
+            messages.STATE_BATCH_RUN_REQUIRES_ACCEPTED_SUBMIT
+            % (0, "unknown"))
+
+    def test_batch_script_sha256_optional_key(self):
+        """可选第十键 script_sha256（H5）：九键批次（旧版账本）与十键
+        批次（digest 为 64 位小写 hex 或 None）都合法；其余取值 →
+        STATE_BATCH_SCRIPT_SHA256_INVALID；第九键之外多出的键叫别的
+        名字 → STATE_BATCH_KEYS_MISMATCH（错误文本仍列九个必填键）。"""
+        digest = "a" * 64
+        # 九键批次（本块之前的账本形状）合法
+        self.assertEqual(state.validate_state(make_state(
+            batches=[valid_batch()])), [])
+        # 十键：64 位小写 hex 与 None 都合法
+        self.assertEqual(state.validate_state(make_state(
+            batches=[valid_batch(script_sha256=digest)])), [])
+        self.assertEqual(state.validate_state(make_state(
+            batches=[valid_batch(script_sha256=None)])), [])
+        # 非法取值：坏串、大写 hex、39 位、非字符串
+        for bad in ("abc", "A" * 64, "a" * 39, 7):
+            error = self._expect_single_error(
+                valid_batch(script_sha256=bad))
+            self.assertEqual(
+                error,
+                messages.STATE_BATCH_SCRIPT_SHA256_INVALID % 0, repr(bad))
+        # 第十键叫别的名字 → 键集不匹配（文本仍列九键，点名索引 0）
+        error = self._expect_single_error(valid_batch(script_digest="abc"))
+        self.assertEqual(
+            error,
+            messages.STATE_BATCH_KEYS_MISMATCH % (0, ", ".join(
+                state._BATCH_KEYS)))
 
 
 # —— 6. delivery ——
@@ -1226,6 +1333,68 @@ class TestUpdateTaskState(TempRepoTest):
                 lambda cur: dict(cur, status="active"))
 
 
+# —— 13b. update_task_state 锁等待参数（fix round 2）——
+
+
+class TestUpdateTaskStateLockTimeout(TempRepoTest):
+    """update_task_state(lock_timeout_seconds=...) 三口径：None 缺省
+    行为不变（不传 timeout_seconds 给 exclusive_lock）；非 bool 且
+    >= 0 的数字原样转发；其余取值在取锁之前抛 ValueError 且
+    exclusive_lock 不被调用。"""
+
+    def _record_lock_calls(self):
+        """包住 state.exclusive_lock 记录每次调用的关键字参数（记录后
+        原样委托真锁）。返回 (记录列表, patcher)。"""
+        calls = []
+        real_lock = state.exclusive_lock
+
+        def recording_lock(lock_path, **kwargs):
+            calls.append(dict(kwargs))
+            return real_lock(lock_path, **kwargs)
+
+        return calls, mock.patch.object(state, "exclusive_lock",
+                                        side_effect=recording_lock)
+
+    def test_lock_timeout_seconds_forwarded_to_exclusive_lock(self):
+        st = make_state()
+        st = state.bind_repository_root(st, self.repo)
+        state.save_state(self.repo, st)
+        calls, patcher = self._record_lock_calls()
+        with patcher:
+            state.update_task_state(
+                self.repo, st["task_id"], lambda cur: dict(cur),
+                lock_timeout_seconds=2.5)
+            state.update_task_state(
+                self.repo, st["task_id"], lambda cur: dict(cur),
+                lock_timeout_seconds=0.0)
+        self.assertEqual(calls, [{"timeout_seconds": 2.5},
+                                 {"timeout_seconds": 0.0}])
+
+    def test_without_parameter_no_timeout_seconds_kwarg(self):
+        st = make_state()
+        st = state.bind_repository_root(st, self.repo)
+        state.save_state(self.repo, st)
+        calls, patcher = self._record_lock_calls()
+        with patcher:
+            state.update_task_state(
+                self.repo, st["task_id"], lambda cur: dict(cur))
+        self.assertEqual(calls, [{}])
+
+    def test_invalid_lock_timeout_seconds_raise_before_lock(self):
+        calls, patcher = self._record_lock_calls()
+        with patcher:
+            for value in (-1, True, "1"):
+                with self.subTest(value=value):
+                    with self.assertRaises(ValueError) as cm:
+                        state.update_task_state(
+                            self.repo, "ghost", lambda cur: cur,
+                            lock_timeout_seconds=value)
+                    self.assertEqual(
+                        str(cm.exception),
+                        messages.STATE_TX_LOCK_TIMEOUT_INVALID % (value,))
+        self.assertEqual(calls, [])
+
+
 # —— 14. 旧账本（pre-3.2）三态 ——
 
 def legacy_ledger(repo, task_id, schema_value="__absent__"):
@@ -1391,6 +1560,90 @@ class TestDiscoverTasks(TempRepoTest):
         self._write_state("fa-2", "completed")
         write_legacy_ledger(self.repo, "fa-legacy")
         self.assertEqual(state.find_active_tasks(self.repo), ["fa-1"])
+
+    def test_pre32_ledger_without_task_id_is_needs_migration(self):
+        """L12：发现先看 schema 后归一标识——缺 task_id 的 pre-3.2 旧
+        账本（无 schema 键）进 needs_migration（现有迁移 reason），
+        不进 corrupt。"""
+        path = state.state_path(self.repo, "l12-legacy-noid")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(json.dumps(
+            {"goal": "旧账本", "status": "active"},
+            ensure_ascii=False).encode("utf-8"))
+        discovery = state.discover_tasks(self.repo)
+        needs = dict(discovery["needs_migration"])
+        self.assertIn("l12-legacy-noid", needs)
+        self.assertEqual(
+            needs["l12-legacy-noid"],
+            messages.STATE_DISCOVER_NEEDS_MIGRATION % 3)
+        self.assertNotIn("l12-legacy-noid", dict(discovery["corrupt"]))
+
+    def test_schema3_ledger_without_task_id_stays_corrupt(self):
+        """schema-3 账本缺 task_id 仍归 corrupt（不变）。"""
+        path = state.state_path(self.repo, "l12-s3-noid")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(json.dumps(
+            {"schema": 3, "status": "active"},
+            ensure_ascii=False).encode("utf-8"))
+        discovery = state.discover_tasks(self.repo)
+        self.assertIn("l12-s3-noid", dict(discovery["corrupt"]))
+        self.assertNotIn("l12-s3-noid",
+                         dict(discovery["needs_migration"]))
+
+    def test_non_dict_state_json_stays_corrupt_with_not_a_dict_reason(self):
+        """state.json 是合法 JSON 但非 dict：仍归 corrupt，reason 用
+        not-a-dict 口径（STATE_NORMALIZE_NOT_DICT），且完全格式化——
+        无残留 %s。JSON null 同口径（fix round 2 must-fix：文件存在而
+        内容是 null 是损坏，不是缺失）；false / 0 / "" 与 [1, 2] 等
+        其余非对象内容口径不变。load_state 对每一项都抛 ValueError
+        （绝不把 null 报告成「任务缺失」）。"""
+        for task_id, content in (
+                ("l12-array", b"[1, 2]"),
+                ("l12-null", b"null"),
+                ("l12-false", b"false"),
+                ("l12-zero", b"0"),
+                ("l12-empty", b'""')):
+            with self.subTest(task_id=task_id):
+                path = state.state_path(self.repo, task_id)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+                discovery = state.discover_tasks(self.repo)
+                reasons = dict(discovery["corrupt"])
+                self.assertEqual(
+                    reasons[task_id],
+                    state._short_reason(
+                        messages.STATE_DISCOVER_CORRUPT
+                        % messages.STATE_NORMALIZE_NOT_DICT))
+                self.assertNotIn("%s", reasons[task_id])  # 完整格式化，无残留
+                self.assertNotIn(task_id, dict(discovery["orphaned"]))
+                with self.assertRaises(ValueError):
+                    state.load_state(self.repo, task_id)
+
+    def test_read_state_raw_missing_file_returns_sentinel(self):
+        """_read_state_raw 的读盘口径（fix round 2 must-fix）：文件缺
+        失 → 模块哨兵 state._STATE_MISSING（不用 None——null 文件解析
+        也是 None）；文件存在而内容是 JSON null → None（非对象内容，
+        上层按损坏处理）；JSON 撕裂 → ValueError 不变。"""
+        self.assertIs(state._read_state_raw(self.repo, "ghost"),
+                      state._STATE_MISSING)
+        path = state.state_path(self.repo, "l12-null-raw")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"null")
+        self.assertIsNone(state._read_state_raw(self.repo, "l12-null-raw"))
+        path.write_bytes(b'{"task_id": "l12-null-raw", broken')
+        with self.assertRaises(ValueError):
+            state._read_state_raw(self.repo, "l12-null-raw")
+
+    def test_directory_without_state_json_stays_orphaned(self):
+        """只有目录、无 state.json：仍归 orphaned，reason 保持
+        「no state.json」（must-fix 不改变缺失口径——load_state 返回
+        None、发现 orphaned、start_task 可创建）。"""
+        state.task_dir(self.repo, "d-plain-orphan").mkdir(parents=True)
+        discovery = state.discover_tasks(self.repo)
+        self.assertEqual(dict(discovery["orphaned"])["d-plain-orphan"],
+                         "no state.json")
+        self.assertNotIn("d-plain-orphan", dict(discovery["corrupt"]))
+        self.assertIsNone(state.load_state(self.repo, "d-plain-orphan"))
 
 
 if __name__ == "__main__":

@@ -14,7 +14,13 @@
     键），additionalContext 含 RESUME_HEADER，且与纯 recovery 渲染
     逐字节一致（输出仍只含恢复文本——advisory 词汇是禁现词汇）；
   - 只有旧账本（needs_migration 桶）→ 仍注入（含 NOTE: 行）且
-    exit 0——旧账本事实不得在恢复面静默消失。
+    exit 0——旧账本事实不得在恢复面静默消失；
+  - M14：两个会话并发写见证（进程内双线程多轮）→ 文件恒为合法单行
+    JSON、键序 session_id → updated_at（durable_io.atomic_write_json
+    唯一临时名）；
+  - M11：stdin 超过 1 MiB 不影响注入；deadline 已过 → stdout 空、
+    stderr 一行 ENFORCEMENT DEGRADED、exit 0、build_recovery_summary
+    不被调用（时钟打桩）。
 
 harness：子进程直调 session_start.py（钩子快照不热加载）+
 tempfile 仓库 + UTF-8 解码；GLM_CONDUCTOR_HOME 注入 tempfile 临时
@@ -23,14 +29,18 @@ tempfile 仓库 + UTF-8 解码；GLM_CONDUCTOR_HOME 注入 tempfile 临时
 程——被测钩子自身也是纯本地无 git）。仅 Python 3 标准库。
 """
 
+import importlib.util
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 
@@ -178,6 +188,104 @@ class LegacyOnlyTest(AdvisoryCase):
         self.assertIn("Task: " + ACTIVE_TID, ctx)
         self.assertIn("NOTE: 1 ledger(s) from an earlier version", ctx)
         self.assertIn(LEGACY_TID, ctx)
+
+
+class WitnessConcurrencyTest(AdvisoryCase):
+    """M14 会话见证并发写（进程内装置：importlib 直装钩子模块）。
+
+    写入经 runtime.durable_io.atomic_write_json：每次调用唯一临时名
+    （pid + uuid4）+ os.replace——两个会话同时启动不再共抢固定临时
+    名，读者只见完整旧文或完整新文；文件仍为单行 JSON 且 session_id
+    键在前。多轮并发验证（M14 回归锚）。
+    """
+
+    def setUp(self):
+        AdvisoryCase.setUp(self)
+        spec = importlib.util.spec_from_file_location(
+            "session_start_under_test", str(SESSION_START))
+        self.hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.hook)
+
+    def test_two_threads_leave_valid_single_line_witness(self):
+        # 两线程并发写见证（每线程写五轮），读回永远是合法单行 JSON，
+        # 键序 session_id → updated_at
+        for _round in range(5):
+            results = []
+
+            def writer(sid):
+                with mock.patch.dict(
+                        os.environ, {"ZCODE_PROJECT_DIR": self.repo}):
+                    self.hook.write_session_witness(sid)
+                results.append(sid)
+
+            threads = [threading.Thread(
+                target=writer, args=("sess_concurrent-%d" % index,))
+                for index in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(len(results), 2)
+            witness_path = (Path(self.repo) / ".glm-conductor"
+                            / "session-witness.json")
+            raw = witness_path.read_text(encoding="utf-8")
+            self.assertNotIn("\n", raw)
+            payload = json.loads(raw)
+            self.assertEqual(list(payload.keys()),
+                             ["session_id", "updated_at"])
+            self.assertTrue(payload["session_id"].startswith("sess_"))
+
+
+class BudgetExhaustedTest(AdvisoryCase):
+    """M11 预算耗尽的注入截停（进程内装置：时钟打桩）。
+
+    deadline = 首调 time.monotonic() + 4.4s；恢复发现前再查时钟已超
+    界 → stderr 一行 ENFORCEMENT DEGRADED、stdout 恒空、exit 0，
+    build_recovery_summary 不被调用（注入整段跳过）。
+    """
+
+    def setUp(self):
+        AdvisoryCase.setUp(self)
+        spec = importlib.util.spec_from_file_location(
+            "session_start_under_test", str(SESSION_START))
+        self.hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.hook)
+
+    def test_deadline_passed_skips_injection(self):
+        self.write_state_file(ACTIVE_TID, task_state(ACTIVE_TID))
+        clock = iter([0.0] + [10.0] * 8)
+        err = io.StringIO()
+        out = io.StringIO()
+        with mock.patch.dict(
+                os.environ,
+                {"ZCODE_PROJECT_DIR": self.repo,
+                 "GLM_CONDUCTOR_HOME": tempfile.mkdtemp(
+                     prefix="glm-advisory-budget-")}), \
+                mock.patch.object(sys, "stdin", new=io.StringIO("")), \
+                mock.patch.object(sys, "stdout", new=out), \
+                mock.patch.object(sys, "stderr", new=err), \
+                mock.patch("time.monotonic",
+                           side_effect=lambda: next(clock)), \
+                mock.patch.object(recovery, "build_recovery_summary",
+                                  side_effect=AssertionError(
+                                      "budget check must precede recovery")):
+            code = self.hook.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(
+            err.getvalue(),
+            "ENFORCEMENT DEGRADED: session_start skipped the resume "
+            "context: hook budget exhausted\n")
+
+    def test_stdin_over_one_mib_does_not_disturb_hook(self):
+        # M11：stdin 超过 1 MiB 只读前 MAX+1 字节、不拖垮钩子——恢复
+        # 注入照常（与默认 stdin 的注入逐字节一致）
+        self.write_state_file(ACTIVE_TID, task_state(ACTIVE_TID))
+        huge = "x" * (1024 * 1024 + 123)
+        ctx = json.loads(self.run_hook(huge).stdout.strip())[
+            "hookSpecificOutput"]["additionalContext"]
+        self.assertTrue(ctx.startswith(recovery.RESUME_HEADER))
+        self.assertIn("Task: " + ACTIVE_TID, ctx)
 
 
 if __name__ == "__main__":

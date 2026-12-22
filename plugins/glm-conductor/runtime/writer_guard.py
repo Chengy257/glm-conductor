@@ -37,6 +37,14 @@
         （ok=False）且 conflict 报当前持有者（绝不代删他人预约）。
     inspect(repo_root) -> dict | None
         有有效预约 → 恰三键 dict；无预约 → None。只读、零锁、零写入。
+    acquire_at(root, task_id) -> dict / release_at(root, task_id) ->
+    dict / held_by(root, task_id) -> bool
+        acquire / release / 归属判定的已规范根入口：root 参数已是
+        canonical_root() 的产物，内部绝不 canonical_root、绝不跑任
+        何子进程，因此可在状态锁内调用。铁律：调用方先解析根、后取
+        任何其它锁（the caller resolves the root before taking any
+        other lock）；结果与持久记录和 acquire / release 完全同形，
+        held_by 只读（缺记录 / 损坏 / 他人持有 → False）。
 
 兼容口径：
     读侧只要求非空 task_id，记录里的其它键一律忽略——旧版本写出的
@@ -49,6 +57,10 @@
     语义与删除等价（inspect / acquire / release 对 {} 均视同无预约）。
     记录损坏（JSON 不可解析 / 非 dict / 缺非空 task_id）按 durable_io
     读侧惯例 fail-open 视同无预约——这是不可读容错，不是按时间过期。
+    acquire / release 的读-改-写读侧 fail-closed：持续性 I/O 错误（经
+    durable_io 有界重试耗尽仍失败）原样上抛、记录不被触碰——短促
+    PermissionError（AV 扫描 / Windows 目录锁瞬态）绝不被读成「无预约」
+    而覆盖他人落盘预约；损坏内容（ValueError）仍 fail-open 视同无预约。
 
 并发与原子性：
     acquire / release 的读-改-写全程走 runtime.durable_io 的
@@ -173,10 +185,37 @@ def acquire(repo_root, task_id) -> dict:
 
     读-改-写在 durable_io 独占锁保护下完成；锁基础设施故障（10 秒有界
     忙等耗尽等）以 durable_io.LockBusyError 原样上抛——那是基础设施
-    错误，不是预约冲突。
+    错误，不是预约冲突。预约记录读侧持续性 I/O 错误（重试耗尽）原样
+    上抛（fail-closed，记录不被触碰）；损坏内容仍视同无预约。
+
+    薄包装：内部先 canonical_root(repo_root)（会跑 git）再委托
+    acquire_at——需要锁内调用时请直接用 acquire_at（根由调用方在取
+    锁前解析好）。
     """
     _validate_task_id(task_id)
-    root = canonical_root(repo_root)
+    return acquire_at(canonical_root(repo_root), task_id)
+
+
+def acquire_at(root, task_id) -> dict:
+    """为 task_id 取得已规范仓库根 root 的写预约，返回 {"ok", "conflict"}。
+
+    acquire() 的已规范根入口：root 参数必须已是 canonical_root() 的
+    产物——本函数绝不 canonical_root、绝不跑任何子进程，因此可在状
+    态锁内调用（铁律：调用方先解析根、后取任何其它锁）。结果与持久
+    记录和 acquire() 完全同形：
+      - 成功：{"ok": True, "conflict": None}，记录恰三键落盘，
+        repo_identity 记 root 本身（已是规范仓库根）；
+      - 冲突（记录属其它 task）：{"ok": False, "conflict": 冲突方两键
+        视图}——零写入（记录原样保留）；
+      - 同 task 重入幂等成功：created_at 保持首次 acquire 时刻不变；
+      - task_id 结构非法 → WriterGuardError（结构性错误，不静默转换）。
+
+    读-改-写在 durable_io 独占锁保护下完成；锁基础设施故障以
+    durable_io.LockBusyError 原样上抛——那是基础设施错误，不是预约
+    冲突。预约记录读侧持续性 I/O 错误（重试耗尽）原样上抛
+    （fail-closed，记录不被触碰）；损坏内容仍视同无预约。
+    """
+    _validate_task_id(task_id)
     path = _record_path(root)
     outcome = {}
 
@@ -200,7 +239,8 @@ def acquire(repo_root, task_id) -> dict:
         outcome["conflict"] = None
         return record
 
-    durable_io.atomic_update_json(path, _updater, default=None)
+    durable_io.atomic_update_json(path, _updater, default=None,
+                                  raise_on_io_error=True)
     return {"ok": outcome["ok"], "conflict": outcome["conflict"]}
 
 
@@ -218,9 +258,32 @@ def release(repo_root, task_id) -> dict:
       以写回空 dict 归零（读侧视同无预约，见模块 docstring）。
 
     结构非法输入 → WriterGuardError；锁基础设施故障同 acquire。
+
+    薄包装：内部先 canonical_root(repo_root)（会跑 git）再委托
+    release_at——需要锁内调用时请直接用 release_at（根由调用方在取
+    锁前解析好）。
     """
     _validate_task_id(task_id)
-    root = canonical_root(repo_root)
+    return release_at(canonical_root(repo_root), task_id)
+
+
+def release_at(root, task_id) -> dict:
+    """释放 task_id 在已规范仓库根 root 的写预约，返回 {"ok", "released",
+    "conflict"}。
+
+    release() 的已规范根入口：root 参数必须已是 canonical_root() 的
+    产物——本函数绝不 canonical_root、绝不跑任何子进程，因此可在状
+    态锁内调用（铁律：调用方先解析根、后取任何其它锁）。结果与
+    release() 完全同形：
+      - 无预约（记录缺失 / {} 归零 / 不可解析）→ 幂等 ok 且
+        released=False，零写入；
+      - 预约属其它 task → 拒绝（ok=False）且 conflict 报当前持有者，
+        记录零改动（绝不代删他人预约）；
+      - 属该 task → 归零记录（读侧视同无预约）。
+
+    结构非法输入 → WriterGuardError；锁基础设施故障同 acquire_at。
+    """
+    _validate_task_id(task_id)
     path = _record_path(root)
     outcome = {}
 
@@ -241,7 +304,8 @@ def release(repo_root, task_id) -> dict:
         outcome["conflict"] = None
         return {}  # 归零记录 = 释放（读侧 _holder_record 视同无预约）
 
-    durable_io.atomic_update_json(path, _updater, default=None)
+    durable_io.atomic_update_json(path, _updater, default=None,
+                                  raise_on_io_error=True)
     return {"ok": outcome["ok"], "released": outcome["released"],
             "conflict": outcome["conflict"]}
 
@@ -263,3 +327,18 @@ def inspect(repo_root):
         "task_id": holder.get("task_id"),
         "created_at": holder.get("created_at"),
     }
+
+
+def held_by(root, task_id) -> bool:
+    """已规范仓库根 root 的当前写预约是否归 task_id（只读：不加锁、
+    零写入）。
+
+    reserve 在状态锁内的守卫归属判定入口：root 已是 canonical_root()
+    的产物——绝不 canonical_root、绝不跑任何子进程（铁律：调用方先
+    解析根、后取任何其它锁）。经 durable_io.atomic_read_json 读记录
+    并以 _holder_record 归一：记录缺失 / {} 归零 / 损坏不可解析 /
+    缺有效 task_id / 持有者非 task_id → False，否则 True。
+    """
+    current = durable_io.atomic_read_json(_record_path(root), default=None)
+    holder = _holder_record(current)
+    return holder is not None and holder.get("task_id") == task_id

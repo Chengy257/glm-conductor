@@ -38,6 +38,7 @@
 """
 
 import os
+import re
 import stat
 import subprocess
 import time
@@ -46,6 +47,12 @@ from datetime import datetime, timezone
 # 默认 git 子进程超时（秒）；可由环境变量 GLM_CONDUCTOR_GIT_TIMEOUT 覆盖（范围 1.0~30.0 秒）
 DEFAULT_GIT_TIMEOUT_SECONDS = 3.0
 GIT_TIMEOUT_ENV_VAR = "GLM_CONDUCTOR_GIT_TIMEOUT"
+
+# git 对象号合法格式：完整 40 位（sha1）或 64 位（sha256）十六进制
+# （大小写均可）。base_head 进入 git 的修订参数位，必须是对象号或
+# None——绝不允许选项样式的字符串在选项位置注入子命令参数
+# （delivery 不导入 runtime.state，本模块自持同一模式）
+_GIT_OID_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 
 
 class DeliveryError(Exception):
@@ -511,12 +518,29 @@ def _empty_tree_oid(repo_root) -> str:
 
 # —— 观测入口 ——
 
+def _require_oid(value, what):
+    """校验修订号参数为完整 git 对象号或 None（零 git 调用的纯校验）。
+
+    base_head 进入 git 的修订参数位（observe 的 committed 层 diff 与
+    commit_summary 的 log）；非 None 且非完整对象号（40 / 64 位十六
+    进制）→ DeliveryError——绝不发起 git 子进程。"""
+    if value is None:
+        return None
+    if isinstance(value, str) and _GIT_OID_RE.match(value):
+        return value
+    raise DeliveryError(
+        "delivery: %s must be a full git object id (40 or 64 hex digits)"
+        " or null, got %.80r" % (what, value))
+
+
 def observe(repo_root, base_head=None) -> dict:
     """观测当前交付身份（只读；单一共享入口）。
 
     返回合同 2.3 形状：{"head", "branch", "facts", "observed_at"}；
     facts 按 (path, layer) 排序，每条记录恰含十二键。base_head 给出且
     与当前 HEAD 不同（head 非 None）时才产生 committed 层事实。
+    base_head 非 None 且不是完整 git 对象号（40 / 64 位十六进制）→
+    DeliveryError（在任何 git 调用之前拒绝）。
 
     只读纪律：全部 git 调用无 -w、无 stash、不写对象库；工作区侧全零
     对象号用一次 hash-object --stdin-paths（无 -w）批量求真。
@@ -524,11 +548,13 @@ def observe(repo_root, base_head=None) -> dict:
     错误（DeliveryError，明确阻塞不静默）：非 git 目录、未合并冲突、
     未跟踪嵌套 Git 仓库（带尾斜杠的未跟踪路径）、子模块标志含 M / U
     （内容无法用对象号表达）、子模块指针移动的工作区侧对象号不可得
-    （hash-object 读目录失败）、git 失败 / 超时、预算耗尽。
+    （hash-object 读目录失败）、git 失败 / 超时、预算耗尽、base_head
+    非对象号。
 
     观测共享：begin_status_sharing() 开启后「仓库根 + base_head」相同
     的调用复用整段缓存结果，键为 (normcase(abspath(root)), base_head)。
     """
+    base_head = _require_oid(base_head, "base_head")
     if _STATUS_SHARING:
         key = _cache_key(repo_root, base_head)
         cached = _SHARED_OBSERVATION.get(key)
@@ -565,7 +591,7 @@ def _observe_impl(repo_root, base_head):
         raw = _decode(_run_git(
             root,
             ["diff", "--raw", "-z", "--full-index", "--no-abbrev",
-             "--find-renames", str(base_head), str(head)],
+             "--find-renames", str(base_head), str(head), "--"],
             "diff --raw (committed layer)"))
         for (src_mode, dst_mode, src_oid, dst_oid, status, path,
                 orig_path) in _parse_raw_diff(raw, "committed"):
@@ -729,14 +755,16 @@ def commit_summary(repo_root, base_head, limit=50) -> list:
     """基线到当前 HEAD 的已提交摘要（只读）。
 
     返回 [{"oid", "subject"}]，最多 limit 条，新的在前（git log 缺省
-    顺序）。base_head 为 None → 空清单；解析失败（非零返回码，含基线
-    不可解析 / 超出仓库历史）→ 空清单。格式串用 %H%x00%s%x00（NUL
-    分隔），不与 -z 混用。"""
+    顺序）。base_head 为 None → 空清单；非 None 且不是完整 git 对象号
+    （40 / 64 位十六进制）→ DeliveryError（在任何 git 调用之前拒绝）；
+    解析失败（非零返回码，含基线不可解析 / 超出仓库历史）→ 空清单。
+    格式串用 %H%x00%s%x00（NUL 分隔），不与 -z 混用。"""
+    base_head = _require_oid(base_head, "base_head")
     if base_head is None:
         return []
     code, stdout, _stderr = spawn_git(
         repo_root,
-        ["log", "--format=%H%x00%s%x00", "%s..HEAD" % base_head],
+        ["log", "--format=%H%x00%s%x00", "%s..HEAD" % base_head, "--"],
         "commit summary (git log base..HEAD)")
     if code != 0:
         return []

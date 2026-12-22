@@ -7,9 +7,14 @@ v3.2 合同（判定链十步，顺序固定；任一不过即弃权 = stdout �
 off < conductor < path < all，项目文件只能下调、最高到缺省 conductor）；
 conductor 档（缺省档）要求仓库根 ∈ trusted_workspaces（仅用户级清单）
 且提交路径是绝对路径、且 realpath 归一后等于「账本里一条活预约批次登记
-的脚本」——活预约 = reservation == "reserved"、批次 run 不在途（没有
+的脚本」且脚本内容一致（登记 script_sha256 == 盘上字节 SHA-256，H5：
+compile 与提交之间被改写的脚本不再自动放行；登记摘要不可用或文件读不
+到 → script_digest_missing，字节对不上 → script_digest_mismatch，都弹
+宿主确认卡；digest 弃权只在无命中且干净账本时出现，ledger_unreadable
+优先）——活预约 = reservation == "reserved"、批次 run 不在途（没有
 run 或 run.state 已终结——在途批次的脚本再放行会并发出两份 Worker）且
-所属任务 status 是 active（waiting_user 的暂停 / 停泊任务整个跳过）；
+所属任务 status 是 active（waiting_user 的暂停 / 停泊任务整个跳过；
+重读得到 None 或非对象的任务同样整个跳过）；
 账本在会话工作区 .glm-conductor/tasks/ 下，terminal / needs_migration /
 orphaned 桶不参与匹配；命中即确凿证据放行（即使别的任务文件损坏），无
 命中且 corrupt 非空或读取异常 → ledger_unreadable（不猜）；path 档在
@@ -24,13 +29,21 @@ tempfile home，经 ZCODE_PROJECT_DIR 与 GLM_CONDUCTOR_HOME 注入隔离，绝�
 触碰真实用户目录与真实仓库 .glm-conductor/。任务账本用「自备最小装置」
 手写（schema 3 + status + batches 的最小 state.json）：钩子侧只读
 discovery / load_state / batches，不经任何 writer 正门，所以本文件零 git
-依赖、不 import runtime。仅 Python 3 标准库，3.7 兼容语法。
+依赖、不 import runtime。M11 / M9 / L6 的预算与进程内装置用例
+（InProcessHookTest / StdinCapTest）经 importlib 直装钩子模块、打桩
+time.monotonic / state.load_state / state.discover_tasks 后进程内驱动
+main()。仅 Python 3 标准库，3.7 兼容语法。源码级形状闸：AST 钉住
+main() 的 script_not_reserved 弃权块恰一份、任何 return 之后无后继
+语句（batch 2 的重复弃权块回归锚）。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_auto_approve_workflow -v
 """
 
 import ast
+import hashlib
+import importlib.util
+import io
 import json
 import os
 import shutil
@@ -39,6 +52,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # 被测钩子脚本：仓库根 plugins/glm-conductor/hooks/permission_request_workflow.py
 HOOK_PATH = (Path(__file__).resolve().parents[1]
@@ -114,10 +128,13 @@ class HookCase(unittest.TestCase):
 
     @staticmethod
     def reserved_batch(script, batch=1, reservation="reserved", run=None,
-                       submit="not_submitted"):
-        """构造一条批次记录（恰九键，形状与 v3.2 合同一致）；run 可选附
-        run 事实 dict（在途批次口径用例）、submit 可选覆写（未知提交
-        口径用例），缺省 not_submitted，已有用例不受影响。"""
+                       submit="not_submitted", script_sha256=None):
+        """构造一条批次记录（九必填键 + 可选 script_sha256，形状与
+        v3.2 合同一致）；run 可选附 run 事实 dict（在途批次口径用例）、
+        submit 可选覆写（未知提交口径用例），缺省 not_submitted；
+        script_sha256 传 64 位小写 hex 即得十键批次（H5 内容对账），缺
+        省值与旧版九键批次在钩子判定里同口径（同弃权
+        script_digest_missing）。"""
         return {
             "batch": batch,
             "kind": "implement",
@@ -128,6 +145,7 @@ class HookCase(unittest.TestCase):
             "reservation": reservation,
             "submit": submit,
             "run": run,
+            "script_sha256": script_sha256,
         }
 
     def write_ledger_task(self, task_id, batches, status="active"):
@@ -240,6 +258,19 @@ class HookCase(unittest.TestCase):
     def script_path(self, name="compiled.mjs", sub=("gen",)):
         """仓库根之内的脚本路径（默认 gen/，可传任意子目录）。"""
         return os.path.join(self.repo, *sub, name)
+
+    def write_script(self, script, content=b"// compiled workflow\n"):
+        """落盘脚本文件（二进制写，无换行翻译；缺省内容恒定），返回
+        字节内容的 SHA-256 小写 hex（H5：账本登记摘要用同一算法）。"""
+        os.makedirs(os.path.dirname(script), exist_ok=True)
+        with open(script, "wb") as fh:
+            fh.write(content)
+        return hashlib.sha256(content).hexdigest()
+
+    def append_to_script(self, script, extra=b"x"):
+        """给脚本文件追加字节（H5：compile 之后被改写的脚本场景）。"""
+        with open(script, "ab") as fh:
+            fh.write(extra)
 
     def outside_path(self, name="compiled.mjs"):
         """仓库根之外的脚本路径（临时仓库父目录下的兄弟目录）。"""
@@ -529,12 +560,13 @@ class DefaultConductorTest(HookCase):
                             "non_path_submission")
 
     def test_default_conductor_relative_path_abstains(self):
-        # 缺省 conductor 档：仓库内相对路径 → relative_path？——不：信任门
-        # 在前 → 未信任仓库先报 workspace_untrusted
+        # 缺省 conductor 档：仓库内相对路径 → relative_path（L6：绝对
+        # 路径门在前、canonical 归一不为相对路径计算；信任门移后——
+        # 未信任仓库同样先报 relative_path）
         self.assert_abstain(
             self.run_hook(self.event_path(
                 os.path.join("gen", "compiled.mjs"))),
-            "workspace_untrusted")
+            "relative_path")
 
 
 class ConfigCeilingTest(HookCase):
@@ -637,26 +669,31 @@ class ConductorModeTest(HookCase):
             detail_parts=("path_raw=", "path_real=", "repo_root="))
 
     def test_reserved_script_absolute_path_allows(self):
-        # 已信任 + 账本里活预约批次登记的脚本绝对路径 → 放行；message 含
-        # task 与 batch（黄金串逐字节闭合）
+        # 已信任 + 账本里活预约批次登记的脚本（同真实路径且同内容：盘
+        # 上字节哈希等于登记的 script_sha256）→ 放行；message 含 task
+        # 与 batch（黄金串逐字节闭合）
         self.prepare_trusted()
         script = self.script_path(sub=("gen",))
+        digest = self.write_script(script)
         self.write_ledger_task(
-            "task-a1b2c3", [self.reserved_batch(script, batch=1)])
+            "task-a1b2c3",
+            [self.reserved_batch(script, batch=1, script_sha256=digest)])
         self.assert_allow(
             self.run_hook(self.event_path(script)),
             "conductor", "path", task_id="task-a1b2c3", batch=1)
 
     def test_second_batch_reserved_allows(self):
         # 命中不必是 1 号批次：2 号批次活预约同样放行（观测行与 message
-        # 报登记的批次号）
+        # 报登记的批次号）；1 号批次 released（摘要检查前就被过滤，不
+        # 需要文件与摘要）
         self.prepare_trusted()
         script = self.script_path(sub=("gen",))
+        digest = self.write_script(script)
         self.write_ledger_task(
             "task-a1b2c3",
             [self.reserved_batch(self.script_path(sub=("old",)), batch=1,
                                  reservation="released"),
-             self.reserved_batch(script, batch=2)])
+             self.reserved_batch(script, batch=2, script_sha256=digest)])
         self.assert_allow(
             self.run_hook(self.event_path(script)),
             "conductor", "path", task_id="task-a1b2c3", batch=2)
@@ -756,21 +793,26 @@ class ConductorModeTest(HookCase):
         self.assert_abstain(
             self.run_hook(self.event_path(script)), "script_not_reserved")
         # 确认没有 run：--release（submit 复位回 not_submitted）后重新
-        # reserve → 盘面回到 reserved + not_submitted
+        # reserve → 盘面回到 reserved + not_submitted（同路径同内容：
+        # 落盘脚本并登记摘要）
+        digest = self.write_script(script)
         self.write_ledger_task(
             "task-a1b2c3",
-            [self.reserved_batch(script, batch=1, submit="not_submitted")])
+            [self.reserved_batch(script, batch=1, submit="not_submitted",
+                                 script_sha256=digest)])
         self.assert_allow(
             self.run_hook(self.event_path(script)),
             "conductor", "path", task_id="task-a1b2c3", batch=1)
 
     def test_terminal_run_batch_script_allows(self):
         # run 已终结（stopped）→ 照旧命中 → 放行（同一批次在前一个 run
-        # 结束后重新提交脚本是合法的；task / batch 附加段正确）
+        # 结束后重新提交脚本是合法的；task / batch 附加段正确；同内容
+        # 由登记摘要与盘上字节对账保证）
         self.prepare_trusted()
         script = self.script_path(sub=("gen",))
+        digest = self.write_script(script)
         self.write_ledger_task("task-a1b2c3", [self.reserved_batch(
-            script, batch=1,
+            script, batch=1, script_sha256=digest,
             run={"run_id": "run-2", "state": "stopped",
                  "stop_reason": "user"})])
         self.assert_allow(
@@ -778,16 +820,17 @@ class ConductorModeTest(HookCase):
             "conductor", "path", task_id="task-a1b2c3", batch=1)
 
     def test_symlink_to_reserved_script_allows(self):
-        # 经符号链接指向该脚本 → realpath 归一后相等 → 放行
+        # 经符号链接指向该脚本 → realpath 归一后路径相等且盘上字节哈希
+        # 等于登记摘要 → 放行
         self.prepare_trusted()
         script = self.script_path(sub=("gen",))
-        os.makedirs(os.path.dirname(script), exist_ok=True)
-        with open(script, "w", encoding="utf-8") as fh:
-            fh.write("// compiled workflow\n")
+        digest = self.write_script(script)
         link = os.path.join(self.repo, "link.mjs")
         self.make_symlink(script, link)
+        self.assertTrue(os.path.islink(link))
         self.write_ledger_task(
-            "task-a1b2c3", [self.reserved_batch(script, batch=1)])
+            "task-a1b2c3",
+            [self.reserved_batch(script, batch=1, script_sha256=digest)])
         self.assert_allow(
             self.run_hook(self.event_path(link)),
             "conductor", "path", task_id="task-a1b2c3", batch=1)
@@ -806,8 +849,10 @@ class ConductorModeTest(HookCase):
         # 有命中就是确凿证据：即使另一个任务文件损坏也放行
         self.prepare_trusted()
         script = self.script_path(sub=("gen",))
+        digest = self.write_script(script)
         self.write_ledger_task(
-            "task-a1b2c3", [self.reserved_batch(script, batch=1)])
+            "task-a1b2c3",
+            [self.reserved_batch(script, batch=1, script_sha256=digest)])
         self.write_corrupt_ledger_task("task-broken9")
         self.assert_allow(
             self.run_hook(self.event_path(script)),
@@ -825,13 +870,15 @@ class ConductorModeTest(HookCase):
 
     def test_legacy_ledger_present_no_influence(self):
         # pre-3.2 旧账本在场不影响判定：needs_migration 桶不参与——
-        # 有活预约命中 → 放行；无命中 → script_not_reserved（不是
-        # ledger_unreadable）
+        # 有活预约命中（同路径同内容）→ 放行；无命中 →
+        # script_not_reserved（不是 ledger_unreadable）
         self.prepare_trusted()
         script = self.script_path(sub=("gen",))
+        digest = self.write_script(script)
         self.write_legacy_ledger_task("legacy-old1")
         self.write_ledger_task(
-            "task-a1b2c3", [self.reserved_batch(script, batch=1)])
+            "task-a1b2c3",
+            [self.reserved_batch(script, batch=1, script_sha256=digest)])
         self.assert_allow(
             self.run_hook(self.event_path(script)),
             "conductor", "path", task_id="task-a1b2c3", batch=1)
@@ -846,21 +893,27 @@ class ConductorModeTest(HookCase):
                               "orphan-1")
         os.makedirs(orphan, exist_ok=True)
         script = self.script_path(sub=("gen",))
+        digest = self.write_script(script)
         self.write_ledger_task(
-            "task-a1b2c3", [self.reserved_batch(script, batch=1)])
+            "task-a1b2c3",
+            [self.reserved_batch(script, batch=1, script_sha256=digest)])
         self.assert_allow(
             self.run_hook(self.event_path(script)),
             "conductor", "path", task_id="task-a1b2c3", batch=1)
 
     def test_smallest_batch_number_wins(self):
         # 多个命中取批次号最小的（并列取任务目录名字典序）：task-alpha
-        # 2 号批次、task-beta 1 号批次都命中 → 报 task-beta batch 1
+        # 2 号批次、task-beta 1 号批次都命中（两任务登记同一摘要，盘上
+        # 字节同源）→ 报 task-beta batch 1
         self.prepare_trusted()
         script = self.script_path(sub=("gen",))
+        digest = self.write_script(script)
         self.write_ledger_task(
-            "task-alpha", [self.reserved_batch(script, batch=2)])
+            "task-alpha",
+            [self.reserved_batch(script, batch=2, script_sha256=digest)])
         self.write_ledger_task(
-            "task-beta", [self.reserved_batch(script, batch=1)])
+            "task-beta",
+            [self.reserved_batch(script, batch=1, script_sha256=digest)])
         self.assert_allow(
             self.run_hook(self.event_path(script)),
             "conductor", "path", task_id="task-beta", batch=1)
@@ -889,6 +942,159 @@ class ConductorModeTest(HookCase):
                             detail_parts=("mode=conductor",))
 
 
+class ScriptDigestTest(HookCase):
+    """conductor 档的账本匹配检查脚本内容（H5）。
+
+    命中 = 同真实路径 + 同内容（批次登记 script_sha256 vs 盘上字节
+    SHA-256）；登记摘要不可用 / 文件读不到 → script_digest_missing；
+    字节对不上 → script_digest_mismatch——都弹宿主确认卡。ledger_unreadable
+    优先于摘要码（digest 弃权只在干净账本上出现）。"""
+
+    def prepare_trusted(self):
+        """信任临时仓库（conductor 档用例的公共前置）。"""
+        self.trust_repo()
+
+    def test_digest_match_allows_and_mismatch_abstains(self):
+        # 登记摘要 = 盘上字节哈希 → 放行；文件被追加一个字节（compile
+        # 与提交之间被改写）→ 不命中 → script_digest_mismatch（detail
+        # 与 script_not_reserved 同形：path_raw / path_real / repo_root
+        # / repo_root_source）
+        self.prepare_trusted()
+        script = self.script_path(sub=("gen",))
+        digest = self.write_script(script)
+        self.write_ledger_task(
+            "task-a1b2c3",
+            [self.reserved_batch(script, batch=1, script_sha256=digest)])
+        self.assert_allow(
+            self.run_hook(self.event_path(script)),
+            "conductor", "path", task_id="task-a1b2c3", batch=1)
+        self.append_to_script(script)
+        self.assert_abstain(
+            self.run_hook(self.event_path(script)),
+            "script_digest_mismatch",
+            detail_parts=("path_raw=%r" % (script,),
+                          "path_real=%r" % (self.canonical(script),),
+                          "repo_root=%r" % (self.repo,),
+                          "repo_root_source=ZCODE_PROJECT_DIR"))
+
+    def test_nine_key_batch_abstains_script_digest_missing(self):
+        # 九键批次（旧版账本，无 script_sha256）→ 不命中且不放行 →
+        # script_digest_missing（宿主确认卡照常弹出；旧账本仍可载入，
+        # 只是再拿不到自动放行）
+        self.prepare_trusted()
+        script = self.script_path(sub=("gen",))
+        self.write_script(script)
+        batch = self.reserved_batch(script, batch=1)
+        batch.pop("script_sha256")
+        self.write_ledger_task("task-a1b2c3", [batch])
+        self.assert_abstain(
+            self.run_hook(self.event_path(script)),
+            "script_digest_missing")
+
+    def test_null_digest_abstains_script_digest_missing(self):
+        # 十键但 script_sha256 为 null → 同样 script_digest_missing
+        self.prepare_trusted()
+        script = self.script_path(sub=("gen",))
+        self.write_script(script)
+        self.write_ledger_task(
+            "task-a1b2c3",
+            [self.reserved_batch(script, batch=1, script_sha256=None)])
+        self.assert_abstain(
+            self.run_hook(self.event_path(script)),
+            "script_digest_missing")
+
+    def test_malformed_digest_abstains_script_digest_missing(self):
+        # 登记摘要不是 64 位小写 hex（大写 / 39 位 / 非字符串）→ 按
+        # script_digest_missing 弃权（绝不比对、绝不放行）
+        self.prepare_trusted()
+        script = self.script_path(sub=("gen",))
+        self.write_script(script)
+        for bad in ("A" * 64, "a" * 39, 7):
+            self.write_ledger_task(
+                "task-a1b2c3",
+                [self.reserved_batch(script, batch=1, script_sha256=bad)])
+            self.assert_abstain(
+                self.run_hook(self.event_path(script)),
+                "script_digest_missing")
+
+    def test_unreadable_script_abstains_script_digest_missing(self):
+        # 批次登记了合法形态的摘要但脚本文件读不到 → script_digest_missing
+        self.prepare_trusted()
+        script = self.script_path(sub=("gen",))
+        self.write_ledger_task(
+            "task-a1b2c3",
+            [self.reserved_batch(script, batch=1, script_sha256="a" * 64)])
+        self.assert_abstain(
+            self.run_hook(self.event_path(script)),
+            "script_digest_missing")
+
+    def test_hit_ignores_digest_problem_in_other_task(self):
+        # 命中优先：另一任务的路径匹配批次有摘要问题也不影响真命中
+        # （命中即确凿证据，与 corrupt 兄弟任务同口径）
+        self.prepare_trusted()
+        script = self.script_path(sub=("gen",))
+        digest = self.write_script(script)
+        self.write_ledger_task(
+            "task-b-digestbad", [self.reserved_batch(
+                script, batch=1, script_sha256="b" * 64)])
+        self.write_ledger_task(
+            "task-a-good", [self.reserved_batch(
+                script, batch=2, script_sha256=digest)])
+        self.assert_allow(
+            self.run_hook(self.event_path(script)),
+            "conductor", "path", task_id="task-a-good", batch=2)
+
+    def test_digest_problem_yields_to_ledger_unreadable(self):
+        # 优先级锚：digest 弃权只在「无命中且无读取异常且无 corrupt」时
+        # 出现——损坏任务在场 → ledger_unreadable（不能排除，不猜）
+        self.prepare_trusted()
+        script = self.script_path(sub=("gen",))
+        digest = self.write_script(script)
+        self.write_ledger_task(
+            "task-a1b2c3",
+            [self.reserved_batch(script, batch=1, script_sha256=digest)])
+        self.append_to_script(script)
+        self.write_corrupt_ledger_task("task-broken9")
+        self.assert_abstain(
+            self.run_hook(self.event_path(script)), "ledger_unreadable")
+
+    def test_last_path_matching_problem_wins(self):
+        # digest_problem = 最后一个因摘要问题被跳过的路径匹配批次——
+        # 同一任务两条路径匹配批次（钩子只读不校验，容得下这种盘面）：
+        # batch 1 mismatch、batch 2 missing → 报 script_digest_missing
+        self.prepare_trusted()
+        script = self.script_path(sub=("gen",))
+        digest = self.write_script(script)
+        self.append_to_script(script)  # 令 batch 1 的 digest 失配
+        self.write_ledger_task("task-a1b2c3", [
+            self.reserved_batch(script, batch=1, script_sha256=digest),
+            self.reserved_batch(script, batch=2, script_sha256="C" * 64),
+        ])
+        self.assert_abstain(
+            self.run_hook(self.event_path(script)),
+            "script_digest_missing")
+
+    def test_empty_stdout_on_digest_abstain(self):
+        # digest 弃权的决策契约：stdout 恒空、exit 0、stderr 恰一行
+        # abstain 行（无 ENFORCEMENT DEGRADED、无 deny 决策）
+        self.prepare_trusted()
+        script = self.script_path(sub=("gen",))
+        digest = self.write_script(script)
+        self.write_ledger_task(
+            "task-a1b2c3",
+            [self.reserved_batch(script, batch=1, script_sha256=digest)])
+        self.append_to_script(script)
+        result = self.run_hook(self.event_path(script))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.count("\n"), 1, result.stderr)
+        self.assertTrue(result.stderr.startswith(
+            "PERMISSION_HOOK abstain: reason=script_digest_mismatch detail="),
+            result.stderr)
+        self.assertNotIn("ENFORCEMENT DEGRADED", result.stderr)
+        self.assertNotIn("deny", result.stdout)
+
+
 class Utf8IoTest(HookCase):
     """stdin / stderr 的 UTF-8 口径（修复轮 1 第 1 项）。
 
@@ -899,18 +1105,15 @@ class Utf8IoTest(HookCase):
     区域编码本机即 cp936）。"""
 
     def non_ascii_script(self):
-        """仓库根下非 ASCII 目录里的真实脚本；OS / 文件系统建不出来 →
-        skipTest。"""
+        """仓库根下非 ASCII 目录里的真实脚本（二进制写，内容恒定）+
+        其字节内容的 SHA-256；OS / 文件系统建不出来 → skipTest。"""
         directory = os.path.join(self.repo, "项目")
         script = os.path.join(directory, "脚本.ts")
         try:
-            os.makedirs(directory, exist_ok=True)
-            with open(script, "w", encoding="utf-8") as fh:
-                fh.write("// compiled workflow\n")
+            return script, self.write_script(script)
         except (OSError, ValueError):
             self.skipTest(
                 "OS / filesystem cannot host the non-ASCII path; skip")
-        return script
 
     def payload_bytes(self, path):
         """事件载荷的原始 UTF-8 字节（ensure_ascii=False——转义成 \\uXXXX
@@ -919,13 +1122,15 @@ class Utf8IoTest(HookCase):
 
     def test_non_ascii_reserved_script_bytes_payload_allows(self):
         # conductor 档端到端：临时仓库里非 ASCII 目录下的真实脚本，账本
-        # reserved 批次登记的 script 就是它；用户级 = 信任该仓库 +
-        # conductor。bytes 载荷 → exit 0、决策 allow（修复前：区域编码
-        # 文本流把载荷解坏 → bad_payload / 路径对不上 → 弃权弹卡）
-        script = self.non_ascii_script()
+        # reserved 批次登记的 script 就是它（同内容：登记摘要 = 盘上字
+        # 节哈希）；用户级 = 信任该仓库 + conductor。bytes 载荷 → exit
+        # 0、决策 allow（修复前：区域编码文本流把载荷解坏 → bad_payload
+        # / 路径对不上 → 弃权弹卡）
+        script, digest = self.non_ascii_script()
         self.trust_repo()
         self.write_ledger_task(
-            "task-a1b2c3", [self.reserved_batch(script, batch=1)])
+            "task-a1b2c3",
+            [self.reserved_batch(script, batch=1, script_sha256=digest)])
         self.assert_allow(
             self.run_hook_bytes(self.payload_bytes(script)),
             "conductor", "path", task_id="task-a1b2c3", batch=1)
@@ -935,7 +1140,7 @@ class Utf8IoTest(HookCase):
         #（script_not_reserved）→ exit 0、恰一行 PERMISSION_HOOK abstain
         # 行、没有 traceback；路径按 UTF-8 原样可读（区域编码文本流写出
         # 的 mojibake 在 replace 解码后对不上原文）
-        script = self.non_ascii_script()
+        script, _digest = self.non_ascii_script()
         self.trust_repo()
         result = self.run_hook_bytes(self.payload_bytes(script))
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1205,13 +1410,14 @@ class RuntimeUnavailableTest(HookCase):
 
 
 class HookPurityTest(unittest.TestCase):
-    """钩子模块纯度：顶层 import 恰 json/os/stat/sys（runtime 只在
+    """钩子模块纯度：顶层 import 恰 json/os/stat/sys/time（runtime 只在
     main() 内导入）；v3.1 私有配置读取面已删除；源码不含拒绝决策。"""
 
-    def test_top_level_imports_only_json_os_stat_sys(self):
-        # AST 断言：模块顶层 import 列表只含 json / os / stat / sys——
-        # runtime（config / state）只在 main() 及其被调函数内导入；
-        # stat 服务 _unresolved_link_component 的 reparse point 判定
+    def test_top_level_imports_only_json_os_stat_sys_time(self):
+        # AST 断言：模块顶层 import 列表只含 json / os / stat / sys /
+        # time——runtime（config / state）只在 main() 及其被调函数内导
+        # 入；stat 服务 _unresolved_link_component 的 reparse point 判
+        # 定；time 服务 M11 的单调截止期
         source = HOOK_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source)
         modules = set()
@@ -1222,7 +1428,8 @@ class HookPurityTest(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 if node.module is not None and node.level == 0:
                     modules.add(node.module.split(".")[0])
-        self.assertEqual(modules, {"json", "os", "stat", "sys"})
+        self.assertEqual(modules,
+                         {"json", "os", "stat", "sys", "time"})
 
     def test_v31_private_config_surface_deleted(self):
         # 删除锚：v3.1 私有配置读取面不在源里（配置解析只有 runtime.config
@@ -1238,6 +1445,40 @@ class HookPurityTest(unittest.TestCase):
         # 「拒绝决策」表述，ASCII 词汇不出现）
         source = HOOK_PATH.read_text(encoding="utf-8")
         self.assertNotIn("deny", source)
+
+
+class MainFinalAbstainShapeTest(unittest.TestCase):
+    """main() 末尾形状（AST 源码级）：script_not_reserved 弃权块恰一份
+    ——源码计数恰 1，且任何 return 之后无后继语句（batch 2 交付曾把末
+    尾弃权块连续复制两份，第二份在 return 之后不可达——回归锚）。"""
+
+    def test_final_abstain_block_once_no_statement_after_return(self):
+        # 源码计数：末尾弃权行恰出现一次
+        source = HOOK_PATH.read_text(encoding="utf-8")
+        self.assertEqual(
+            source.count('return _abstain("script_not_reserved", detail)'),
+            1)
+        # AST：main 的每个语句列表里，Return 必是其所在体列表的最后一条
+        # ——return 之后无死代码
+        tree = ast.parse(source)
+        mains = [node for node in tree.body
+                 if isinstance(node, ast.FunctionDef)
+                 and node.name == "main"]
+        self.assertEqual(len(mains), 1)
+        problems = []
+
+        def check_body(body):
+            for index, stmt in enumerate(body):
+                if isinstance(stmt, ast.Return) and index != len(body) - 1:
+                    problems.append(
+                        "statement after return at line %s" % stmt.lineno)
+                for attr in ("body", "orelse", "finalbody", "handlers"):
+                    nested = getattr(stmt, attr, None)
+                    if isinstance(nested, list):
+                        check_body(nested)
+
+        check_body(mains[0].body)
+        self.assertEqual(problems, [])
 
 
 class DenyNeverSweepTest(HookCase):
@@ -1276,6 +1517,262 @@ class DenyNeverSweepTest(HookCase):
                 self.assertTrue(
                     result.stderr.startswith("PERMISSION_HOOK abstain:"),
                     result.stderr)
+
+
+class StdinCapTest(HookCase):
+    """M11 stdin 字节上限（子进程装置——真实管道读行为）。
+
+    上限读 MAX_STDIN_BYTES（1 MiB）+ 1 字节：多出的 1 字节只用于判
+    超——超出即弃权 payload_too_large；恰 1 MiB 的载荷照常解析。
+    """
+
+    def test_one_byte_over_limit_abstains_payload_too_large(self):
+        # 1 MiB + 1 字节 → 弃权 payload_too_large（多读的 1 字节判超）
+        self.write_user_config("off")
+        payload = "{}" + " " * (1024 * 1024 + 1 - 2)
+        self.assert_abstain(
+            self.run_hook(payload), "payload_too_large",
+            detail_parts=("1048576 bytes",))
+
+    def test_exactly_one_mib_parses_as_before(self):
+        # 恰 1 MiB（事件载荷 + 尾部空格为合法 JSON 空白）→ 照常解析 →
+        # disabled（上限不改变边界之内载荷的判定）
+        self.write_user_config("off")
+        base = self.event_path(self.script_path())
+        payload = base + " " * (1024 * 1024 - len(base))
+        self.assertEqual(len(payload), 1024 * 1024)
+        self.assert_abstain(self.run_hook(payload), "disabled")
+
+
+class InProcessHookTest(HookCase):
+    """M11 / M9 / L6 的进程内装置用例（importlib 直装钩子模块）。
+
+    子进程装置看不清桩点（load_state / discover_tasks 计数、时钟注入、
+    stderr 捕获），这组用例经 importlib 把钩子模块装进测试进程后驱动
+    main()：时钟打桩（首值算截止期、其后超界）→ budget_exhausted 且
+    load_state 零调用（M11）；load_state 打桩把重读 status 改写 → 重
+    读后不是 active 的任务整个跳过（M9）；_canonical 计数包装 → 相对
+    路径零调用（L6）；discover_tasks 打桩 → corrupt 桶点名含换行的任
+    务目录名，stderr 单行且名字按 repr() 转义（L6）；_strictly_under
+    根目录口径直接断言（L6）。
+    """
+
+    def setUp(self):
+        HookCase.setUp(self)
+        spec = importlib.util.spec_from_file_location(
+            "permission_request_workflow_under_test", str(HOOK_PATH))
+        self.hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.hook)
+
+    def run_in_process(self, payload_text):
+        """进程内驱动钩子 main()（stdin / env / stderr 注入与捕获）。
+
+        钩子 stderr 经 warn_stderr：StringIO 无 .buffer → 文本写回退，
+        redirect 即可捕获。
+        """
+        captured = io.StringIO()
+        with mock.patch.dict(
+                os.environ,
+                {"ZCODE_PROJECT_DIR": self.repo,
+                 "GLM_CONDUCTOR_HOME": self.home}), \
+                mock.patch.object(sys, "stdin",
+                                  new=io.StringIO(payload_text)), \
+                mock.patch.object(sys, "stderr", new=captured):
+            code = self.hook.main()
+        return code, captured.getvalue()
+
+    def test_budget_exhausted_abstains_without_load_state(self):
+        # M11：时钟打桩（首调算截止期 0.0 + 4.4s，扫描内查到的是 10.0）
+        # → budget_exhausted 弃权、load_state 零调用（预算在第一个任
+        # 务读取前就没了）
+        self.write_user_config("conductor")
+        self.trust_repo()
+        script = self.script_path()
+        digest = self.write_script(script)
+        self.write_ledger_task(
+            "task-a1b2c3",
+            [self.reserved_batch(script, batch=1, script_sha256=digest)])
+        from runtime import state
+        calls = {"load_state": 0}
+        real_load_state = state.load_state
+
+        def counting_load_state(root, task_id):
+            calls["load_state"] += 1
+            return real_load_state(root, task_id)
+
+        clock = iter([0.0] + [10.0] * 64)
+        with mock.patch("time.monotonic",
+                        side_effect=lambda: next(clock)), \
+                mock.patch.object(state, "load_state",
+                                  side_effect=counting_load_state):
+            code, stderr = self.run_in_process(self.event_path(script))
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr.count("\n"), 1)
+        self.assertIn("PERMISSION_HOOK abstain: reason=budget_exhausted",
+                      stderr)
+        self.assertEqual(calls["load_state"], 0)
+
+    def test_waiting_user_on_rescan_read_is_skipped(self):
+        # M9：load_state 重读后 status 已不是 active → 整个跳过——
+        # discovery 快照 active、扫描读 waiting_user（暂停竞态）→ 无命
+        # 中且干净账本 → script_not_reserved；重读确实发生（计数 1）
+        self.write_user_config("conductor")
+        self.trust_repo()
+        script = self.script_path()
+        digest = self.write_script(script)
+        self.write_ledger_task(
+            "task-a1b2c3",
+            [self.reserved_batch(script, batch=1, script_sha256=digest)])
+        from runtime import state
+        calls = {"load_state": 0}
+        real_load_state = state.load_state
+
+        def paused_on_rescan(root, task_id):
+            calls["load_state"] += 1
+            loaded = real_load_state(root, task_id)
+            paused = dict(loaded)
+            paused["status"] = "waiting_user"
+            return paused
+
+        with mock.patch.object(state, "load_state",
+                               side_effect=paused_on_rescan):
+            code, stderr = self.run_in_process(self.event_path(script))
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr.count("\n"), 1)
+        self.assertIn("reason=script_not_reserved", stderr)
+        self.assertEqual(calls["load_state"], 1)
+
+    def test_load_state_none_on_rescan_read_is_skipped(self):
+        # 任务目录在发现与重读之间消失（load_state → None）：整个跳过，
+        # 不让 AttributeError 逃到 fail-open 外壳——无命中且干净账本 →
+        # script_not_reserved（不是 ledger_unreadable），stderr 无
+        # ENFORCEMENT DEGRADED；两任务形态：第一个任务读到 None 整个
+        # 跳过，第二个任务持有匹配的活预约批次 → 放行落到第二个任务
+        self.write_user_config("conductor")
+        self.trust_repo()
+        script = self.script_path()
+        digest = self.write_script(script)
+        self.write_ledger_task(
+            "task-a1b2c3",
+            [self.reserved_batch(script, batch=1, script_sha256=digest)])
+        from runtime import state
+        with mock.patch.object(state, "load_state", return_value=None):
+            code, stderr = self.run_in_process(self.event_path(script))
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr.count("\n"), 1)
+        self.assertIn("reason=script_not_reserved", stderr)
+        self.assertNotIn("ledger_unreadable", stderr)
+        self.assertNotIn("ENFORCEMENT DEGRADED", stderr)
+        # 两任务形态：同一脚本登记在两个任务下，第一个（目录名字典序
+        # 在前）重读得 None，第二个正常 → 命中落在第二个任务
+        self.write_ledger_task(
+            "task-b4d5e6",
+            [self.reserved_batch(script, batch=1, script_sha256=digest)])
+        real_load_state = state.load_state
+
+        def vanished_first_task(root, task_id):
+            if task_id == "task-a1b2c3":
+                return None
+            return real_load_state(root, task_id)
+
+        decision = io.StringIO()
+        with mock.patch.object(sys, "stdout", new=decision), \
+                mock.patch.object(state, "load_state",
+                                  side_effect=vanished_first_task):
+            code, stderr = self.run_in_process(self.event_path(script))
+        self.assertEqual(code, 0)
+        decision_payload = json.loads(decision.getvalue())
+        self.assertEqual(
+            decision_payload["hookSpecificOutput"]["decision"]["message"],
+            "glm-conductor auto-approve (config "
+            "auto_approve_workflow=conductor, path submission) "
+            "task task-b4d5e6 batch 1")
+        self.assertEqual(stderr.count("\n"), 1)
+        self.assertTrue(stderr.startswith(
+            "PERMISSION_HOOK allow: mode=conductor kind=path"),
+            "两任务形态应放行第二个任务: %r" % (stderr,))
+        self.assertIn(" task=task-b4d5e6 batch=1", stderr)
+        self.assertNotIn(" task=task-a1b2c3", stderr)
+        self.assertNotIn("ENFORCEMENT DEGRADED", stderr)
+
+    def test_load_state_non_object_on_rescan_read_is_skipped(self):
+        # 重读得到的不是对象（如 list）：同 None 一样整个跳过，不抛
+        # AttributeError——无命中且干净账本 → script_not_reserved
+        self.write_user_config("conductor")
+        self.trust_repo()
+        script = self.script_path()
+        digest = self.write_script(script)
+        self.write_ledger_task(
+            "task-a1b2c3",
+            [self.reserved_batch(script, batch=1, script_sha256=digest)])
+        from runtime import state
+        with mock.patch.object(state, "load_state",
+                               return_value=[{"status": "active"}]):
+            code, stderr = self.run_in_process(self.event_path(script))
+        self.assertEqual(code, 0)
+        self.assertEqual(stderr.count("\n"), 1)
+        self.assertIn("reason=script_not_reserved", stderr)
+        self.assertNotIn("ledger_unreadable", stderr)
+        self.assertNotIn("ENFORCEMENT DEGRADED", stderr)
+
+    def test_relative_path_skips_canonicalization(self):
+        # L6：conductor 档相对路径 → relative_path 弃权，_canonical
+        # 零调用（先过门、后归一）
+        self.write_user_config("conductor")
+        self.trust_repo()
+        calls = {"canonical": 0}
+        real_canonical = self.hook._canonical
+
+        def counting_canonical(path):
+            calls["canonical"] += 1
+            return real_canonical(path)
+
+        with mock.patch.object(self.hook, "_canonical",
+                               side_effect=counting_canonical):
+            code, stderr = self.run_in_process(
+                self.event_path(os.path.join("gen", "compiled.mjs")))
+        self.assertEqual(code, 0)
+        self.assertIn("reason=relative_path", stderr)
+        self.assertEqual(calls["canonical"], 0)
+
+    def test_corrupt_names_escaped_in_stderr(self):
+        # L6：corrupt 桶任务目录名以 repr() 进 ledger_unreadable 的
+        # detail——含换行的名字不破坏单行观测面
+        self.write_user_config("conductor")
+        self.trust_repo()
+        from runtime import state
+        nasty = "bad\nname-9"
+        fake_discovery = {
+            "active": [], "terminal": [],
+            "corrupt": [(nasty, "unreadable")],
+            "orphaned": [], "needs_migration": [],
+        }
+        with mock.patch.object(state, "discover_tasks",
+                               return_value=fake_discovery):
+            code, stderr = self.run_in_process(
+                self.event_path(self.script_path()))
+        self.assertEqual(code, 0)
+        self.assertIn("reason=ledger_unreadable", stderr)
+        self.assertEqual(stderr.count("\n"), 1)
+        self.assertIn(repr(nasty), stderr)
+
+    def test_strictly_under_root_directory_cases(self):
+        # L6：root 是文件系统根（POSIX "/" / Windows 盘符根）时前缀取
+        # 归一结果原样；path 等于 root 不算之内。POSIX 断言仅在 POSIX
+        # 上跑，Windows 盘符根仅在 Windows 上跑
+        strictly_under = self.hook._strictly_under
+        self.assertFalse(strictly_under(self.repo, self.repo))
+        self.assertTrue(strictly_under(
+            os.path.join(self.repo, "gen", "compiled.mjs"), self.repo))
+        self.assertFalse(strictly_under(
+            os.path.join(os.path.dirname(self.repo), "elsewhere"),
+            self.repo))
+        if os.name == "posix":
+            self.assertTrue(strictly_under("/a/b", "/"))
+            self.assertFalse(strictly_under("/", "/"))
+        if os.name == "nt":
+            self.assertTrue(strictly_under("C:\\a\\b", "C:\\"))
+            self.assertFalse(strictly_under("C:\\", "C:\\"))
 
 
 if __name__ == "__main__":

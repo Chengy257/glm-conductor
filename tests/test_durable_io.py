@@ -10,27 +10,45 @@ O_CREAT|O_EXCL 独占锁（claim-marker race-safe 陈旧接管）。测试类映
     UniqueTempTest                两次连续写临时名绝不相同（spy os.replace）
     ConcurrentWritersTest         4 线程 × 20 并发写：终值恒为某一完整载荷
     PermissionErrorRetryTest      os.replace 注入 PermissionError：有界重试
+    DurabilityFsyncTest           replace 后 POSIX 父目录 fsync（Windows
+                                  零调用）；锁内容 fsync
     AbandonedTempCleanupTest      同前缀废弃临时清理 / 非匹配文件不碰
     ReadFaultToleranceTest        缺失 → default；损坏 → default
+    ReadRetryTest                 读侧持续 OSError：重试对间 sleep 注入、
+                                  raise_on_io_error 上抛 OSError、非 JSON
+                                  立即 default（零 sleep、恰一次 open）、
+                                  缺失立即返回且零 sleep
     ExclusiveLockTest             基本获取/释放；第二获取忙错（有界）；释放
                                   不误删后继锁
     StaleTakeoverTest             死 pid + 超龄 created_at → 认领接管
                                   （generation+1、锁内容换新）
+    StaleTakeoverFreshClockTest   接管 settle 休眠后取新时钟（第二次复核的
+                                  now 严格晚于第一次）
     ClaimRaceTest                 2 线程同时抢陈旧锁：恰一人胜，另一人
                                   确定型 LockBusyError；胜者锁内容正确
+    OrphanClaimCleanupTest        崩溃遗留孤儿认领标记龄期闸清理（veto：
+                                  前缀+文件+超龄三条件全成立才删）
     UpdateJsonTest                RMW 互斥计数 4×50=200；updater 抛错目标
                                   不被触碰；缺失文件以空 dict 起底
+    UpdateIoErrorTest             atomic_update_json raise_on_io_error 透传
+                                  （持续读失败上抛 + 目标零改动；缺省
+                                  fail-open 起底 {} 照旧；锁内读恰 3 次
+                                  尝试 + 恰 2 次 pause——读侧口径，不用
+                                  写侧 retry_attempts）
 
 全部离线：文件操作均在 tempfile.TemporaryDirectory 内（绝不触碰仓库内
-.glm-conductor/ 真实账本）；PermissionError 只按规格 monkeypatch
-os.replace 注入、重试间隔注入 0（零真实等待）；OS 原语零 mock——死 pid
-用真实 subprocess 派生并 wait 后的已退出进程；跨平台：不用 POSIX-only
-API（threading / subprocess / os.utime 双平台可用）。
+.glm-conductor/ 真实账本）；PermissionError 只按规格 monkeypatch 注入
+（写侧 os.replace、读侧 builtins.open，其余路径一律透传真实实现）、重
+试间隔注入 0（零真实等待）；fsync 只做透传 spy（真实 fsync 照跑）；OS
+原语零 mock——死 pid 用真实 subprocess 派生并 wait 后的已退出进程；跨
+平台：不用 POSIX-only API（threading / subprocess / os.utime 双平台可
+用）。
 
 运行：
     cd <repo_root> && PYTHONUTF8=1 python3 -m unittest tests.test_durable_io -v
 """
 
+import builtins
 import json
 import os
 import subprocess
@@ -222,6 +240,55 @@ class PermissionErrorRetryTest(DurableIOFixture):
         self.assertEqual(self.temp_names(), [])
 
 
+# —— 持久化细节（L10）：目录 fsync + 锁内容 fsync ——
+
+class DurabilityFsyncTest(DurableIOFixture):
+
+    def test_atomic_write_fsyncs_parent_directory_after_replace(self):
+        """os.replace 成功后父目录被 fsync 恰一次（仅 POSIX；Windows 无
+        目录 fsync 语义、spy 观察不到第二次 fsync）。事件序：文件 fsync →
+        replace → 目录 fsync。"""
+        events = []
+        real_replace = os.replace
+        real_fsync = os.fsync
+
+        def spy_replace(src, dst):
+            events.append("replace")
+            return real_replace(src, dst)
+
+        def spy_fsync(fd):
+            events.append("fsync")
+            return real_fsync(fd)
+
+        with mock.patch("os.replace", side_effect=spy_replace), \
+                mock.patch("os.fsync", side_effect=spy_fsync):
+            durable_io.atomic_write_json(self.target, {"durable": True})
+        if os.name == "posix":
+            self.assertEqual(events, ["fsync", "replace", "fsync"])
+        else:
+            self.assertEqual(events, ["fsync", "replace"])
+
+    def test_write_lock_content_fsyncs_handle(self):
+        """锁内容写入 flush 后 fsync 句柄恰一次（best effort），内容完整
+        落盘。"""
+        fsyncs = []
+        real_fsync = os.fsync
+
+        def spy_fsync(fd):
+            fsyncs.append(fd)
+            return real_fsync(fd)
+
+        fd = durable_io._open_excl(self.lock_path)
+        self.assertIsNotNone(fd)
+        with mock.patch("os.fsync", side_effect=spy_fsync):
+            durable_io._write_lock_content(fd, os.getpid(), 1, "owner-hex")
+        self.assertEqual(len(fsyncs), 1)
+        content = json.loads(self.raw_read(self.lock_path))
+        self.assertEqual(content["pid"], os.getpid())
+        self.assertEqual(content["generation"], 1)
+        self.assertEqual(content["owner"], "owner-hex")
+
+
 # —— 废弃临时清理 ——
 
 class AbandonedTempCleanupTest(DurableIOFixture):
@@ -267,6 +334,90 @@ class ReadFaultToleranceTest(DurableIOFixture):
         durable_io.atomic_write_json(self.target, {"v": 1})
         self.assertEqual(durable_io.atomic_read_json(self.target, "默认"),
                          {"v": 1})
+
+
+# —— 读侧瞬态失败：有界重试 + fail-closed 开关（M7） ——
+
+class ReadRetryTest(DurableIOFixture):
+    """读侧持续性 OSError 的有界重试与 raise_on_io_error 开关（M7）。"""
+
+    def deny_open(self):
+        """builtins.open 替身工厂：仅对目标路径抛 PermissionError（其余
+        路径透传真实 open——锁路径与夹具其余 I/O 不受影响）。"""
+        real_open = builtins.open
+        denied = os.path.abspath(self.target)
+
+        def denying_open(path, *args, **kwargs):
+            if os.path.abspath(os.fspath(path)) == denied:
+                raise PermissionError("[injected] transient read deny")
+            return real_open(path, *args, **kwargs)
+
+        return denying_open
+
+    def count_open(self):
+        """builtins.open 替身工厂：对目标路径计数后透传真实 open（计数
+        用；其余路径透传——锁路径与夹具其余 I/O 不受影响）。"""
+        real_open = builtins.open
+        target = os.path.abspath(self.target)
+        calls = []
+
+        def counting_open(path, *args, **kwargs):
+            if os.path.abspath(os.fspath(path)) == target:
+                calls.append(path)
+            return real_open(path, *args, **kwargs)
+
+        return counting_open, calls
+
+    def test_persistent_oserror_retries_with_sleeps_then_default(self):
+        """持续 OSError：attempts 次尝试、尝试对之间各 sleep 一次（3 次尝试
+        恰 2 次 sleep、间隔为注入值），耗尽返回 default（缺省 fail-open
+        不变）。"""
+        sleeps = []
+        with mock.patch("builtins.open", side_effect=self.deny_open()):
+            result = durable_io.atomic_read_json(
+                self.target, default=None, attempts=3,
+                retry_interval=0.1, sleep=sleeps.append)
+        self.assertIsNone(result)
+        self.assertEqual(sleeps, [0.1, 0.1])
+
+    def test_raise_on_io_error_reraises_last_oserror(self):
+        """raise_on_io_error=True：重试耗尽后最后的 OSError 原样上抛。"""
+        sleeps = []
+        with mock.patch("builtins.open", side_effect=self.deny_open()):
+            with self.assertRaises(PermissionError):
+                durable_io.atomic_read_json(
+                    self.target, attempts=2, raise_on_io_error=True,
+                    retry_interval=0.05, sleep=sleeps.append)
+        self.assertEqual(sleeps, [0.05])  # 2 次尝试之间恰一次 sleep
+
+    def test_corrupt_content_returns_default_at_once(self):
+        """内容不是 JSON：立即 default——sleep 零调用、open 恰一次；
+        raise_on_io_error=True 同口径（非 JSON 内容在两次读之间不变，
+        重试零收益，损坏是 fail-open 容错不是 I/O 错误）。"""
+        self.raw_write(self.target, "{这 不是 JSON")
+        for raising in (False, True):
+            sleeps = []
+            opener, calls = self.count_open()
+            sentinel = {"kept": raising}
+            with mock.patch("builtins.open", side_effect=opener):
+                self.assertIs(
+                    durable_io.atomic_read_json(
+                        self.target, sentinel, attempts=3,
+                        raise_on_io_error=raising,
+                        retry_interval=0.01, sleep=sleeps.append),
+                    sentinel)
+            self.assertEqual(sleeps, [])  # 不再按尝试对休眠
+            self.assertEqual(len(calls), 1)  # 恰一次 open，不再重读
+
+    def test_missing_file_returns_default_without_sleep(self):
+        """缺失文件：立即返回 default，sleep 一次都不被调用。"""
+        sleeps = []
+        sentinel = {"absent": True}
+        self.assertIs(
+            durable_io.atomic_read_json(
+                self.target, sentinel, attempts=3,
+                retry_interval=0.1, sleep=sleeps.append), sentinel)
+        self.assertEqual(sleeps, [])
 
 
 # —— 独占锁 ——
@@ -341,6 +492,44 @@ class StaleTakeoverTest(DurableIOFixture):
         self.assertFalse(os.path.exists(self.lock_path))
 
 
+# —— 接管仲裁 settle 后取新时钟（L10-3） ——
+
+class StaleTakeoverFreshClockTest(DurableIOFixture):
+
+    def test_settle_sleep_takes_fresh_clock_before_second_recheck(self):
+        """接管仲裁 settle 休眠后取新时钟：第二次 _recheck_after_claim 收
+        到的 now 严格晚于第一次（durable_io.datetime.now 每调用步进）。"""
+        dead = self.dead_pid()
+        self.plant_lock(dead, 3, iso_seconds_ago(3600))
+        recorded = []
+        real_recheck = durable_io._recheck_after_claim
+
+        def recording_recheck(lock_path, stale_fingerprint, *,
+                              stale_seconds, now):
+            recorded.append(now)
+            return real_recheck(lock_path, stale_fingerprint,
+                                stale_seconds=stale_seconds, now=now)
+
+        class SteppingDatetime(datetime):
+            """datetime 替身：now() 每调用步进 1 秒（fromisoformat 委托真
+            实现，解析落盘 created_at 不受影响）。"""
+            tick = 0
+
+            @classmethod
+            def now(cls, tz=None):
+                cls.tick += 1
+                return super().now(tz) + timedelta(seconds=cls.tick)
+
+        with mock.patch.object(durable_io, "_recheck_after_claim",
+                               recording_recheck), \
+                mock.patch.object(durable_io, "datetime", SteppingDatetime):
+            with durable_io.exclusive_lock(self.lock_path, sleep=noop_sleep,
+                                           poll_interval=0.01) as generation:
+                self.assertEqual(generation, 4)  # 陈旧 3 → 接管 +1
+        self.assertEqual(len(recorded), 2)
+        self.assertGreater(recorded[1], recorded[0])
+
+
 # —— 认领仲裁竞态 ——
 
 class ClaimRaceTest(DurableIOFixture):
@@ -388,6 +577,38 @@ class ClaimRaceTest(DurableIOFixture):
     def lock_claim_markers(self):
         prefix = "state.json.lock" + durable_io.CLAIM_MARKER
         return [n for n in os.listdir(self.scratch) if n.startswith(prefix)]
+
+
+# —— 孤儿认领标记清理（L10-4，veto 保守删除） ——
+
+class OrphanClaimCleanupTest(DurableIOFixture):
+
+    def test_orphan_markers_cleaned_under_veto_rule(self):
+        """exclusive_lock 入口清理崩溃遗留孤儿认领标记：龄期超
+        CLAIM_MARKER_ORPHAN_SECONDS 的本锁前缀标记被删；龄期不足、他锁
+        前缀、目录冒名一律保留（veto：三条件全成立才删）。"""
+        old_marker = os.path.join(
+            self.scratch, "state.json.lock.claim." + "aa" * 16)
+        fresh_marker = os.path.join(
+            self.scratch, "state.json.lock.claim." + "bb" * 16)
+        stranger = os.path.join(
+            self.scratch, "other.lock.claim." + "cc" * 16)
+        masquerade = os.path.join(
+            self.scratch, "state.json.lock.claim." + "dd" * 16)
+        for path in (old_marker, fresh_marker, stranger):
+            self.raw_write(path, "orphan")
+        os.makedirs(masquerade)
+        self.backdate(old_marker, seconds=3700)  # 超 1 小时 → 清理对象
+        self.backdate(fresh_marker, seconds=10)  # 龄期不足 → 保留
+        self.backdate(stranger, seconds=3700)    # 他锁前缀 → 保留
+
+        with durable_io.exclusive_lock(self.lock_path) as generation:
+            self.assertEqual(generation, 1)
+        self.assertFalse(os.path.exists(old_marker))    # 超龄孤儿被清
+        self.assertTrue(os.path.exists(fresh_marker))   # 龄期不足 veto
+        self.assertTrue(os.path.exists(stranger))       # 他锁前缀 veto
+        self.assertTrue(os.path.isdir(masquerade))      # 目录冒名 veto
+        self.assertFalse(os.path.exists(self.lock_path))
 
 
 # —— atomic_update_json ——
@@ -465,6 +686,81 @@ class UpdateJsonTest(DurableIOFixture):
                                       default={"n": 41})
         self.assertEqual(seen, {"n": 41})
         self.assertEqual(durable_io.atomic_read_json(self.target), {"n": 42})
+
+
+# —— atomic_update_json 的 raise_on_io_error 透传（M7 的 RMW 面） ——
+
+class UpdateIoErrorTest(DurableIOFixture):
+    """atomic_update_json 的 raise_on_io_error 透传（M7 修复的 RMW 面）。"""
+
+    def deny_open(self):
+        """builtins.open 替身工厂：仅对目标路径抛 PermissionError（其余
+        路径透传真实 open——锁路径与夹具其余 I/O 不受影响）。"""
+        real_open = builtins.open
+        denied = os.path.abspath(self.target)
+
+        def denying_open(path, *args, **kwargs):
+            if os.path.abspath(os.fspath(path)) == denied:
+                raise PermissionError("[injected] transient read deny")
+            return real_open(path, *args, **kwargs)
+
+        return denying_open
+
+    def test_raise_on_io_error_propagates_and_target_untouched(self):
+        """raise_on_io_error=True 透传锁内读：持续 OSError 上抛、目标字节
+        原样（绝不把「读不到」当「无记录」覆盖落盘数据）、锁必释放。"""
+        durable_io.atomic_write_json(self.target, {"v": 1})
+        before = self.raw_read(self.target)
+        with mock.patch("builtins.open", side_effect=self.deny_open()):
+            with self.assertRaises(PermissionError):
+                durable_io.atomic_update_json(
+                    self.target, lambda d: {"overwritten": True},
+                    raise_on_io_error=True, sleep=noop_sleep)
+        self.assertEqual(self.raw_read(self.target), before)
+        self.assertFalse(os.path.exists(self.lock_path))  # 锁经 finally 必释放
+
+    def test_persistent_oserror_read_makes_three_attempts_not_five(self):
+        """锁内读侧持续 OSError（raise_on_io_error=True）：open 恰
+        READ_RETRY_ATTEMPTS 次（读侧自身口径，不透传写侧 retry_attempts
+        ——显式给 9 次写重试也不改变读尝试数）、尝试对之间恰 2 次
+        pause，最后 PermissionError 原样上抛、目标字节原样、锁经
+        finally 必释放。"""
+        durable_io.atomic_write_json(self.target, {"v": 1})
+        before = self.raw_read(self.target)
+        real_open = builtins.open
+        denied = os.path.abspath(self.target)
+        calls = []
+
+        def denying_open(path, *args, **kwargs):
+            if os.path.abspath(os.fspath(path)) == denied:
+                calls.append(path)
+                raise PermissionError("[injected] transient read deny")
+            return real_open(path, *args, **kwargs)
+
+        sleeps = []
+        with mock.patch("builtins.open", side_effect=denying_open):
+            with self.assertRaises(PermissionError):
+                durable_io.atomic_update_json(
+                    self.target, lambda d: {"overwritten": True},
+                    retry_attempts=9, retry_interval=0.03,
+                    raise_on_io_error=True, sleep=sleeps.append)
+        self.assertEqual(len(calls), durable_io.READ_RETRY_ATTEMPTS)
+        self.assertEqual(sleeps, [0.03, 0.03])  # 3 次尝试之间恰 2 次 pause
+        self.assertEqual(self.raw_read(self.target), before)  # 目标零改动
+        self.assertFalse(os.path.exists(self.lock_path))  # 锁经 finally 必释放
+
+    def test_default_fail_open_starts_from_empty_dict_on_read_failure(self):
+        """缺省口径（raise_on_io_error=False）：持续读失败照旧读成
+        default——updater 以空 dict 起底并覆盖落盘（缺省 fail-open 保留，
+        M7 的风险面只在显式 fail-closed 开关下关闭）。"""
+        durable_io.atomic_write_json(self.target, {"v": 1})
+        with mock.patch("builtins.open", side_effect=self.deny_open()):
+            result = durable_io.atomic_update_json(
+                self.target, lambda d: {"overwritten": True},
+                sleep=noop_sleep)
+        self.assertEqual(result, {"overwritten": True})
+        self.assertEqual(durable_io.atomic_read_json(self.target),
+                         {"overwritten": True})
 
 
 # —— 固定 .tmp 写法禁令（写方迁移回归锚） ——

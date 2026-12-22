@@ -15,7 +15,7 @@
 | `gate` | no | One deterministic command `[cmd, ...args]` the script runs after the block; a non-zero exit hands the output back to the same worker |
 | `max_attempts` | no | Gate attempts per block, 1 to 5 (default 2), never above the project policy cap `max_gate_attempts` |
 
-A gate command name is a plain executable: no shell interpreter (also not with an `.exe` suffix), no shell metacharacters. Arguments are passed as an array and never through a shell. The task card and every `compile` output list the gate commands before the workflow starts, because confirmation-free submission has no approval card to show them.
+A gate command name is a plain executable: no shell interpreter (with any of its `.exe`, `.cmd`, `.bat` and `.com` suffixes), no shell metacharacters. Arguments are passed as an array and never through a shell. The rule is a guardrail, not a security boundary: the gate is written by the main session and runs the repository's own code by design, so interpreters such as `python3` or `node` are ordinary gate commands. The task card and every `compile` output list the gate commands before the workflow starts, because confirmation-free submission has no approval card to show them.
 
 ## Authoring rules
 

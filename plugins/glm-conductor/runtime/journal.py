@@ -31,10 +31,17 @@
 """
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
 JOURNAL_FILENAME = "events.jsonl"
+
+# 任务标识词汇（唯一写入口 append_event 强制）：字母数字开头，仅含字
+# 母数字与连字符。task_id 直接进 journal 路径的目录段——拒绝路径分
+# 隔符（"../x"、"a/b"、"a\\b"）等任何能越出任务目录的形态；读者
+# （journal_path / read_events / tail_events）保持宽容不校验
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
 
 # 任务级事件封闭词汇表（恰十三名；v3.2 为十二名，wake_patrol 为其后新
 # 增）：append_event 在任何 I/O 之前强制成员资格——词汇外事件名抛
@@ -76,7 +83,10 @@ def append_event(repo_root, task_id, event, *, ts=None):
       - event 必须是 dict 且含非空 str 的 "event" 键；
       - 事件名必须 ∈ TASK_EVENTS（封闭词汇；词汇外拒绝，消息列出
         全部合法事件名）；
-      - event 不得含 "ts" 键（时间戳由本函数管理，调用方不得伪造）。
+      - event 不得含 "ts" 键（时间戳由本函数管理，调用方不得伪造）；
+      - task_id 必须是非空 str，字母数字开头、仅含字母数字与连字符
+        （task_id 直接进 journal 路径的目录段，拒绝 "../x"、"a/b"
+        等能越出任务目录的形态；读者不校验）。
 
     ts：缺省时自动生成 datetime.now(timezone.utc).isoformat(
         timespec="milliseconds")；也可显式传入 ISO8601 字符串
@@ -99,6 +109,14 @@ def append_event(repo_root, task_id, event, *, ts=None):
         raise JournalError(
             'event must not carry its own "ts" key'
             " (timestamps are managed by append_event)")
+
+    # task_id 检查在事件检查之后、任何 I/O 之前：task_id 直接进 journal
+    # 路径的目录段——路径分隔符 / ".." 等能越出任务目录的形态一律拒绝
+    # （读者 journal_path / read_events / tail_events 不校验）
+    if not isinstance(task_id, str) or not _TASK_ID_RE.match(task_id):
+        raise JournalError(
+            "task_id %.80r must start with a letter or digit and contain"
+            " only letters, digits and hyphens" % (task_id,))
 
     if ts is None:
         ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds")

@@ -27,6 +27,26 @@
       只能下调、最高到缺省，不能把权限提到缺省之上（仓库要用
       path / all，用户必须在自己的配置里显式写出更高的值）；用户级
       显式 off 时项目级无论写什么都是 off（永远弹确认卡）。
+    - 授权六键（allow_real_execution / allow_downloads /
+      allow_hpc_submit / git_commit / git_push / git_merge）以用户级
+      为天花板：基线 = 用户级显式值（用户级未设置即 DEFAULTS 值），
+      项目文件只能把它们关掉，项目级 true 永远抬不过基线——想放宽的
+      项目值被忽略，键名记入 load_config_with_sources 结果的 capped
+      清单（升序，常见情形为空），conductor doctor 点名。
+    - final_review 是地板：基线同上，项目文件只能把它打开，项目级
+      false 压不下去——想关闭的项目值被忽略并记入 capped。
+    - assure 只能上调：在 ASSURE_LEVELS 的序（standard < strict）上
+      取两层中更严的一层——项目文件可以把 standard 抬到 strict，
+      永远不能把基线压低；更低的项目值被忽略并记入 capped。
+    - start 的显式参数（--no-review / --assure / --model / ...）仍是
+      最后一层：那是用户在对话里的指令，不受天花板 / 地板限制
+      （effective_policy / merge_options 不变）。
+    - auto_approve_workflow 的显式 null（任一层文件写了该键且取值为
+      null）→ ConfigError，不是「未设置」。
+    - trusted_workspaces 条目必须是非空、无 NUL、非纯空白的绝对路径；
+      merge_options 拒绝 DEFAULTS 之外的键；单个配置文件超过
+      _MAX_CONFIG_FILE_BYTES（1 MiB）或任一层 JSON 对象出现重复键 →
+      ConfigError；max_parallel_workers ≤ 64、max_workflow_runs ≤ 1000。
     - trusted_workspaces 只认用户级文件；项目级文件出现该键 →
       ConfigError。
     - canonical_workspace / is_trusted 为权限钩子与 config trust 共用
@@ -85,6 +105,15 @@ AUTO_APPROVE_MODES = ("off", "conductor", "path", "all")
 # 仅允许出现在用户级配置文件中的键（项目级文件出现即 ConfigError）
 USER_ONLY_KEYS = ("trusted_workspaces",)
 
+# 授权六键：用户级是天花板 —— 项目文件只能把它们关掉，项目级 true
+# 永远抬不过用户基线（想放宽，用户必须在自己的配置里显式写出）。
+USER_CEILING_BOOL_KEYS = ("allow_real_execution", "allow_downloads",
+                          "allow_hpc_submit", "git_commit", "git_push",
+                          "git_merge")
+# final_review 是地板：项目文件只能把它打开，项目级 false 压不过用户
+# 基线（缺省 true，因此用户级未设置时项目文件关不掉终审）。
+USER_FLOOR_BOOL_KEYS = ("final_review",)
+
 # 可编辑键清单（config get/set 只认 DEFAULTS 的全部键；只读派生）
 EDITABLE_KEYS = tuple(sorted(DEFAULTS))
 
@@ -94,6 +123,8 @@ ASSURE_LEVELS = ("standard", "strict")
 REASONING_LEVELS = ("low", "high", "max")
 # 用户配置根目录的环境变量名
 ENV_HOME = "GLM_CONDUCTOR_HOME"
+# 单个配置文件的字节上限（超过即拒绝读取 → ConfigError；1 MiB）
+_MAX_CONFIG_FILE_BYTES = 1024 * 1024
 
 
 class ConfigError(ValueError):
@@ -115,12 +146,19 @@ _ERR_MODE = (
     % ", ".join(AUTO_APPROVE_MODES)
 )
 _ERR_RANGE = "%s must be an int in range [%d, %d]"
+_ERR_UPPER = "%s must be at most %d"
 _ERR_POSINT_OR_NULL = (
     "%s must be null or an int >= 1 (booleans are not ints)"
 )
 _ERR_TRUSTED_NOT_LIST = "trusted_workspaces must be a list"
 _ERR_TRUSTED_ITEM = (
-    "trusted_workspaces[%d] must be a non-empty string"
+    "trusted_workspaces[%d] must be a non-empty absolute path"
+)
+_ERR_CONFIG_TOO_LARGE = (
+    "config file %s is %d bytes, over the %d-byte limit"
+)
+_ERR_DUPLICATE_KEY = (
+    "config file %s has a duplicate JSON key: %s"
 )
 _ERR_CROSS_STRICT = "assure 'strict' requires final_review to be true"
 _ERR_CROSS_AUTO_RESUME = (
@@ -250,7 +288,10 @@ def validate_config(config) -> "list[str]":
     max_fix_rounds ∈ [0, 5]（int 且 bool 不算）；max_parallel_workers
     / max_workflow_runs 为 None 或 >= 1 的 int（bool 不算）；
     max_gate_attempts ∈ [1, 5]（int 且 bool 不算）；trusted_workspaces
-    为 list（可空），元素为非空字符串；assure ∈ ASSURE_LEVELS；
+    为 list（可空），元素为非空、无 NUL、非纯空白、os.path.isabs 的
+    绝对路径字符串；assure ∈ ASSURE_LEVELS；
+    max_parallel_workers ≤ 64、max_workflow_runs ≤ 1000（None 或
+    < 1 → _ERR_POSINT_OR_NULL，超出上限 → _ERR_UPPER，bool 不算）；
     skip_peak_hours 为 bool；peak_days 为非空 list、元素为 [1, 7] 内
     的 int（bool 不算，ISO 星期：1 是星期一、7 是星期日）；
     peak_windows 为非空 list、元素为恰含两个 "HH:MM" 字符串的 list
@@ -290,12 +331,15 @@ def validate_config(config) -> "list[str]":
     fix_rounds = config.get("max_fix_rounds")
     if not _is_plain_int(fix_rounds) or not 0 <= fix_rounds <= 5:
         errors.append(_ERR_RANGE % ("max_fix_rounds", 0, 5))
-    for key in ("max_parallel_workers", "max_workflow_runs"):
+    for key, upper in (("max_parallel_workers", 64),
+                       ("max_workflow_runs", 1000)):
         value = config.get(key)
         if value is None:
             continue
         if not _is_plain_int(value) or value < 1:
             errors.append(_ERR_POSINT_OR_NULL % (key,))
+        elif value > upper:
+            errors.append(_ERR_UPPER % (key, upper))
     gate_attempts = config.get("max_gate_attempts")
     if not _is_plain_int(gate_attempts) or not 1 <= gate_attempts <= 5:
         errors.append(_ERR_RANGE % ("max_gate_attempts", 1, 5))
@@ -304,7 +348,9 @@ def validate_config(config) -> "list[str]":
         errors.append(_ERR_TRUSTED_NOT_LIST)
     else:
         for index, item in enumerate(trusted):
-            if not isinstance(item, str) or not item:
+            if (not isinstance(item, str) or not item or "\x00" in item
+                    or not item.strip()
+                    or not os.path.isabs(item)):
                 errors.append(_ERR_TRUSTED_ITEM % index)
     peak_days = config.get("peak_days")
     if not isinstance(peak_days, list) or not peak_days:
@@ -338,16 +384,57 @@ def validate_config(config) -> "list[str]":
     return errors
 
 
+class _DuplicateConfigKey(ValueError):
+    """_read_config_object 的 object_pairs_hook 哨兵：携带重复键名。
+
+    json.load 不包裹 hook 抛出的异常（原样向上传播），_read_config_
+    object 在 except 链中把它转成点名文件与键的 ConfigError。
+    """
+
+    def __init__(self, key):
+        super().__init__(key)
+        self.key = key
+
+
+def _object_pairs_no_duplicates(pairs):
+    """json.load 的 object_pairs_hook：把每一层 JSON 对象按序构造为
+    dict，同层出现重复键（同名键第二次出现）→ 抛 _DuplicateConfigKey
+    （携带键名）。嵌套层（peak_windows 等）同样生效。"""
+    seen = set()
+    obj = {}
+    for key, value in pairs:
+        if key in seen:
+            raise _DuplicateConfigKey(key)
+        seen.add(key)
+        obj[key] = value
+    return obj
+
+
 def _read_config_object(path):
     """读单个配置文件 → dict 或 None（不存在 → None）。
 
-    JSON 损坏或顶层不是 JSON 对象 → ConfigError（消息含文件路径）。
+    文件超过 _MAX_CONFIG_FILE_BYTES（1 MiB）→ ConfigError（消息含
+    路径与实际字节数）；JSON 损坏 / 任一层 JSON 对象出现重复键 /
+    顶层不是 JSON 对象 → ConfigError（消息含文件路径，重复键另点名
+    键名）。
     """
     try:
-        with open(str(path), "r", encoding="utf-8") as handle:
-            data = json.load(handle)
+        size = os.path.getsize(str(path))
     except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise ConfigError(_ERR_UNREADABLE % (path, exc))
+    if size > _MAX_CONFIG_FILE_BYTES:
+        raise ConfigError(_ERR_CONFIG_TOO_LARGE % (path, size,
+                                                   _MAX_CONFIG_FILE_BYTES))
+    try:
+        with open(str(path), "r", encoding="utf-8") as handle:
+            data = json.load(handle,
+                             object_pairs_hook=_object_pairs_no_duplicates)
+    except FileNotFoundError:
+        return None
+    except _DuplicateConfigKey as exc:
+        raise ConfigError(_ERR_DUPLICATE_KEY % (path, exc.key))
     except (OSError, ValueError) as exc:
         raise ConfigError(_ERR_UNREADABLE % (path, exc))
     if not isinstance(data, dict):
@@ -356,10 +443,14 @@ def _read_config_object(path):
 
 
 def load_config_with_sources(repo_root, *, environ=None) -> dict:
-    """合并 DEFAULTS ← 用户配置 ← 项目配置 → {"config", "sources"}。
+    """合并 DEFAULTS ← 用户配置 ← 项目配置 →
+    {"config", "sources", "capped"}。
 
     sources 每键取 "default" | "user" | "project"，键集合恰为
-    DEFAULTS 的键集合：
+    DEFAULTS 的键集合；capped 是升序键名清单（常见情形为空），点名
+    项目文件里想放宽而用户级不允许的键（被忽略的取值）。来源口径
+    统一为：项目文件设置了该键且其取值即为生效值、未被 capped →
+    "project"；否则用户级有显式值 → "user"；否则 "default"。
 
     - 普通键：DEFAULTS ← 用户配置 ← 项目配置，来源取最后写入的那层；
     - auto_approve_workflow：上限 = 用户级显式值，用户级未设置时就是
@@ -368,13 +459,43 @@ def load_config_with_sources(repo_root, *, environ=None) -> dict:
       （两层都没设置即缺省 conductor）。来源：项目级把有效值压得低
       于上限 → "project"；否则用户级有显式值 → "user"；都没有 →
       "default"；
+    - 授权六键（USER_CEILING_BOOL_KEYS）：以用户级为天花板。基线 =
+      用户级显式值，用户级未设置即 DEFAULTS 值；项目文件设置了该键
+      → 有效值 = 基线 and 项目值——项目 false 把键关掉（生效值即项
+      目值 → 来源 "project"，含基线本就为 false 时项目 false 站住的
+      情形），项目 true 抬不过基线（基线为 false 时被忽略并记入
+      capped，来源仍记基线层 user / default；基线为 true 时是空操作，
+      生效值即项目值 → "project"）。用户级取值不是布尔 → 原样写入
+      （来源 "user"），交给 validate_config 如实报错——不做布尔合并，
+      项目文件的取值不参与；
+    - final_review（USER_FLOOR_BOOL_KEYS）：以用户级为地板。基线同
+      上；项目文件设置了该键 → 有效值 = 基线 or 项目值——项目 true
+      把键打开（生效值即项目值 → "project"），项目 false 压不过基线
+      （基线为 true 时被忽略并记入 capped，来源记基线层；基线为
+      false 时项目 false 站住 → "project"）。用户级取值不是布尔 →
+      原样写入（来源 "user"），交给 validate_config 如实报错——不做
+      布尔合并，项目文件的取值不参与；
+    - assure：在 ASSURE_LEVELS 的序（standard < strict）上取基线与
+      项目值中更严的一层——项目 strict 抬高生效值（来源 "project"），
+      项目 standard 压不过 strict 基线（忽略并记 capped，来源记基线
+      层）；两层同值时项目值站住 → "project"。基线（用户级显式值，
+      未设置即缺省值 standard）不是合法档位 → 照写基线值（来源
+      "user"），交给 validate_config 如实报错——项目文件的取值不参
+      与，非法用户档位不得被项目值掩盖；基线合法而项目值非法 →
+      照写项目值（来源 "project"），同样交给 validate_config 如实
+      报错（与旧口径一致）；
     - trusted_workspaces 只认用户级文件；项目级文件出现 USER_ONLY_KEYS
       中的键 → ConfigError（消息点名路径与键）。
 
-    单文件口径：不存在 → 跳过；JSON 损坏 / 顶层非对象 / 含未知键 →
-    ConfigError（消息含文件路径）。合并后 validate_config 非空 →
-    ConfigError（消息为用 "; " 连接的错误列表）。environ 缺省取
-    os.environ（测试可注入）。返回新 dict，绝不改写 DEFAULTS。
+    单文件口径：不存在 → 跳过；超过 1 MiB、JSON 损坏 / 任一层 JSON
+    对象出现重复键 / 顶层非对象 / 含未知键 → ConfigError（消息含
+    文件路径）。auto_approve_workflow 任一层写了显式 null 或非法档
+    位 → ConfigError（消息点名来源文件路径、键名与实际取值）。合并
+    后 validate_config 非空 → ConfigError（消息为用 "; " 连接的错误
+    列表）。environ 缺省取 os.environ（测试可注入）。返回新 dict，
+    绝不改写 DEFAULTS。授权六键 / final_review / assure 的天花板 /
+    地板只约束文件层：start 的显式参数（effective_policy）仍是最后
+    一层，不受此限制。
     """
     env = os.environ if environ is None else environ
     user_path = _user_config_path_from(env)
@@ -398,14 +519,19 @@ def load_config_with_sources(repo_root, *, environ=None) -> dict:
 
     merged = copy.deepcopy(DEFAULTS)
     sources = dict.fromkeys(DEFAULTS, "default")
+    capped = []
 
     # 普通键：用户层 → 项目层依次覆盖；来源取最后写入层。
-    # auto_approve_workflow 两层都不在此写入：取值序见下。
+    # auto_approve_workflow / 授权六键 / final_review / assure 两层都
+    # 不在此写入：各自的序语义见下（普通键的合并不受影响）。
     for data, source in ((user_data, "user"), (project_data, "project")):
         if data is None:
             continue
         for key, value in data.items():
-            if key == "auto_approve_workflow":
+            if (key == "auto_approve_workflow"
+                    or key in USER_CEILING_BOOL_KEYS
+                    or key in USER_FLOOR_BOOL_KEYS
+                    or key == "assure"):
                 continue
             merged[key] = value
             sources[key] = source
@@ -415,16 +541,18 @@ def load_config_with_sources(repo_root, *, environ=None) -> dict:
     user_mode = user_data.get("auto_approve_workflow") if user_data else None
     project_mode = (project_data.get("auto_approve_workflow")
                     if project_data else None)
-    # 非法档位先于取值序比较抛 ConfigError：两层取值非 None 且不在
-    # 四值之内（含布尔）→ 点名来源文件路径、键名与实际取值——合同
-    # 2.4 取值非法一律 ConfigError，不能让 AUTO_APPROVE_MODES.index
-    # 抛裸 ValueError 让 CLI 误当运行时故障。
-    for source_path, mode in ((user_path, user_mode),
-                              (project_path, project_mode)):
-        if mode is not None and mode not in AUTO_APPROVE_MODES:
+    # L1：显式 null（文件写了该键且取值为 null）不是「未设置」——
+    # 连同非法档位（含布尔）一样，先于取值序比较抛 ConfigError，
+    # 点名来源文件路径、键名与实际取值。
+    for source_path, data in ((user_path, user_data),
+                              (project_path, project_data)):
+        present = (data is not None
+                   and "auto_approve_workflow" in data)
+        if present and data["auto_approve_workflow"] not in AUTO_APPROVE_MODES:
             raise ConfigError(
                 "auto_approve_workflow in %s must be one of %s; got %s"
-                % (source_path, ", ".join(AUTO_APPROVE_MODES), mode))
+                % (source_path, ", ".join(AUTO_APPROVE_MODES),
+                   data["auto_approve_workflow"]))
     ceiling = (user_mode if user_mode is not None
                else DEFAULTS["auto_approve_workflow"])
     if user_mode is not None or project_mode is not None:
@@ -443,19 +571,127 @@ def load_config_with_sources(repo_root, *, environ=None) -> dict:
         else:
             sources["auto_approve_workflow"] = "default"
 
+    # 授权六键：用户级是天花板 —— 基线 = 用户级显式值（未设置即
+    # DEFAULTS 值）；项目文件只能把键关掉，项目级 true 抬不过基线。
+    # 来源口径：项目值即为生效值（未被 capped）→ "project"；否则
+    # 用户级有显式值 → "user"；否则 "default"。
+    for key in USER_CEILING_BOOL_KEYS:
+        user_set = user_data is not None and key in user_data
+        project_set = (project_data is not None and key in project_data)
+        if user_set and not isinstance(user_data[key], bool):
+            # 用户级取值不是布尔：原样写入，交给 validate_config 如实报错
+            # ——不做任何布尔合并（项目文件的取值不参与）
+            merged[key] = user_data[key]
+            sources[key] = "user"
+            continue
+        base = user_data[key] if user_set else DEFAULTS[key]
+        if not project_set:
+            merged[key] = base
+            sources[key] = "user" if user_set else "default"
+            continue
+        project_value = project_data[key]
+        if isinstance(project_value, bool):
+            effective = base and project_value
+            merged[key] = effective
+            if project_value is True and not base:
+                # 项目文件想放宽：忽略项目值、保留基线并记入 capped
+                capped.append(key)
+                sources[key] = "user" if user_set else "default"
+            elif effective == project_value:
+                sources[key] = "project"
+            else:
+                sources[key] = "user" if user_set else "default"
+        else:
+            # 非布尔项目值：照写原始值，validate_config 如实报错
+            # （旧口径——非法形状由合并后校验收口，绝不静默吞掉）
+            merged[key] = project_value
+            sources[key] = "project"
+
+    # final_review：用户级是地板 —— 项目文件只能把键打开，项目级
+    # false 压不过基线（缺省 true，用户级未设置时项目文件关不掉）。
+    for key in USER_FLOOR_BOOL_KEYS:
+        user_set = user_data is not None and key in user_data
+        project_set = (project_data is not None and key in project_data)
+        if user_set and not isinstance(user_data[key], bool):
+            # 用户级取值不是布尔：原样写入，交给 validate_config 如实报错
+            # ——不做任何布尔合并（项目文件的取值不参与）
+            merged[key] = user_data[key]
+            sources[key] = "user"
+            continue
+        base = user_data[key] if user_set else DEFAULTS[key]
+        if not project_set:
+            merged[key] = base
+            sources[key] = "user" if user_set else "default"
+            continue
+        project_value = project_data[key]
+        if isinstance(project_value, bool):
+            effective = base or project_value
+            merged[key] = effective
+            if project_value is False and base is True:
+                # 项目文件想关闭：忽略项目值、保留基线并记入 capped
+                capped.append(key)
+                sources[key] = "user" if user_set else "default"
+            elif effective == project_value:
+                sources[key] = "project"
+            else:
+                sources[key] = "user" if user_set else "default"
+        else:
+            # 非布尔项目值：照写原始值，validate_config 如实报错
+            # （旧口径——非法形状由合并后校验收口，绝不静默吞掉）
+            merged[key] = project_value
+            sources[key] = "project"
+
+    # assure：只能上调 —— 在 ASSURE_LEVELS 的序（standard < strict）
+    # 上取基线与项目值中更严的一层；更低的项目值被忽略并记 capped。
+    user_assure_set = user_data is not None and "assure" in user_data
+    project_assure_set = (project_data is not None
+                          and "assure" in project_data)
+    assure_base = user_data["assure"] if user_assure_set else DEFAULTS["assure"]
+    if not project_assure_set:
+        merged["assure"] = assure_base
+        sources["assure"] = "user" if user_assure_set else "default"
+    else:
+        project_value = project_data["assure"]
+        base_ok = assure_base in ASSURE_LEVELS
+        project_ok = project_value in ASSURE_LEVELS
+        if not base_ok:
+            # 基线（用户级显式值；缺省值恒合法）不是合法档位：照写
+            # 基线值，交给 validate_config 如实报错——项目文件的取值
+            # 不参与合并，非法用户档位不得被项目值掩盖
+            merged["assure"] = assure_base
+            sources["assure"] = "user" if user_assure_set else "default"
+        elif not project_ok:
+            # 项目级非法档位：照写项目值，validate_config 如实报错
+            # （与旧口径一致，靠 merge 后校验收口）
+            merged["assure"] = project_value
+            sources["assure"] = "project"
+        else:
+            effective = max(assure_base, project_value,
+                            key=ASSURE_LEVELS.index)
+            merged["assure"] = effective
+            if (ASSURE_LEVELS.index(project_value)
+                    < ASSURE_LEVELS.index(assure_base)):
+                capped.append("assure")
+                sources["assure"] = "user" if user_assure_set else "default"
+            elif effective == project_value:
+                sources["assure"] = "project"
+            else:
+                sources["assure"] = "user" if user_assure_set else "default"
+
     problems = validate_config(merged)
     if problems:
         raise ConfigError("; ".join(problems))
-    return {"config": merged, "sources": sources}
+    return {"config": merged, "sources": sources, "capped": sorted(capped)}
 
 
 def load_config(repo_root, *, environ=None):
     """合并 DEFAULTS ← 用户配置 ← 项目配置 → 校验后的新 dict。
 
     返回全部键的扁平 dict；语义同 load_config_with_sources 的
-    "config" 一侧（见其 docstring）。本函数只是上者的 ["config"]
-    取值薄封装：不重复读文件、不复制合并逻辑。environ 缺省取
-    os.environ（测试可注入）；返回新 dict，绝不改写 DEFAULTS。
+    "config" 一侧（见其 docstring：授权六键的天花板、final_review
+    的地板与 assure 的只升不降都已在合并时生效）。本函数只是上者的
+    ["config"] 取值薄封装：不重复读文件、不复制合并逻辑。environ
+    缺省取 os.environ（测试可注入）；返回新 dict，绝不改写 DEFAULTS。
     """
     return load_config_with_sources(repo_root, environ=environ)["config"]
 
@@ -463,9 +699,15 @@ def load_config(repo_root, *, environ=None):
 def merge_options(config, overrides):
     """overrides 非 None 值覆盖 config 同名键 → 校验后的新 dict。
 
-    overrides 中值为 None 的键被忽略；结果过 validate_config，非空
-    → ConfigError（消息为用 "; " 连接的错误列表）；绝不改写入参。
+    overrides 出现 DEFAULTS 之外的键 → ConfigError（消息形如
+    _ERR_UNKNOWN_KEYS，点名 "overrides" 与合法键清单）；overrides 中
+    值为 None 的键被忽略；结果过 validate_config，非空 → ConfigError
+    （消息为用 "; " 连接的错误列表）；绝不改写入参。
     """
+    unknown = sorted(set(overrides) - set(DEFAULTS))
+    if unknown:
+        raise ConfigError(_ERR_UNKNOWN_KEYS % (
+            "overrides", ", ".join(unknown), ", ".join(sorted(DEFAULTS))))
     merged = copy.deepcopy(config)
     for key, value in overrides.items():
         if value is None:

@@ -92,6 +92,11 @@
     无界重试禁止）。evaluate_completion 被直接导入调用（主会话
     自检 / 生命周期 API 侧）时不注册截止期，git 超时行为与 CLI 侧
     一致（仅 env 配置值生效）。
+    M11 / L7 补充：stdin 只读 MAX_STDIN_BYTES（1 MiB）+ 1 字节，超出
+    截断；逐任务求值循环内查同一单调截止期减 RESERVE_MS（600 ms）保
+    留量——首个门控任务恒求值（其 git 调用由观测窗口封顶，与 L7 之前
+    相同），从第二个门控任务起剩余预算耗尽即停止求值——剩余任务以一
+    条 ENFORCEMENT DEGRADED 报文点名后放行（fail-open）。
 
 evaluate_completion(repo_root, task_id) 契约：
     repo_root 为任务账本根（.glm-conductor/tasks/<task-id>/ 所在根）；
@@ -145,6 +150,11 @@ HOOK_STOP_TIMEOUT_MS = 5000.0
 GUARD_BUDGET_ENV_VAR = "GLM_CONDUCTOR_GUARD_BUDGET_MS"
 # 进程启动 / stdin 读取 / stderr 报错 / 宿主杀停延迟的安全余量（秒）
 GUARD_SAFETY_MARGIN_SECONDS = 0.6
+# 求值循环内的保留量（毫秒；与两个钩子同口径）：剩余预算跌到该值以下
+# 即停止逐任务求值（L7 的 in-loop deadline）
+RESERVE_MS = 600.0
+# stdin 字节上限（M11）：Stop 事件载荷再大也只读这么多，超出直接截断
+MAX_STDIN_BYTES = 1024 * 1024
 
 # —— 外壳报文模板（集中定义：值冻结逐字不变） ——
 # stderr 提示与降级报文正文的唯一出处（block 理由模板在
@@ -203,6 +213,13 @@ DEGRADED_TASK_SKIP_MESSAGE_TEMPLATE = (
 DEGRADED_CRASH_MESSAGE_TEMPLATE = (
     "ENFORCEMENT DEGRADED: stop_gate failed: %r")
 
+# 求值预算耗尽的降级报文（L7：自第二个门控任务起，剩余预算跌到
+# RESERVE_MS 以下时，剩余任务逐个点名后整批放行——fail-open，绝不因
+# 预算挡会话收尾）
+DEGRADED_BUDGET_SKIPPED_TEMPLATE = (
+    "ENFORCEMENT DEGRADED: completion guard skipped tasks %s: "
+    "hook budget exhausted")
+
 
 def _git_observation_budget_seconds() -> float:
     """git 观察窗口（秒）= 守卫总预算 − 安全余量（下限 0）。
@@ -244,9 +261,16 @@ def read_stop_event():
     输入为 Claude 兼容 JSON（含 session_id / stop_hook_active 等字段），
     可能为空串或非 JSON——不因输入问题降级，一律容错为空对象。
     本函数只读不写：stdout 是运行时严格校验的通道，不得污染。
+    M11 字节上限：最多读 MAX_STDIN_BYTES + 1 字节，超出部分直接截断
+    （本钩子不消费载荷内容，截断无损语义）。
     """
     try:
-        raw = sys.stdin.read()
+        stream = getattr(sys.stdin, "buffer", None)
+        if stream is not None:
+            raw = stream.read(MAX_STDIN_BYTES + 1).decode("utf-8",
+                                                          "replace")
+        else:
+            raw = sys.stdin.read(MAX_STDIN_BYTES + 1)
     except Exception:
         return {}
     if not raw or not raw.strip():
@@ -337,7 +361,7 @@ def main():
     continuity.set_probe_deadline(deadline)
     delivery.begin_status_sharing()
     try:
-        return _run_guard()
+        return _run_guard(deadline)
     finally:
         continuity.clear_probe_deadline()
         delivery.clear_git_deadline()
@@ -360,8 +384,9 @@ def _warn_bucket(entries, line_format) -> None:
                     % (total - WARNING_BUCKET_LIMIT))
 
 
-def _run_guard():
-    """六查守卫本体（main 已注册截止期与观测共享）。
+def _run_guard(deadline):
+    """六查守卫本体（main 已注册截止期与观测共享；deadline 即 main()
+    建的共享单调截止期，求值循环以其为界——L7）。
 
     stop_hook_active=true（续行循环中的 Stop）照常校验（载荷不参与
     分支决策，保留解析以备扩展）。触发域见模块 docstring：仅对
@@ -397,19 +422,12 @@ def _run_guard():
 
     # 4) 逐任务筛选求值域（目录名排序，确定性）：waiting_user 是有
     #    意的停止点，放行（收尾不发生在本回合）；仅 status ==
-    #    "active" 的任务进入六查
-    gated = []
-    for name in sorted(active):
-        try:
-            st = state.load_state(ledger, name)
-        except (ValueError, OSError) as exc:
-            warn_stderr(CORRUPT_TASK_WARNING_TEMPLATE % (name, exc))
-            continue
-        if st is None:
-            continue
-        if st.get("status") != "active":
-            continue  # waiting_user：有意停止点，放行
-        gated.append(name)
+    #    "active" 的任务进入六查。discovery 的 active 桶已携带
+    #    (目录名, status)——逐任务 load_state 重读删去（L7：状态发现
+    #    读一次共用；load_state 在守卫回合只由发现调用，每任务恰一次）
+    gated = sorted(
+        name for name, status in discovery["active"]
+        if status == "active")
 
     # 5) 逐任务求值：首个 block 即 stdout 决策 JSON（恰好一条英文理
     #    由）；pass → 按 detail 输出 stderr 提示后放行（实施中点名批
@@ -417,8 +435,21 @@ def _run_guard():
     #    时一行越界警告），不输出 block JSON；求值结构性错误（非 git
     #    仓库等）按任务隔离降级放行（stderr 一行 ENFORCEMENT DEGRADED
     #    报告，沿用 fail-open 契约；git 挂起时该报文由 min(env, 剩余
-    #    总预算) 的单次超时先于宿主硬杀触发，降级可见）
-    for name in gated:
+    #    总预算) 的单次超时先于宿主硬杀触发，降级可见）。首个门控任务
+    #    恒求值（其 git 调用由观测窗口封顶，同 L7 之前）；从第二个门控
+    #    任务起，求值前查共享单调截止期（L7 in-loop deadline）：剩余
+    #    预算跌到 RESERVE_MS 以下即停止逐任务求值——剩余任务逐个点名进
+    #    一条 ENFORCEMENT DEGRADED 报文后整批放行（fail-open：预算耗尽
+    #    绝不变成 block）
+    budget_floor = deadline - RESERVE_MS / 1000.0
+    for position, name in enumerate(gated):
+        # 首个门控任务恒求值（position > 0 短路——其 git 调用由观测窗
+        # 口封顶，同 L7 之前）；从第二个门控任务起才查求值地板
+        if position > 0 and time.monotonic() >= budget_floor:
+            warn_stderr(
+                DEGRADED_BUDGET_SKIPPED_TEMPLATE
+                % ", ".join(gated[position:]))
+            break
         try:
             result = evaluate_completion(ledger, name)
         except Exception as exc:

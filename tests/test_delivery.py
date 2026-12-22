@@ -11,7 +11,10 @@ worktree 删除 / mode 变化（POSIX）/ 符号链接（含 committed 层删除
 双向 typechange、target ⟺ symlink 不变量遍历）/ detached 与 unborn /
 compare（observed_at 忽略）/ 未合并冲突阻塞 / `.glm-conductor/` 豁
 免 / 只读性（.git/objects 文件数不变）/ 观测共享（两次 observe 恰
-一次子进程）。
+一次子进程）/ base_head 必须是完整 git 对象号（H4：非对象号在任何
+git 调用之前 DeliveryError、注入目标文件不存在；None 与 40/64 hex
+对象号放行）/ 修订参数以 "--" 结尾（committed 层 diff 与
+commit_summary 的 log）。
 
 全部离线：git fixture 在 tempfile.TemporaryDirectory 内（git init +
 config + 初始提交，subprocess 调 git），绝不触碰仓库内真实账本；
@@ -823,9 +826,107 @@ class TestCommitSummary(GitRepoFixture):
 
     def test_base_none_and_unresolvable_base_give_empty_list(self):
         self.assertEqual(delivery.commit_summary(self.repo, None), [])
+        # 语法合法但仓库里不存在的对象号：非零返回码 → 空清单（不变）
         self.assertEqual(
-            delivery.commit_summary(self.repo,
-                                    "0" * 40 + "no-such-rev"), [])
+            delivery.commit_summary(
+                self.repo, "e" * 40), [])
+
+
+# —— 16. base_head 必须是完整 git 对象号（H4）——
+
+class TestBaseHeadMustBeOid(TempDirCase):
+    """observe / commit_summary 在任何 git 调用之前拒绝非对象号的
+    base_head（DeliveryError）；篡改 state.json 里的
+    start_head="--output=..." 不再能把只读观测变成文件覆写。"""
+
+    def test_observe_refuses_non_oid_without_git_call(self):
+        evil = "--output=" + str(self.repo / "evil.txt")
+        with mock.patch.object(delivery, "spawn_git",
+                               side_effect=AssertionError(
+                                   "spawn_git must not be called")):
+            with self.assertRaises(delivery.DeliveryError) as cm:
+                delivery.observe(self.repo, base_head=evil)
+        self.assertIn("full git object id", str(cm.exception))
+        # 选项注入目标文件不存在（拒绝发生在任何 git 调用之前）
+        self.assertFalse((self.repo / "evil.txt").exists())
+
+    def test_commit_summary_refuses_non_oid_without_git_call(self):
+        evil = "--output=" + str(self.repo / "evil.txt")
+        with mock.patch.object(delivery, "spawn_git",
+                               side_effect=AssertionError(
+                                   "spawn_git must not be called")):
+            with self.assertRaises(delivery.DeliveryError) as cm:
+                delivery.commit_summary(self.repo, evil)
+        self.assertIn("full git object id", str(cm.exception))
+        self.assertFalse((self.repo / "evil.txt").exists())
+
+    def test_none_and_valid_oid_base_heads_pass_validation(self):
+        # None 与合法对象号（40 / 64 位、大小写均可）放行——对象号校验
+        # 不再是失败来源。本目录不是 git 仓库：observe 失败发生在 git
+        # 调用层（DeliveryError 但非对象号错）；commit_summary 返回空
+        # 清单（非零返回码 → 空清单，行为不变）。
+        oid40 = "0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e"
+        oid64 = ("e3b0c44298fc1c149afbf4c8996fb924"
+                 "27ae41e4649b934ca495991b7852b855")
+        for value in (None, oid40, oid40.upper(), oid64, oid64.upper()):
+            with self.subTest(base_head=value):
+                with self.assertRaises(delivery.DeliveryError) as cm:
+                    delivery.observe(self.repo, base_head=value)
+                self.assertNotIn("full git object id", str(cm.exception))
+                self.assertEqual(delivery.commit_summary(self.repo, value),
+                                 [])
+
+
+# —— 17. 修订参数以 "--" 结尾（H4 兜底）——
+
+@unittest.skipUnless(shutil.which("git"), "no git executable; skip git fixture tests")
+class TestRevisionTerminator(GitRepoFixture):
+    """spawn_git 包装记录参数清单：committed 层 diff 与 commit_summary
+    的 log 修订参数恒以 "--" 结尾（选项位置收口）。"""
+
+    def test_committed_diff_ends_with_dash_dash(self):
+        base = self.head()
+        self.write("later.txt", b"committed after base\n")
+        run_git(self.repo, "add", "later.txt")
+        run_git(self.repo, "commit", "-qm", "after base")
+        calls = []
+        original = delivery.spawn_git
+
+        def recording(repo_root, args, purpose, input_bytes=None):
+            calls.append(list(args))
+            return original(repo_root, args, purpose, input_bytes)
+
+        with mock.patch.object(delivery, "spawn_git", side_effect=recording):
+            observation = delivery.observe(self.repo, base_head=base)
+        committed = [f for f in observation["facts"]
+                     if f["layer"] == "committed"]
+        self.assertEqual(
+            [(f["path"], f["status"]) for f in committed],
+            [("later.txt", "A")])
+        diff_calls = [args for args in calls
+                      if args and args[0] == "diff" and base in args]
+        self.assertTrue(diff_calls, repr(calls))
+        self.assertEqual(diff_calls[0][-1], "--")
+
+    def test_commit_summary_log_ends_with_dash_dash(self):
+        base = self.head()
+        (self.repo / "f.txt").write_bytes(b"one\n")
+        run_git(self.repo, "add", ".")
+        run_git(self.repo, "commit", "-qm", "first delivery commit")
+        calls = []
+        original = delivery.spawn_git
+
+        def recording(repo_root, args, purpose, input_bytes=None):
+            calls.append(list(args))
+            return original(repo_root, args, purpose, input_bytes)
+
+        with mock.patch.object(delivery, "spawn_git", side_effect=recording):
+            entries = delivery.commit_summary(self.repo, base)
+        self.assertEqual([e["subject"] for e in entries],
+                         ["first delivery commit"])
+        log_calls = [args for args in calls if args and args[0] == "log"]
+        self.assertTrue(log_calls, repr(calls))
+        self.assertEqual(log_calls[0][-1], "--")
 
 
 if __name__ == "__main__":

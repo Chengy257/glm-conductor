@@ -25,7 +25,10 @@
         JSON 损坏 / 任务标识错位 / v3.2 schema 残缺一律 ValueError，
         残缺盘面绝不被覆盖），对新鲜 state 施加操作专属变更后再过转
         换门、全量校验、原子替换。锁内零 git / 子进程 I/O（慢观察一律
-        锁外取快照、锁内应用）；save_state 与 update_task_state 共用
+        锁外取快照、锁内应用）；after_commit 提交后钩子在锁内运行，
+        是这一规则的唯一许可例外（只可经 writer_guard.acquire_at /
+        release_at / held_by 触碰写者守卫记录，规范根已在锁外解析好）
+        ；save_state 与 update_task_state 共用
         同一把锁且各为单锁单事务（绝不嵌套取锁）；journal 事件仅在状
         态提交成功并释放锁后追加——状态与账本是两个文件，跨文件非
         ACID（崩溃窗口如实存在，绝不宣称多文件原子性）；
@@ -46,8 +49,10 @@ v3.2 顶层 schema（validate_state 的权威规则）：
     （五键）；batches 记批次（预约 / 提交 / run 事实）；delivery 记
     最近交付身份（Git 事实清单）；validation / review / cancel 是
     结构化事实块（None = 未记录）；resume 形状不变。交叉约束：
-    policy.assure="strict" 时 policy.final_review 必须 True；批次两条
-    不变量：全任务至多一个「活预约」批次，run_id 全任务唯一。
+    policy.assure="strict" 时 policy.final_review 必须 True；批次两
+    条全任务不变量（活预约至多一个；run_id 全任务唯一）与逐批不变
+    量（released 批次 submit 不得为 unknown）在 _validate_batches
+    收口。
 
 durable status 恰为五态：
     active / waiting_user / completed / cancelled / failed；
@@ -164,6 +169,16 @@ TASK_ID_KEYS = ("task_id",)
 # task_id 合法格式：字母数字开头，仅含字母数字与连字符
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
 
+# git 对象号合法格式：完整 40 位（sha1）或 64 位（sha256）十六进制
+# （大小写均可）。start_head 直接进入 delivery 的 git 修订参数位，
+# 必须是对象号或 None——绝不允许选项样式的字符串（如 "--output=..."）
+# 在选项位置注入子命令参数
+_GIT_OID_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+
+# 批次 script_sha256 合法格式：64 位小写十六进制（hashlib hexdigest
+# 形态，H5：审批摘要逐字节对账）
+_SCRIPT_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
 # 必填顶层键（缺一即非法；未知顶层键忽略——沿用 v3.1 向前兼容口径）
 # —— v3.2 恰十五键
 _REQUIRED_TOP_KEYS = (
@@ -179,9 +194,11 @@ _WORKTREE_KEYS = ("path", "branch")
 _ROLES_KEYS = ("worker_model", "scout_model", "reviewer_model", "effective",
                "sources")
 _ROLE_SLOTS = ("worker", "scout", "reviewer")
-# batches[]（恰九键）
+# batches[]（九个必填键 + 可选的 script_sha256——pre-3.2.1 账本无此
+# 键照旧合法，H5：审批摘要逐字节对账）
 _BATCH_KEYS = ("batch", "kind", "blocks", "script", "compiled_at",
                "depends_on_batches", "reservation", "submit", "run")
+_BATCH_OPTIONAL_KEYS = ("script_sha256",)
 # batches[].run（恰七键）
 _RUN_KEYS = ("run_id", "bound_at", "state", "stop_reason", "source",
              "observed_at", "blocks")
@@ -275,10 +292,12 @@ def _require_nonneg_int(path, value, message):
 def _validate_repository(repository):
     """校验顶层 repository 块（v3.2 恰五键：start 时记录的真实基线）。
 
-    root 非空 str；branch / start_head 为 str 或 None；dirty_at_start
-    为 list，每项是含非空 str path 与非空 str layer 的 dict（committed
-    层不允许出现在这里）；worktree 为 None 或恰含 path（非空 str）与
-    branch（str 或 None）的 dict。
+    root 非空 str；branch 为 str 或 None；start_head 为完整 git 对象号
+    （40 或 64 位十六进制）或 None——它直接进入 delivery 的 git 修订
+    参数位，绝不接受选项样式的字符串；dirty_at_start 为 list，每项是
+    含非空 str path 与非空 str layer 的 dict（committed 层不允许出现
+    在这里）；worktree 为 None 或恰含 path（非空 str）与 branch（str
+    或 None）的 dict。
     """
     if not isinstance(repository, dict):
         return [messages.STATE_REPOSITORY_NOT_OBJECT]
@@ -293,8 +312,13 @@ def _validate_repository(repository):
     if branch is not None and not isinstance(branch, str):
         errors.append(messages.STATE_REPOSITORY_BRANCH_INVALID)
     start_head = repository.get("start_head")
-    if start_head is not None and not isinstance(start_head, str):
-        errors.append(messages.STATE_REPOSITORY_START_HEAD_INVALID)
+    if start_head is not None:
+        if not isinstance(start_head, str):
+            errors.append(messages.STATE_REPOSITORY_START_HEAD_INVALID)
+        elif not _GIT_OID_RE.match(start_head):
+            errors.append(
+                messages.STATE_REPOSITORY_START_HEAD_NOT_OID
+                % (start_head,))
     dirty = repository.get("dirty_at_start")
     if not isinstance(dirty, list):
         errors.append(messages.STATE_REPOSITORY_DIRTY_NOT_ARRAY)
@@ -572,14 +596,17 @@ def _validate_run(run, path, block_ids):
 
 
 def _validate_batches(batches):
-    """校验批次数组（每项恰九键）+ 两条全任务不变量。
+    """校验批次数组（九个必填键 + 可选的 script_sha256）+ 两条全任务
+    不变量 + 逐批不变量。
 
     每项：batch 正 int（bool 不算）批内唯一且严格递增；kind ∈
     BATCH_KINDS；blocks 非空、非空 str、不重复；script / compiled_at
-    非空 str；depends_on_batches 元素是小于本批号的正 int；
-    reservation / submit 词汇；run 经 _validate_run；run 非 None 时
-    submit 必须为 "accepted"；全任务至多一个「活预约」批次；run_id
-    全任务唯一。
+    非空 str；script_sha256 可选：None 或 64 位小写十六进制（九键的
+    pre-change 账本照旧合法）；depends_on_batches 元素是小于本批号的
+    正 int；reservation / submit 词汇；run 经 _validate_run；run 非
+    None 时 submit 必须为 "accepted"；released 批次的 submit 不得为
+    unknown（released 批次的提交结果恒为 not_submitted 或 rejected）；
+    全任务至多一个「活预约」批次；run_id 全任务唯一。
     """
     if not isinstance(batches, list):
         return [messages.STATE_BATCHES_NOT_ARRAY]
@@ -592,7 +619,9 @@ def _validate_batches(batches):
         if not isinstance(batch, dict):
             errors.append(messages.STATE_BATCH_ITEM_NOT_OBJECT % index)
             continue
-        if sorted(batch.keys()) != sorted(_BATCH_KEYS):
+        if sorted(batch.keys()) not in (sorted(_BATCH_KEYS),
+                                        sorted(_BATCH_KEYS
+                                               + _BATCH_OPTIONAL_KEYS)):
             errors.append(messages.STATE_BATCH_KEYS_MISMATCH
                           % (index, ", ".join(_BATCH_KEYS)))
         number = batch.get("batch")
@@ -632,6 +661,11 @@ def _validate_batches(batches):
             if not isinstance(value, str) or value == "":
                 errors.append(messages.STATE_BATCH_FIELD_EMPTY
                               % (index, key))
+        digest = batch.get("script_sha256")
+        if digest is not None and (not isinstance(digest, str)
+                                   or not _SCRIPT_SHA256_RE.match(digest)):
+            errors.append(
+                messages.STATE_BATCH_SCRIPT_SHA256_INVALID % index)
         deps = batch.get("depends_on_batches")
         if not isinstance(deps, list):
             errors.append(messages.STATE_BATCH_DEPS_NOT_ARRAY % index)
@@ -657,6 +691,9 @@ def _validate_batches(batches):
         if run is not None and submit in SUBMIT_STATES and submit != "accepted":
             errors.append(messages.STATE_BATCH_RUN_REQUIRES_ACCEPTED_SUBMIT
                           % (index, submit))
+        if reservation == "released" and submit == "unknown":
+            errors.append(messages.STATE_BATCH_RELEASED_WITH_UNKNOWN_SUBMIT
+                          % index)
         if isinstance(run, dict):
             run_id = run.get("run_id")
             if isinstance(run_id, str):
@@ -1086,6 +1123,34 @@ def resolve_repository_root(task_state, fallback_root) -> str:
 
 # —— 保存 / 读取 ——
 
+# _read_state_raw 的「文件缺失」标记。不能用 None：文件存在而内容是
+# JSON null 时 json.load 也给 None——那是非对象内容，按损坏处理
+_STATE_MISSING = object()
+
+
+def _read_state_raw(repo_root, task_id):
+    """读取 state.json 的解析结果（不做任务标识归一，读盘口径）。
+
+    返回解析后的 JSON 值（任意类型）；文件缺失 → _STATE_MISSING 标
+    记（load_state 把它翻译成 None）；文件存在而内容是 JSON null →
+    返回 None（json.load 的结果，非对象内容——按损坏处理，不是文件
+    缺失）；JSON 损坏 → ValueError(messages.STATE_LOAD_CORRUPT %
+    (path, exc))。发现逻辑用它先看 schema 再归一任务标识（L12：缺
+    task_id 的 pre-3.2 旧账本归 needs_migration 而不是 corrupt）；
+    load_state 在其上归一。
+    """
+    path = state_path(repo_root, task_id)
+    if not path.is_file():
+        return _STATE_MISSING
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        return raw
+    except ValueError as exc:
+        raise ValueError(
+            messages.STATE_LOAD_CORRUPT % (path, exc)) from exc
+
+
 def _transition_errors(previous, new_status):
     """按 TASK_TRANSITIONS 转换表校验一次 status 迁移，非法时抛 ValueError。
 
@@ -1178,7 +1243,8 @@ def _transaction_commit(path, transaction_task_id, new_state):
 
 
 def update_task_state(repo_root, task_id, mutate, *,
-                      allow_missing=False) -> dict:
+                      allow_missing=False, after_commit=None,
+                      lock_timeout_seconds=None) -> dict:
     """per-task 读-改-校验-写状态事务原语。
 
     单锁单事务（本函数是唯一锁持有者，绝不嵌套取锁）：
@@ -1196,14 +1262,40 @@ def update_task_state(repo_root, task_id, mutate, *,
          （同态含同终态重放）幂等放行；终态任何变化拒绝，绝不静默
          重开；
       5. _transaction_commit：全量校验 + 内容身份复核 + 原子替换；
-      6. 释放锁，返回新 state。
+      6. after_commit（关键字专用，可省）：非 None 时在 _transaction_
+         commit 返回后、锁释放前以 after_commit(new_state) 调用一次
+         （new_state = mutate 的返回值，即已提交并落盘的状态）。钩子
+         在锁内运行——这是「锁内零 git / 子进程 I/O」的唯一许可例外
+         ：它只允许触碰写者守卫记录（经 writer_guard.acquire_at /
+         release_at / held_by，规范仓库根必须在取锁之前解析好），绝
+         不 git / 子进程 / canonical_root；钩子的异常原样上抛（锁照
+         常释放）。None（缺省）→ 行为与不带钩子完全一致；
+      7. 释放锁，返回新 state。
+
+    lock_timeout_seconds（关键字专用，可省）→ None（缺省）取
+    exclusive_lock 的默认等待（10 秒）；非 bool 且 >= 0 的数字原样
+    作为 timeout_seconds= 传给 exclusive_lock（0 表示一拿不到锁立即
+    放弃）；其余取值在取锁之前抛
+    ValueError(messages.STATE_TX_LOCK_TIMEOUT_INVALID % …)——盘面
+    零副作用（锁从未被取过）。补偿路径用它把第二次等待压到 2 秒，
+    reserve 自身的事务恒用默认等待。
 
     journal 事件由调用方在本函数成功返回（提交成功）后追加——状态与
-    账本跨文件非 ACID（崩溃窗口如实存在）。锁忙超时（默认 10 秒）以
-    durable_io.LockBusyError 原样上抛（确定型失败，绝不无限等待）。
+    账本跨文件非 ACID（崩溃窗口如实存在）。锁忙超时（缺省 10 秒，
+    或显式 lock_timeout_seconds 耗尽）以 durable_io.LockBusyError
+    原样上抛（确定型失败，绝不无限等待）。
     """
+    lock_kwargs = {}
+    if lock_timeout_seconds is not None:
+        if isinstance(lock_timeout_seconds, bool) \
+                or not isinstance(lock_timeout_seconds, (int, float)) \
+                or lock_timeout_seconds < 0:
+            raise ValueError(
+                messages.STATE_TX_LOCK_TIMEOUT_INVALID
+                % (lock_timeout_seconds,))
+        lock_kwargs["timeout_seconds"] = lock_timeout_seconds
     path = state_path(repo_root, task_id)
-    with exclusive_lock(_state_lock_path(repo_root, task_id)):
+    with exclusive_lock(_state_lock_path(repo_root, task_id), **lock_kwargs):
         current = _transaction_state(repo_root, task_id,
                                      allow_missing=allow_missing)
         new_state = mutate(current)
@@ -1213,6 +1305,8 @@ def update_task_state(repo_root, task_id, mutate, *,
                 % type(new_state).__name__)
         _transition_errors(current, new_state.get("status"))
         _transaction_commit(path, task_id, new_state)
+        if after_commit is not None:
+            after_commit(new_state)
     return new_state
 
 
@@ -1258,16 +1352,12 @@ def load_state(repo_root, task_id) -> "dict | None":
     方载入后经 validate_state 校验。pre-3.2 旧账本（schema 键缺失或
     != 3）照常返回：只读可用，写入口（save_state /
     update_task_state）一律拒绝，绝不自动升级。
+    文件存在而内容是 JSON null → ValueError（非对象内容，按损坏处
+    理，绝不报告成「任务缺失」——base 口径；文件缺失才返回 None）。
     """
-    path = state_path(repo_root, task_id)
-    if not path.is_file():
+    raw = _read_state_raw(repo_root, task_id)
+    if raw is _STATE_MISSING:
         return None
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            raw = json.load(fh)
-    except ValueError as exc:
-        raise ValueError(
-            messages.STATE_LOAD_CORRUPT % (path, exc)) from exc
     tid = normalize_task_id(raw)
     raw["task_id"] = tid
     return raw
@@ -1301,12 +1391,18 @@ def discover_tasks(repo_root) -> dict:
         （ValueError）、读取时 OSError，或 status 不在五态词汇内
         (reason 用英文 "unknown status: <status>")；
       - "orphaned"：目录存在但无 state.json（reason 为「无 state.json」）。
+        目录存在而 state.json 内容是 JSON null 不进 orphaned——非对象
+        内容按损坏处理（raw 为 None 时进 corrupt，not-a-dict reason）。
     发现完整性语义：损坏的 state.json 不再被解释成「没有任务」——
     corrupt 与 orphaned 都被显式报告，由调用方决定拦截或降级。
     pre-3.2 旧账本归入 needs_migration（reason 为英文短语），不进
-    active 也不进 corrupt——旧账本不是错误，是迁移候选。
-    tasks_root 不存在 → 五桶全空；tasks_root 下的非目录项跳过；单
-    目录解析失败不中断扫描（健壮性优先）。
+    active 也不进 corrupt——旧账本不是错误，是迁移候选。分类顺序：
+    先看 schema（_ledger_is_pre_32），后归一任务标识——缺 `task_id`
+    的 pre-3.2 旧账本归 needs_migration（不进 corrupt）；schema-3 账
+    本缺 task_id 仍归 corrupt。raw 非 dict（含 JSON null 解析出的
+    None）归 corrupt（not-a-dict reason）。tasks_root 不存在 → 五桶
+    全空；tasks_root 下的非目录项
+    跳过；单目录解析失败不中断扫描（健壮性优先）。
     """
     discovery = {"active": [], "terminal": [], "corrupt": [],
                  "orphaned": [], "needs_migration": []}
@@ -1317,7 +1413,7 @@ def discover_tasks(repo_root) -> dict:
         if not entry.is_dir():
             continue
         try:
-            loaded = load_state(repo_root, entry.name)
+            raw = _read_state_raw(repo_root, entry.name)
         except ValueError as exc:
             discovery["corrupt"].append(
                 (entry.name, _short_reason(
@@ -1328,16 +1424,29 @@ def discover_tasks(repo_root) -> dict:
                 (entry.name, _short_reason(
                     messages.STATE_DISCOVER_UNREADABLE % exc)))
             continue
-        if loaded is None:
+        if raw is _STATE_MISSING:
             discovery["orphaned"].append(
                 (entry.name, messages.STATE_DISCOVER_NO_STATE))
             continue
-        if _ledger_is_pre_32(loaded):
+        if not isinstance(raw, dict):
+            discovery["corrupt"].append(
+                (entry.name, _short_reason(
+                    messages.STATE_DISCOVER_CORRUPT
+                    % messages.STATE_NORMALIZE_NOT_DICT)))
+            continue
+        if _ledger_is_pre_32(raw):
             discovery["needs_migration"].append(
                 (entry.name, messages.STATE_DISCOVER_NEEDS_MIGRATION
                  % SCHEMA_VERSION))
             continue
-        status = loaded.get("status")
+        try:
+            normalize_task_id(raw)
+        except ValueError as exc:
+            discovery["corrupt"].append(
+                (entry.name, _short_reason(
+                    messages.STATE_DISCOVER_CORRUPT % exc)))
+            continue
+        status = raw.get("status")
         if status not in TASK_STATUSES:
             discovery["corrupt"].append(
                 (entry.name, _short_reason(

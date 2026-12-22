@@ -80,10 +80,15 @@ def _str_list_errors(path, value):
 def _repo_relative_errors(path, value):
     """校验「非空的仓库相对 scope 字符串数组」（ownership 专用）。
 
-    在字符串数组规则之上追加两条：
+    在字符串数组规则之上追加四条：
       - 空数组报错（无文件范围的节点不可编译进 Workflow）；
       - 明显的仓库外路径（绝对路径：首字符 "/" 或 "\\"，或 Windows
-        盘符前缀如 "C:/"）报错——ownership scope 必须是仓库相对。
+        盘符前缀如 "C:/"）报错——ownership scope 必须是仓库相对；
+      - NUL 字节报错（有些文件系统在 NUL 处截断路径，scope 绝不允许
+        携带）；
+      - 路径段恰为 ".." 报错（parent-directory 段可指向仓库外，scope
+        必须落在仓库内；反斜杠写法先归一为 "/" 再判定，故 "..\\x"
+        同判）。
     """
     if not isinstance(value, list):
         return ["%s must be an array" % path]
@@ -101,6 +106,13 @@ def _repo_relative_errors(path, value):
                     "%s[%d] must be a repo-relative path, got absolute "
                     "path %r"
                     % (path, index, item))
+            elif "\x00" in item:
+                errors.append(
+                    "%s[%d] must not contain a NUL byte" % (path, index))
+            elif ".." in probe.split("/"):
+                errors.append(
+                    "%s[%d] must be a repo-relative path, got a parent-directory"
+                    " segment in %r" % (path, index, item))
     return errors
 
 
@@ -224,8 +236,8 @@ def validate_node(node) -> "list[str]":
       - objective：非空字符串；
       - depends_on：字符串数组，且不含自身 id（自依赖归节点级校验；
         跨节点问题——缺失引用 / 重复 id / 环——归图校验 graph_errors）；
-      - ownership：非空的仓库相对 scope 字符串列表（空数组或绝对
-        路径报错）；
+      - ownership：非空的仓库相对 scope 字符串列表（空数组、绝对
+        路径、NUL 字节与 ".." 路径段报错）；
       - 可选数组（interfaces / constraints / local_check）：存在时
         必须是字符串数组（允许空列表，local_check 无「必填非空」
         语义）；

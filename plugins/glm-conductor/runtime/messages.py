@@ -792,6 +792,9 @@ STATE_REPOSITORY_BRANCH_INVALID = (
     "repository.branch must be a string or null")
 STATE_REPOSITORY_START_HEAD_INVALID = (
     "repository.start_head must be a string or null")
+STATE_REPOSITORY_START_HEAD_NOT_OID = (
+    "repository.start_head must be a full git object id (40 or 64 hex"
+    " digits) or null, got %.80r")
 STATE_REPOSITORY_DIRTY_NOT_ARRAY = (
     "repository.dirty_at_start must be an array")
 STATE_REPOSITORY_DIRTY_ITEM_INVALID = (
@@ -875,6 +878,8 @@ STATE_BATCH_BLOCKS_DUPLICATE = (
     "appears more than once)")
 STATE_BATCH_FIELD_EMPTY = (
     "batches[%d].%s must be a non-empty string")
+STATE_BATCH_SCRIPT_SHA256_INVALID = (
+    "batches[%d].script_sha256 must be null or a 64-digit lowercase hex digest")
 STATE_BATCH_DEPS_NOT_ARRAY = (
     "batches[%d].depends_on_batches must be an array")
 STATE_BATCH_DEP_INVALID = (
@@ -883,6 +888,9 @@ STATE_BATCH_DEP_INVALID = (
 STATE_BATCH_RUN_REQUIRES_ACCEPTED_SUBMIT = (
     "batches[%d]: a batch with a bound run must have"
     " submit=\"accepted\" (submit=%r)")
+STATE_BATCH_RELEASED_WITH_UNKNOWN_SUBMIT = (
+    "batches[%d] is released but its submit is unknown; a released batch's submission"
+    " outcome is not_submitted or rejected")
 STATE_BATCH_ACTIVE_RESERVATION_CONFLICT = (
     "at most one batch may hold an active reservation"
     " (reservation=\"reserved\" with run null or state"
@@ -1016,6 +1024,10 @@ STATE_TX_NEW_TASK_ID_MISMATCH = (
 STATE_TX_MUTATE_RETURN_INVALID = (
     "update_task_state: mutate must return the complete state "
     "dict, got %s")
+STATE_TX_LOCK_TIMEOUT_INVALID = (
+    "update_task_state: lock_timeout_seconds must be None or a "
+    "non-negative number of seconds (bool is not a number here), "
+    "got %.80r")
 STATE_SAVE_DIR_ID_MISMATCH = (
     "save_state: directory task_id %r does not match "
     "state.task_id %r "
@@ -1063,10 +1075,13 @@ WRITER_GUARD_TASK_ID_INVALID = (
 # ============================================================
 
 WORKTREE_TASK_ID_INVALID = (
-    "worktree.create: task_id must be a non-empty string, got %r")
+    "worktree.create: task_id must start with a letter or digit and contain"
+    " only letters, digits, dots, underscores and hyphens (no path"
+    " separators, no \"..\"), got %.80r")
 WORKTREE_NAME_INVALID = (
-    "worktree.create: name must be a non-empty string when given,"
-    " got %r")
+    "worktree.create: name must start with a letter or digit and contain"
+    " only letters, digits, dots, underscores and hyphens (no path"
+    " separators, no \"..\"), got %.80r")
 WORKTREE_PATH_EXISTS = (
     "worktree.create: the worktree path already exists; refusing"
     " to overwrite or reuse it: %s")

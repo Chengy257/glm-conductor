@@ -13,18 +13,26 @@
       追加 " (n)"；两层结果契约——WorkerResult（恰六字段）与
       NodeResult（恰八字段）两个接口逐行出现，三个联合类型常量的取值；
       依赖成功门只对有批内依赖的块生成（status 与 gate 两个条件都在，
-      gaps 逐条记每个不满足的上游），无依赖块不生成；gate 四分支的
-      生成代码（通过记序号 / 耗尽 / world.run 抛出 / 无门
-      not_applicable）；worker ask 抛出的兜底；成员兜底 catch；每阶段
+      gaps 逐条记每个不满足的上游；depends_on 重复同一 id 时顺序去重，
+      依赖判定与 skipped gap 各只生成一次），无依赖块不生成；gate 四
+      分支的生成代码（通过记序号 / 耗尽 / world.run 抛出 / 无门
+      not_applicable）——三个终态分支 break 前 report；门输出经 typeof
+      守卫读取（绝不裸 slice，非字符串按空串）；重试 ask 包在自己的
+      try / catch（retryError）里保住节点结果（gate "failed"、本次
+      序号、一条 gap 与一条 gate 失败）；生成源零 ?? / ?.；worker ask
+      抛出的兜底；成员兜底 catch（带门块恰四对 catch：首问 + 成员 +
+      world.run + 重试）；每阶段
       Promise.all 成员为异步箭头函数；重试复用同一个 worker 且覆盖六
       个自述字段；终段 gate 行与聚合 return；空 DAG：零 phase / report
       / artifact 调用；max_gate_attempts 的钳制与非法值拒绝；
       restrictions 的追加与形状校验；门安全校验（空白 / 元字符 /
-      shell 解释器名，后缀剥除后同判）与 max_attempts 非法值 →
+      shell 解释器名 sh / bash / dash / zsh / cmd / powershell / pwsh /
+      csh / tcsh / ksh / fish / ash / busybox，后缀剥除后同判）与
+      max_attempts 非法值 →
       WorkflowCompileError；生成源禁词扫描（Date.now / Math.random /
       permit / lease / receipt，大小写不敏感）；注释边界卫生（非法 id
       编译期拒绝 + hostile label 折叠 + 代码位转义 + _ts_ident 无歧义
-      编码单测）；
+      编码单测 + _ts_string 转义 U+2028 / U+2029 行分隔符）；
     - persona：v3 人设锚点与禁词；build_ask 的 WorkerResult 六字段
       契约、「gate 由工作流在你返回之后运行、你不报告 gate、返回前
       自己跑完 local_check」声明与 restrictions 追加；build_retry_ask
@@ -350,7 +358,8 @@ class CompileStructureTest(unittest.TestCase):
         source = compile_sample()
         self.assertEqual(source.count("(async (): Promise<void> => {"),
                          len(SAMPLE_NODE_IDS))
-        # 3 首问兜底 + 3 成员兜底 + 2 门 error 分支 = 8
+        # 3 首问兜底 + 3 成员兜底 + 2 门 error 分支 = 8（重试 catch 用
+        # retryError，不计入 error 计数，另见门循环加固测试）
         self.assertEqual(source.count("} catch (error) {"), 8)
         self.assertEqual(
             source.count("// Any other failure inside this member is "
@@ -466,6 +475,38 @@ class CompileDependencyGateTest(unittest.TestCase):
                       '+ allResults["impl-base2"].status + " gate=" '
                       '+ allResults["impl-base2"].gate);' % ident, source)
 
+    def test_duplicate_depends_on_deduplicated_in_order(self):
+        # depends_on 重复同一 id：依赖判定与 skipped gap 各只生成一次，
+        # 顺序保持首次出现次序（与 dependency._dep_list 同一口径，L15）
+        nodes = [
+            work_unit.new_node("impl-b", "改动 B", ownership=("src/b/**",)),
+            work_unit.new_node("impl-a", "改动 A", ownership=("src/a/**",)),
+            work_unit.new_node("impl-join", "汇合块",
+                               depends_on=("impl-b", "impl-a", "impl-b"),
+                               ownership=("src/join/**",)),
+        ]
+        source = compiler.compile_workflow(nodes, TASK_CONTEXT)
+        self.assertEqual(source.count('if (allResults["impl-b"].status '
+                                      '!== "complete"'), 1)
+        self.assertEqual(source.count('if (allResults["impl-a"].status '
+                                      '!== "complete"'), 1)
+        ident = compiler._ts_ident("skippedDeps", "impl-join")
+        self.assertEqual(source.count('%s.push("skipped: impl-b status="'
+                                      % ident), 1)
+        self.assertEqual(source.count('%s.push("skipped: impl-a status="'
+                                      % ident), 1)
+        b_at = source.index('%s.push("skipped: impl-b status="' % ident)
+        a_at = source.index('%s.push("skipped: impl-a status="' % ident)
+        self.assertLess(b_at, a_at)
+
+    def test_node_deps_dedup_and_filter_unit(self):
+        # 顺序去重 + 剔除非 str / 空串项（缺失 / 非法 → 空清单）
+        node = {"depends_on": ["impl-b", "impl-a", "impl-b", "", 7, None]}
+        self.assertEqual(compiler._node_deps(node),
+                         ["impl-b", "impl-a"])
+        self.assertEqual(compiler._node_deps({}), [])
+        self.assertEqual(compiler._node_deps({"depends_on": "nope"}), [])
+
     def test_transitive_propagation_shape(self):
         # 传递依赖由后续阶段的同一判定传播：B 依赖 A、C 依赖 B——B 与 C
         # 各自生成同一判定（运行时 B skipped 后 C 的判定同样不满足）
@@ -533,11 +574,12 @@ class CompileGateTest(unittest.TestCase):
         self.assertIn('gateFailures.push("impl-auth: gate error: " '
                       '+ String(error));', source)
         # world.run 的窄 try：gate error 分支的 catch 在 world.run 之后、
-        # 重试提问之前（重试提问的异常归成员兜底 catch，不误记为门错误）
+        # 重试提问之前（重试提问的异常归重试自己的 catch (retryError)，
+        # 不误记为门错误）
         run_at = source.index('gate_impl_2dauth = await world.run(')
         gate_catch = source.index("        } catch (error) {", run_at)
         retry_at = source.index(
-            'const retry_impl_2dauth = await '
+            'retry_impl_2dauth = await '
             'worker_impl_2dauth.ask<WorkerResult>(', run_at)
         self.assertLess(run_at, gate_catch)
         self.assertLess(gate_catch, retry_at)
@@ -556,8 +598,8 @@ class CompileGateTest(unittest.TestCase):
     def test_retry_ask_reuses_same_worker_and_overwrites_six_fields(self):
         source = compile_sample()
         self.assertIn("await worker_impl_2dauth.ask<WorkerResult>(", source)
-        self.assertIn("gate_impl_2dauth.stdout.slice(-2000)", source)
-        self.assertIn("gate_impl_2dauth.stderr.slice(-4000)", source)
+        self.assertIn("gateout_impl_2dauth.slice(-2000)", source)
+        self.assertIn("gateerr_impl_2dauth.slice(-4000)", source)
         for field in ("node_id", "status", "changes", "local_checks",
                       "reassessment", "gaps"):
             self.assertIn('allResults["impl-auth"].%s = '
@@ -590,6 +632,116 @@ class CompileGateTest(unittest.TestCase):
         self.assertLess(gate_a, gate_b)
         join_at = source.index("await Promise.all([")
         self.assertLess(join_at, gate_a)
+
+
+# —— compiler：门循环加固（H9 / H10） ——
+
+class CompileGateHardeningTest(unittest.TestCase):
+    """门循环加固：三个终态分支（world.run 抛出 / 通过 / 耗尽）在 break
+    前 report；门输出经 typeof 守卫读取（绝不裸 slice）；重试 ask 包在
+    自己的 try / catch 里，失败时保住节点结果（gate "failed"、本次
+    序号、一条 gap 与一条 gate 失败、report 后跳出）；生成源零
+    ?? / ?.。"""
+
+    def auth_gate_section(self, source):
+        """样例 DAG 里 impl-auth 的门循环段（到下一个成员注释为止）。"""
+        start = source.index("// Gate for node impl-auth:")
+        return source[start:source.index("// Node impl-docs", start)]
+
+    def test_terminal_branches_report_before_break(self):
+        source = compile_sample()
+        gate = self.auth_gate_section(source)
+        # gate error 分支：report 紧贴 break 前
+        self.assertIn('gateFailures.push("impl-auth: gate error: " '
+                      '+ String(error));\n'
+                      '          report(allResults["impl-auth"]);\n'
+                      "          break;", gate)
+        # 通过分支：report 紧贴 break 前
+        self.assertIn('allResults["impl-auth"].gate_attempts = '
+                      'attempt_impl_2dauth;\n'
+                      '          report(allResults["impl-auth"]);\n'
+                      "          break;", gate)
+        # 耗尽分支：report 紧贴 break 前
+        self.assertIn('gateFailures.push("impl-auth: exit code " '
+                      '+ gate_impl_2dauth.exitCode);\n'
+                      '          report(allResults["impl-auth"]);\n'
+                      "          break;", gate)
+
+    def test_gate_section_report_count(self):
+        # 门循环段的 report：三个终态分支 + 重试 catch + 六字段覆盖后，
+        # 共 5 处
+        source = compile_sample()
+        gate = self.auth_gate_section(source)
+        self.assertEqual(gate.count('report(allResults["impl-auth"]);'), 5)
+
+    def test_gate_output_read_through_typeof_guards(self):
+        source = compile_sample()
+        gate = self.auth_gate_section(source)
+        self.assertIn('const gateout_impl_2dauth: string = typeof '
+                      'gate_impl_2dauth.stdout === "string" ? '
+                      'gate_impl_2dauth.stdout : "";', gate)
+        self.assertIn('const gateerr_impl_2dauth: string = typeof '
+                      'gate_impl_2dauth.stderr === "string" ? '
+                      'gate_impl_2dauth.stderr : "";', gate)
+        # 守卫行在 log 之后、重试 try 之前；裸 slice 不复存在
+        log_at = gate.index('log("Gate failed for node impl-auth')
+        guard_out_at = gate.index("const gateout_impl_2dauth")
+        guard_err_at = gate.index("const gateerr_impl_2dauth")
+        retry_try_at = gate.index("let retry_impl_2dauth: WorkerResult;")
+        self.assertLess(log_at, guard_out_at)
+        self.assertLess(guard_out_at, guard_err_at)
+        self.assertLess(guard_err_at, retry_try_at)
+        self.assertNotIn("gate_impl_2dauth.stdout.slice", gate)
+        self.assertNotIn("gate_impl_2dauth.stderr.slice", gate)
+
+    def test_retry_ask_inside_own_try_catch(self):
+        source = compile_sample()
+        gate = self.auth_gate_section(source)
+        self.assertIn("let retry_impl_2dauth: WorkerResult;", gate)
+        self.assertIn("retry_impl_2dauth = await worker_impl_2dauth"
+                      ".ask<WorkerResult>(", gate)
+        self.assertIn("        } catch (retryError) {", gate)
+        for line in (
+                '          allResults["impl-auth"].gate = "failed";',
+                '          allResults["impl-auth"].status = "failed";',
+                '          allResults["impl-auth"].gate_attempts = '
+                'attempt_impl_2dauth;',
+                '          allResults["impl-auth"].gaps.push("gate '
+                'retry could not run: " + String(retryError));',
+                '          gateFailures.push("impl-auth: gate retry '
+                'error: " + String(retryError));',
+                '          report(allResults["impl-auth"]);',
+                "          break;"):
+            self.assertIn(line, gate)
+        # catch (retryError) 在 ask 之后、六字段覆盖之前
+        ask_at = gate.index("retry_impl_2dauth = await")
+        catch_at = gate.index("} catch (retryError) {")
+        overwrite_at = gate.index('allResults["impl-auth"].node_id = '
+                                  'retry_impl_2dauth.node_id;')
+        self.assertLess(ask_at, catch_at)
+        self.assertLess(catch_at, overwrite_at)
+
+    def test_retry_ask_text_expression_unchanged(self):
+        # ask 表达式仍是 prefix + 输出尾 + separator + 输出尾 + suffix
+        # （两路输出都在时，运行时求值逐字节同旧——out / err 只是经
+        # typeof 守卫兜底了非字符串形态）
+        source = compile_sample()
+        retry = persona.build_retry_ask(sample_nodes()[0], TASK_CONTEXT)
+        gate = self.auth_gate_section(source)
+        expected = (
+            compiler._ts_string(retry["prefix"])
+            + " + gateout_impl_2dauth.slice(-2000) + "
+            + compiler._ts_string(retry["separator"])
+            + " + gateerr_impl_2dauth.slice(-4000) + "
+            + compiler._ts_string(retry["suffix"]))
+        self.assertIn(expected, gate)
+
+    def test_no_nullish_or_optional_chain_in_source(self):
+        # 生成源不出现 ?? / ?.（宿主编译器的支持面未验证；防空值一律
+        # 显式条件，如 typeof 守卫）
+        source = compile_sample()
+        self.assertNotIn("??", source)
+        self.assertNotIn("?.", source)
 
 
 # —— compiler：worker ask 兜底 ——
@@ -626,10 +778,16 @@ class CompileWorkerAskFallbackTest(unittest.TestCase):
                       after)
 
     def test_no_gate_block_has_two_catch_pairs(self):
+        # 无门块恰两对 catch（首问兜底 + 成员兜底）；带门块多门循环的两
+        # 对（world.run 的 error + 重试的 retryError），共四对
         source = compile_sample()
-        member = source[source.index("// Node impl-docs (actor label"):]
-        member = member[:member.index("// == Stage 2")]
-        self.assertEqual(member.count("} catch (error) {"), 2)
+        plain = source[source.index("// Node impl-docs (actor label"):]
+        plain = plain[:plain.index("// == Stage 2")]
+        self.assertEqual(plain.count("} catch (error) {"), 2)
+        gated = source[source.index("// Node impl-auth (actor label"):]
+        gated = gated[:gated.index("// Node impl-docs")]
+        self.assertEqual(gated.count("} catch (error) {"), 3)
+        self.assertEqual(gated.count("} catch (retryError) {"), 1)
 
 
 # —— compiler：max_gate_attempts 钳制 ——
@@ -815,11 +973,27 @@ class CompileGateSafetyTest(unittest.TestCase):
                         "cmd", "pwsh", "C:\\Windows\\System32\\cmd.exe",
                         # Windows 可执行后缀（四个后缀 + 大写变体）
                         "bash.exe", "sh.exe", "pwsh.exe", "powershell.exe",
-                        "sh.EXE", "bash.cmd", "bash.bat", "bash.com"):
+                        "sh.EXE", "bash.cmd", "bash.bat", "bash.com",
+                        # csh 族 / ksh / fish / ash / busybox 同判：
+                        # 裸名 / 路径前缀 / 后缀（含大写变体）三种形态
+                        "csh", "tcsh", "ksh", "fish", "ash", "busybox",
+                        "/bin/csh", "/usr/bin/tcsh", "/bin/ksh",
+                        "/usr/bin/fish", "/bin/ash", "/bin/busybox",
+                        "csh.exe", "tcsh.bat", "ksh.com", "fish.EXE",
+                        "ash.exe", "busybox.exe"):
             with self.assertRaises(compiler.WorkflowCompileError):
                 compiler.compile_workflow(
                     [node_dict({"gate": [command, "-c", "x"]})],
                     TASK_CONTEXT)
+
+    def test_new_interpreter_lookalikes_pass(self):
+        """非解释器名不被新名单误伤：fishy / ashtray / busybox-ng（含新
+        名作子串或前缀，但整段不恰等）照样编译进 world.run。"""
+        for command in ("fishy", "ashtray", "busybox-ng"):
+            source = compiler.compile_workflow(
+                [node_dict({"gate": [command, "check"]})], TASK_CONTEXT)
+            self.assertIn('world.run("%s", ["check"], '
+                          "{ output: { tail: 16384 } });" % command, source)
 
     def test_suffixed_non_interpreter_passes(self):
         source = compiler.compile_workflow(
@@ -884,6 +1058,27 @@ class CompileCommentSanitizationTest(unittest.TestCase):
         derived = [compiler._ts_ident("worker", node_id)
                    for node_id in ids]
         self.assertEqual(len(set(derived)), len(derived))
+
+    def test_ts_string_escapes_line_separators(self):
+        # U+2028 / U+2029 在 JSON 字符串里合法、在 ES2019 之前的
+        # JavaScript 字符串字面量里非法 → 单独转义（spec 验证锚）
+        self.assertEqual(compiler._ts_string("x\u2028y\u2029"),
+                         '"x\\u2028y\\u2029"')
+        # 其余转义行为不变（引号 / 反斜杠 / 换行）
+        self.assertEqual(compiler._ts_string("abc"), '"abc"')
+        self.assertEqual(compiler._ts_string('a"b\\c\nd'),
+                         '"a\\"b\\\\c\\nd"')
+
+    def test_ts_string_escapes_through_compile(self):
+        # 端到端：objective 带两个行分隔符 → 生成源里只有 \u2028 /
+        # \u2029 转义形态，无裸字符
+        node = work_unit.new_node(
+            "impl-sep", "before\u2028after\u2029end",
+            ownership=("src/sep/**",))
+        source = compiler.compile_workflow([node], TASK_CONTEXT)
+        self.assertNotIn("\u2028", source)
+        self.assertNotIn("\u2029", source)
+        self.assertIn("before\\u2028after\\u2029end", source)
 
     def test_hostile_label_folds_in_comments(self):
         source = self.hostile_source()

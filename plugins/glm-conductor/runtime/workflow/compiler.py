@@ -28,10 +28,15 @@ v3.2 编排约束：
        脚本做：world.run 的退出码）；
     5. 块可声明确定性门 gate：脚本用 world.run 跑它，抛出（spawn 失败
        / 超时）→ gate "error"、块 failed，不生成假成功；非零退出时把
-       输出尾部交回同一个 worker 做有界重试；耗尽后 gate "failed"、
-       块 failed；通过则 gate "passed"、gate_attempts 记通过序号；
-       每块尝试次数 = min(块显式 max_attempts（缺省 2），编译入口
-       max_gate_attempts)；工作流内部没有任何 reviewer 角色。
+       输出尾部（经 typeof 守卫读取，非字符串按空串）交回同一个 worker
+       做有界重试，重试 ask 包在自己的 try / catch 里——重试失败只记
+       gate "failed"、本次序号、一条 gap 与一条 gate 失败并 report 后
+       跳出，节点已写入的结果不被抹掉；耗尽后 gate "failed"、块
+       failed；通过则 gate "passed"、gate_attempts 记通过序号；门循环
+       的三个终态分支（抛出 / 通过 / 耗尽）在跳出前都 report，观察者
+       看到的不再是门前的旧状态；每块尝试次数 = min(块显式
+       max_attempts（缺省 2），编译入口 max_gate_attempts)；工作流
+       内部没有任何 reviewer 角色。
 
 编译管线（顺序固定）：
     1. 节点先过 work_unit.validate_node（逐节点形状）与
@@ -196,9 +201,13 @@ MEMBER_CATCH_COMMENT = (
 GATE_FORBIDDEN_CHARS = frozenset(";&|<>$`\\(){}[]*?!~#'\"")
 # gate[0] 不得是 shell 解释器（不区分大小写，按路径最后一段比较；
 # 比较前剥除一个 Windows 可执行后缀——bash.exe / sh.EXE 与 bash / sh
-# 同判，绝不让带后缀的解释器溜过检查）
+# 同判，绝不让带后缀的解释器溜过检查）。名单是护栏，不是安全边界：
+# gate 由主会话编写、本就运行仓库自己的代码，解释器黑名单不可能
+# 完备（awk 的程序是位置参数、"-c"..." 可写成连写、-m 与脚本文件
+# 即整个程序），这里只拦明显不应经 shell 放行的解释器。
 SHELL_INTERPRETER_NAMES = frozenset((
-    "sh", "bash", "dash", "zsh", "cmd", "powershell", "pwsh"))
+    "sh", "bash", "dash", "zsh", "cmd", "powershell", "pwsh",
+    "csh", "tcsh", "ksh", "fish", "ash", "busybox"))
 # 解释器判定名剥除的可执行后缀（不区分大小写）
 SHELL_INTERPRETER_SUFFIXES = (".exe", ".cmd", ".bat", ".com")
 
@@ -211,8 +220,13 @@ def _ts_string(text: str) -> str:
     json.dumps（ensure_ascii=False）的产物是合法的 TS/JS 双引号字符串
     字面量：引号 / 反斜杠 / 控制字符被转义，其余字符原样保留——多行
     persona 与 ask 文本因此以 \\n 形式内嵌，不破坏生成源结构。
+    U+2028 / U+2029 是 JSON 字符串里的合法字符，但在 ES2019 之前的
+    JavaScript 字符串字面量里非法（裸出现会被解析器当成行终止符，
+    字面量断成语法错误），故单独转义为 \\u2028 / \\u2029。
     """
-    return json.dumps(text, ensure_ascii=False)
+    return (json.dumps(text, ensure_ascii=False)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029"))
 
 
 def _comment_text(value) -> str:
@@ -309,6 +323,9 @@ def _gate_command_errors(node) -> "list[str]":
       - 不得含 GATE_FORBIDDEN_CHARS 中任何一个字符；
       - 不得是 shell 解释器（不区分大小写，按路径最后一段比较，
         Windows 可执行后缀在比较前剥除，见 _interpreter_name）。
+        名单是护栏而非安全边界——gate 由主会话编写、本就运行仓库
+        自己的代码，黑名单只拦明显不应经 shell 放行的解释器
+        （SHELL_INTERPRETER_NAMES）。
     任一违反 → 错误消息含节点 id 与该命令名。
     """
     if not isinstance(node, dict):
@@ -414,11 +431,14 @@ def _effective_gate_attempts(node, max_gate_attempts) -> int:
 
 
 def _node_deps(node) -> "list[str]":
-    """块的批内依赖 id 清单（depends_on 容错读取：缺失 / 非法 → 空）。"""
+    """块的批内依赖 id 清单（depends_on 容错读取：缺失 / 非法 → 空；
+    顺序去重（与 dependency._dep_list 同一口径）——depends_on 重复
+    同一 id 时依赖判定与 skipped gap 只生成一次。"""
     deps = node.get("depends_on")
     if not isinstance(deps, list):
         return []
-    return [dep for dep in deps if isinstance(dep, str) and dep != ""]
+    return list(dict.fromkeys(
+        dep for dep in deps if isinstance(dep, str) and dep != ""))
 
 
 def _skipped_result_line(ident, key, gaps_source) -> str:
@@ -479,17 +499,26 @@ def _emit_dep_gate(node) -> "list[str]":
 def _emit_gate(node, task_context, max_gate_attempts) -> "list[str]":
     """生成一个块的确定性门循环（成员体内、结果写入与 report 之后）。
 
-    world.run 跑 gate（第一实参是字符串字面量），包在 try / catch 里：
+    world.run 跑 gate（第一实参是字符串字面量），包在 try / catch 里，
+    每个终态分支在跳出前 report，观察者不会停在门前的旧状态：
       - 抛出（spawn 失败 / 超时）→ gate "error"、块 status "failed"、
-        "<id>: gate error: <消息>" 进 gateFailures，跳出（gate_attempts
-        保持写入时的 0——出错的这次尝试没有产出门结论）；
-      - 非零退出且未到上限 → 把输出尾部交回同一个 worker 重试（ask
-        返回 WorkerResult），用重试结果覆盖 allResults 的六个自述字段
-        （gate 两个字段等循环结束再定）并 report；
+        "<id>: gate error: <消息>" 进 gateFailures、report 后跳出
+        （gate_attempts 保持写入时的 0——出错的这次尝试没有产出门
+        结论）；
+      - 非零退出且未到上限 → 先经 typeof 守卫读输出（stdout / stderr
+        任一非字符串按空串，绝不裸 slice 空值），再把输出尾部交回同一个
+        worker 重试（ask 返回 WorkerResult）——重试 ask 包在自己的
+        try / catch 里：抛出时块 gate "failed"、status "failed"、
+        gate_attempts 记本次序号、一条 gap 与
+        "<id>: gate retry error: <消息>" 进 gateFailures，report 后
+        跳出（节点已写入的结果不被成员兜底 catch 抹掉）；成功时用重试
+        结果覆盖 allResults 的六个自述字段（gate 两个字段等循环结束
+        再定）并 report；
       - 最后一次仍非零 → gate "failed"、块 status "failed"、
-        gate_attempts 记上限、"<id>: exit code <n>" 进 gateFailures；
-      - 通过 → gate "passed"、gate_attempts 记这一次的序号；status
-        保持 worker 的自述。
+        gate_attempts 记上限、"<id>: exit code <n>" 进 gateFailures、
+        report 后跳出；
+      - 通过 → gate "passed"、gate_attempts 记这一次的序号、report 后
+        跳出；status 保持 worker 的自述。
     max_attempts 取 _effective_gate_attempts（validate_node 已保证块
     显式值 1 ≤ 值 ≤ 5）。
     """
@@ -522,6 +551,7 @@ def _emit_gate(node, task_context, max_gate_attempts) -> "list[str]":
     lines.append('          allResults[%s].status = "failed";' % key)
     lines.append('          gateFailures.push(%s + String(error));'
                  % _ts_string("%s: gate error: " % node_id))
+    lines.append("          report(allResults[%s]);" % key)
     lines.append("          break;")
     lines.append("        }")
     lines.append('        if (%s.exitCode === 0) {'
@@ -529,6 +559,7 @@ def _emit_gate(node, task_context, max_gate_attempts) -> "list[str]":
     lines.append('          allResults[%s].gate = "passed";' % key)
     lines.append("          allResults[%s].gate_attempts = %s;"
                  % (key, attempt_ident))
+    lines.append("          report(allResults[%s]);" % key)
     lines.append("          break;")
     lines.append("        }")
     lines.append("        if (%s === %d) {" % (attempt_ident, attempts))
@@ -538,6 +569,7 @@ def _emit_gate(node, task_context, max_gate_attempts) -> "list[str]":
                  % (key, attempts))
     lines.append('          gateFailures.push(%s + %s.exitCode);'
                  % (_ts_string("%s: exit code " % node_id), gate_ident))
+    lines.append("          report(allResults[%s]);" % key)
     lines.append("          break;")
     lines.append("        }")
     lines.append("        log(%s + %s + %s);"
@@ -546,13 +578,39 @@ def _emit_gate(node, task_context, max_gate_attempts) -> "list[str]":
                     attempt_ident,
                     _ts_string(" of %d); handing the output back to the "
                                "same worker" % attempts)))
-    lines.append("        const %s = await %s.ask<WorkerResult>(%s + "
-                 "%s.stdout.slice(-2000) + %s + %s.stderr.slice(-4000) + "
-                 "%s);"
+    # H9：门输出经 typeof 守卫读取（非字符串按空串），绝不裸 slice
+    out_ident = _ts_ident("gateout", node_id)
+    err_ident = _ts_ident("gateerr", node_id)
+    lines.append('        const %s: string = typeof %s.stdout === "string" '
+                 '? %s.stdout : "";'
+                 % (out_ident, gate_ident, gate_ident))
+    lines.append('        const %s: string = typeof %s.stderr === "string" '
+                 '? %s.stderr : "";'
+                 % (err_ident, gate_ident, gate_ident))
+    # H9：重试 ask 有自己的 try / catch——重试失败时保住节点已写入的
+    # 结果（gate "failed"、本次序号、gap 与 gate 失败、report 后跳出），
+    # 不让成员兜底 catch 用裸 failed 形状覆盖它
+    lines.append("        let %s: WorkerResult;" % retry_ident)
+    lines.append("        try {")
+    lines.append("          %s = await %s.ask<WorkerResult>(%s + "
+                 "%s.slice(-2000) + %s + %s.slice(-4000) + %s);"
                  % (retry_ident, worker_ident,
-                    _ts_string(retry_ask["prefix"]), gate_ident,
-                    _ts_string(retry_ask["separator"]), gate_ident,
+                    _ts_string(retry_ask["prefix"]), out_ident,
+                    _ts_string(retry_ask["separator"]), err_ident,
                     _ts_string(retry_ask["suffix"])))
+    lines.append("        } catch (retryError) {")
+    lines.append('          allResults[%s].gate = "failed";' % key)
+    lines.append('          allResults[%s].status = "failed";' % key)
+    lines.append("          allResults[%s].gate_attempts = %s;"
+                 % (key, attempt_ident))
+    lines.append("          allResults[%s].gaps.push(%s + "
+                 "String(retryError));"
+                 % (key, _ts_string("gate retry could not run: ")))
+    lines.append('          gateFailures.push(%s + String(retryError));'
+                 % _ts_string("%s: gate retry error: " % node_id))
+    lines.append("          report(allResults[%s]);" % key)
+    lines.append("          break;")
+    lines.append("        }")
     lines.append("        allResults[%s].node_id = %s.node_id;"
                  % (key, retry_ident))
     lines.append("        allResults[%s].status = %s.status;"

@@ -39,8 +39,11 @@ JSON 状态，写方各自使用固定 <path>.tmp 临时名——两个写方会
       fail-closed：宁可放行接管，不无限拒绝第二进程。
 
 参数默认（关键字可覆盖）：stale_seconds=300.0、poll_interval=0.05、
-timeout_seconds=10.0、写重试 5 次 × 0.1 秒、读重读 3 次、废弃临时/孤儿
-认领龄期闸 60 秒。
+timeout_seconds=10.0、写重试 5 次 × 0.1 秒、读重读 3 次 × 0.1 秒、废弃
+临时/孤儿认领龄期闸 60 秒；孤儿认领标记（进程崩溃遗留、无主认领）龄
+期超 1 小时（CLAIM_MARKER_ORPHAN_SECONDS）才由 exclusive_lock 入口顺手
+清理——veto 保守删除：前缀匹配 + 确为文件 + 超龄三条件全成立才删，任
+何 OSError / 目录冒名 / 龄期不足一律不删（绝不误删竞争方的活认领标记）。
 
 依赖：仅 Python 3 标准库；不 import runtime 包内任何模块
 （独立原语层——避免 state → durable_io → state 循环）。
@@ -67,6 +70,7 @@ LOCK_SUFFIX = ".lock"              # 独占锁固定后缀（<target>.lock，非
 CLAIM_MARKER = ".claim."           # 认领标记形态：<lock_path> + 此标记 + uuid4hex
 TEMP_CLEANUP_MIN_AGE_SECONDS = 60.0   # 废弃临时文件参与清理的最低龄期闸
 CLAIM_MARKER_TTL_SECONDS = 60.0       # 认领标记参与仲裁的龄期上限（孤儿忽略）
+CLAIM_MARKER_ORPHAN_SECONDS = 3600.0  # 崩溃遗留孤儿认领标记的清理龄期闸（veto 删除）
 DEFAULT_STALE_SECONDS = 300.0         # 锁陈旧阈值：created_at 超龄即视为可接管
 DEFAULT_POLL_INTERVAL_SECONDS = 0.05  # 忙等 / 认领 settle 的轮询小步
 DEFAULT_TIMEOUT_SECONDS = 10.0        # 新鲜锁忙等上界（耗尽 → LockBusyError）
@@ -175,6 +179,27 @@ def _pid_alive(pid):
 
 # —— 原子写：唯一临时名 + os.replace + PermissionError 有界重试 ——
 
+def _fsync_directory(directory):
+    """POSIX-only 尽力而为：fsync 父目录，让 os.replace 的重命名（目录
+    项变更）在掉电后同样持久。Windows 无目录 fsync 语义——不调用。任何
+    OSError 一律吞掉：尽力而为，绝不影响写本身的成功。"""
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(directory or ".", os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _cleanup_abandoned_temps(target, *, min_age=TEMP_CLEANUP_MIN_AGE_SECONDS):
     """尽力清理目标目录内本模块前缀、龄期超 min_age 的废弃临时文件；
     任何失败一律静默（龄期闸保护并行写方在写的临时文件）。"""
@@ -206,7 +231,8 @@ def atomic_write_json(path, payload, *, indent=2, sort_keys=True,
 
     序列化（ensure_ascii=False，indent / sort_keys 透传）先于任何 I/O：
     payload 不可序列化在创建临时文件前即抛。UTF-8 + 固定 \n 换行落盘，
-    flush + close 后尽力 fsync；父目录缺失自动创建。PermissionError
+    flush 后尽力 fsync 文件；os.replace 成功后 POSIX 尽力 fsync 父目录
+    （目录项持久化，Windows 不做）；父目录缺失自动创建。PermissionError
     （Windows AV / 目录锁瞬态）→ retry_attempts 次 × retry_interval 秒
     有界重试（sleep 为休眠注入，测试零等待），耗尽原样上抛最后的
     PermissionError；其余异常清理临时文件后上抛。读方永不见撕裂文件。
@@ -241,6 +267,7 @@ def atomic_write_json(path, payload, *, indent=2, sort_keys=True,
                 except OSError:
                     pass
             os.replace(tmp_path, path)
+            _fsync_directory(directory)  # POSIX 尽力而为：目录项也持久
             return path
         except PermissionError as exc:  # Windows AV / 目录锁瞬态 → 有界重试
             last_error = exc
@@ -253,21 +280,45 @@ def atomic_write_json(path, payload, *, indent=2, sort_keys=True,
     raise last_error  # 有界重试耗尽：原样上抛最后的 PermissionError
 
 
-def atomic_read_json(path, default=None, *, attempts=READ_RETRY_ATTEMPTS):
-    """容错读 JSON：文件缺失或内容不可解析 → default（本函数绝不抛）。
+def atomic_read_json(path, default=None, *,
+                     attempts=READ_RETRY_ATTEMPTS,
+                     retry_interval=WRITE_RETRY_INTERVAL_SECONDS,
+                     raise_on_io_error=False,
+                     sleep=time.sleep):
+    """容错读 JSON：缺失 → 立即 default；内容非 JSON（ValueError）→
+    立即 default（不重试、不休眠）；仅 OSError → 有界重读，耗尽后
+    default 或（raise_on_io_error=True 时）原样上抛最后的 OSError。
 
-    FileNotFoundError → 立即 default（缺失是常态非错误）；其余 OSError /
-    JSON 解码失败 → 有界重读（attempts 次、立即重试——竞争窗口是瞬态
-    的），仍失败 → default（读方 fail-open，坏内容绝不炸消费方）。"""
+    FileNotFoundError → 立即 default（缺失是常态非错误，绝不重试、绝不
+    休眠）；内容非 JSON / 非 UTF-8（json 解码 ValueError，含
+    UnicodeDecodeError）→ 立即 default——内容非 JSON 在毫秒级两次读之
+    间不会变化（读方永不见撕裂文件），重试零收益：无论 raise_on_io_error
+    与否都不再尝试、不再休眠（fail-open 容错不变，坏内容绝不炸消费方）；
+    仅 OSError → 有界重读 attempts 次，尝试对之间经注入的 sleep 休眠
+    retry_interval 秒（测试零等待）。重读耗尽后：raise_on_io_error=True
+    → 原样上抛最后的 OSError（读-改-写方 fail-closed：短促
+    PermissionError（AV 扫描 / Windows 目录锁瞬态）绝不被读成「无记录」
+    而覆盖他人落盘数据）；raise_on_io_error=False → default（缺省口径
+    不变，本函数绝不抛）。"""
     path = os.fspath(path)
-    for _attempt in range(max(1, int(attempts))):
+    attempts = max(1, int(attempts))
+    last_io_error = None
+    last_failure_was_io = False
+    for attempt in range(attempts):
         try:
             with open(path, "r", encoding="utf-8") as handle:
                 return json.load(handle)
         except FileNotFoundError:
             return default
-        except (OSError, ValueError):
-            continue
+        except ValueError:
+            return default  # content that is not JSON does not change between two reads
+        except OSError as exc:
+            last_io_error = exc
+            last_failure_was_io = True
+        if attempt + 1 < attempts:
+            sleep(float(retry_interval))
+    if raise_on_io_error and last_failure_was_io:
+        raise last_io_error
     return default
 
 
@@ -283,6 +334,10 @@ def _write_lock_content(fd, pid, generation, owner):
     with os.fdopen(fd, "wb") as handle:
         handle.write(payload.encode("utf-8"))
         handle.flush()
+        try:  # fsync 尽力而为（个别文件系统 / 特殊 fd 可能拒绝）
+            os.fsync(handle.fileno())
+        except OSError:
+            pass
 
 
 def _read_lock_file(path):
@@ -399,6 +454,33 @@ def _claim_is_winner(claim_path, lock_path):
     return True
 
 
+def _cleanup_orphan_claims(lock_path):
+    """清理崩溃遗留的孤儿认领标记（龄期超 CLAIM_MARKER_ORPHAN_SECONDS），
+    exclusive_lock 入口顺手执行。veto 保守删除：三个条件全成立才删——
+    名字以 <锁名> + CLAIM_MARKER 开头、os.path.isfile 确为普通文件、
+    time.time() - mtime 超闸；任何 OSError / 目录冒名 / 龄期不足一律不删
+    （绝不误删竞争方的活认领标记；失败绝不传播）。"""
+    directory = os.path.dirname(lock_path) or "."
+    prefix = os.path.basename(lock_path) + CLAIM_MARKER
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith(prefix):
+            continue
+        candidate = os.path.join(directory, name)
+        try:
+            if not os.path.isfile(candidate):
+                continue
+            if time.time() - os.path.getmtime(candidate) \
+                    <= CLAIM_MARKER_ORPHAN_SECONDS:
+                continue
+            os.unlink(candidate)
+        except OSError:
+            continue
+
+
 def _takeover_stale_lock(lock_path, pid, owner, stale_state, *,
                          stale_seconds, poll_interval, sleep, now):
     """陈旧锁接管（claim-marker 仲裁）。返回接管后 generation；None =
@@ -428,6 +510,8 @@ def _takeover_stale_lock(lock_path, pid, owner, stale_state, *,
                 "exclusive_lock: %s taken over during the claim,"
                 " or the holder revived" % lock_path)
         sleep(max(0.0, float(poll_interval)))  # settle：让迟到认领落盘
+        now = datetime.now(timezone.utc)  # settle 休眠后取新时钟：陈旧判定
+        # 以此刻为准，绝不复用休眠前的旧 now（接管判定不建立在旧时刻上）
         if not _claim_is_winner(claim_path, lock_path):
             raise LockBusyError(
                 "exclusive_lock: %s stale-lock takeover arbitration lost"
@@ -531,6 +615,7 @@ def exclusive_lock(lock_path, *, timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
     directory = os.path.dirname(lock_path)
     if directory:
         os.makedirs(directory, exist_ok=True)
+    _cleanup_orphan_claims(lock_path)  # 崩溃遗留孤儿认领标记顺手清理（veto）
     generation, owner = _acquire_lock(
         lock_path, timeout_seconds=timeout_seconds,
         poll_interval=poll_interval, stale_seconds=stale_seconds, sleep=sleep)
@@ -546,6 +631,7 @@ def atomic_update_json(path, updater, *, default=None,
                        stale_seconds=DEFAULT_STALE_SECONDS,
                        retry_attempts=WRITE_RETRY_ATTEMPTS,
                        retry_interval=WRITE_RETRY_INTERVAL_SECONDS,
+                       raise_on_io_error=False,
                        sleep=time.sleep):
     """独占锁（<path>.lock，与目标同目录）保护下的读-改-写。
 
@@ -554,7 +640,11 @@ def atomic_update_json(path, updater, *, default=None,
     payload 原子写回。返回 updater 产出的新 payload。updater 抛错 → 目
     标不被触碰、异常原样传播，锁经 finally 必释放。timeout_seconds /
     poll_interval / stale_seconds 透传 exclusive_lock；retry_* / sleep
-    透传原子写与锁（测试可注入零等待）。典型用法（并发计数）：
+    透传原子写与锁（测试可注入零等待）；锁内读按读侧自身
+    READ_RETRY_ATTEMPTS（3 次）有界重读，不透传写侧 retry_attempts，
+    非 JSON 内容由读侧立即 default；raise_on_io_error 透传锁内读
+    （缺省 False——读失败照旧读成 default 起底；True 时锁内读侧持续
+    OSError 原样上抛、目标不被触碰）。典型用法（并发计数）：
         atomic_update_json(p, lambda d: {"count": d.get("count", 0) + 1})
     """
     path = os.fspath(path)
@@ -562,7 +652,10 @@ def atomic_update_json(path, updater, *, default=None,
     with exclusive_lock(path + LOCK_SUFFIX, timeout_seconds=timeout_seconds,
                         poll_interval=poll_interval,
                         stale_seconds=stale_seconds, sleep=sleep):
-        current = atomic_read_json(path, default=initial)
+        current = atomic_read_json(path, default=initial,
+                                   retry_interval=retry_interval,
+                                   raise_on_io_error=raise_on_io_error,
+                                   sleep=sleep)
         updated = updater(current)
         atomic_write_json(path, updated, retry_attempts=retry_attempts,
                           retry_interval=retry_interval, sleep=sleep)

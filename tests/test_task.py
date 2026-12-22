@@ -9,14 +9,24 @@
     - start_task：成功形状（十五键 / repository 基线 / 绝不取预约）与
       task_started 事件 payload；已存在拒绝（含 pre-3.2 旧账本）；
       options 恰三键形状闸；validate_state 拒绝且零落盘；脏基线记录；
-    - record_batch：批次形状（恰九键）与 batch_compiled payload；按
-      id 合并块；批号递增；kind / script（绝对正斜杠）/ deps 形状闸
-      与 script 复用拒绝；
+      null 账本拒绝且字节不变（fix round 2 must-fix：null 是损坏不
+      是缺失——绝不覆盖 null 盘面）；
+    - record_batch：批次形状（九必填键 + script_sha256，H5）与
+      batch_compiled payload；按 id 合并块；批号递增；kind / script
+      （绝对正斜杠）/ deps 形状闸与 script 复用拒绝；digest = 盘上
+      字节 SHA-256（文件读不到 → None 且批次照常登记）；digest 锁外
+      预读恰一次（计数桩恰一次 + 锁内回调零文件读取）；
     - reserve → bind_run 顺序强制（未预约不能绑定）；同 run_id 幂等、
       冲突拒绝、在途不可替换、终态后可替换；reserve 守卫冲突、补偿
-      释放、journal 追加失败时状态已提交且预约一致；mark_submit
-      unknown 保留预约 / rejected 释放；release_reservation 只对未绑
-      定预约有效、可重入 reserve；
+      （锁内依已提交状态判定释放；做不了决定时不盲放）、journal 追
+      加失败时状态已提交且预约一致；补偿对状态锁的等待有上界
+      （lock_timeout_seconds == 2.0，reserve 自身事务不带该参数）；
+      mark_submit unknown 保留预约 /
+      rejected 释放（守卫释放在同一事务的锁内钩子判定）；mark_submit
+      锁内复核释放前置（H1：锁外预检陈旧也不写孤岛）；H2 交错（A 释
+      放批次 1 的守卫释放在锁内钩子里、B 预取守卫后在锁内补取）；
+      H3（补偿不再问「守卫是否本次新建」，只依已提交状态判定）；
+      release_reservation 只对未绑定预约有效、可重入 reserve；
     - record_result：run_id 一致性、词汇闸（state / stop_reason /
       source / unknown 配对）、blocks 键归属与整体替换；
     - request_cancel：幂等且不改状态；terminal 拒绝；
@@ -33,10 +43,13 @@
 
 全部离线：验收的 git 场景用真实临时仓库（git init + config + 初始
 提交，写法参照 tests/test_delivery.py 的 fixture），绝不触碰仓库内
-真实账本；部分失败注入用 unittest.mock 包住 state.update_task_state。
-仅 Python 3 标准库（unittest + tempfile），零第三方依赖。
+真实账本；部分失败注入用 unittest.mock 包住 state.update_task_state
+；H2 的确定性交错用 threading.Event + 真实文件锁（零 sleep）。仅
+Python 3 标准库（unittest + tempfile + threading），零第三方依赖。
 """
 
+import copy
+import hashlib
 import json
 import os
 import shutil
@@ -44,6 +57,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -51,13 +65,16 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 
-from runtime import completion, continuity, journal, recovery, state, task, writer_guard  # noqa: E402
+from runtime import (completion, continuity, journal, messages, recovery,  # noqa: E402
+                     state, task, writer_guard)
 from runtime.durable_io import atomic_write_json, LockBusyError  # noqa: E402
 from runtime.work_unit import new_node  # noqa: E402
 
 VALID_MODEL = "account:team-a/GLM-5.3-Flash"
 COMMIT = "0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e"
 TS = "2026-12-17T00:00:00.000+00:00"
+THREAD_JOIN_TIMEOUT = 30.0
+EVENT_TIMEOUT = 10.0
 
 
 def run_git(repo, *args):
@@ -321,6 +338,22 @@ class TestStartTask(GitTaskCase):
         with self.assertRaises(ValueError):
             self.start(task_id="t-corrupt")
 
+    def test_start_refuses_null_ledger_and_leaves_bytes(self):
+        """null 账本是损坏不是缺失（fix round 2 must-fix）：state.json
+        含 JSON null → start_task 预检 load_state 抛 not-a-dict
+        ValueError（base 口径），字节逐位不变——绝不把 null 盘面覆盖
+        成新任务；发现也不把它归 orphaned。"""
+        self.write_state_bytes(b"null", "t-null")
+        before = self.state_bytes("t-null")
+        with self.assertRaises(ValueError) as cm:
+            self.start(task_id="t-null")
+        self.assertEqual(str(cm.exception),
+                         messages.STATE_NORMALIZE_NOT_DICT)
+        self.assertEqual(self.state_bytes("t-null"), before)
+        discovery = state.discover_tasks(self.repo)
+        self.assertIn("t-null", dict(discovery["corrupt"]))
+        self.assertNotIn("t-null", dict(discovery["orphaned"]))
+
     def test_start_options_shape(self):
         for bad_options in (None, "x", 42, ["policy"]):
             with self.assertRaises(TypeError):
@@ -582,6 +615,79 @@ class TestRecordBatch(GitTaskCase):
             self.make_batch(task_id="t-term")
         self.assertIn("terminal state", str(cm.exception))
 
+    def test_record_batch_records_script_sha256(self):
+        """H5：record_batch 登记 script_sha256（编译产物脚本的 SHA-256
+        小写 hex；文件存在时等于盘上字节的 hashlib.sha256）。脚本文件
+        读不到 → digest 为 None 且批次照常登记（十键形状闭合）。"""
+        self.start()
+        script = self.script_for("t-main", 1)
+        content = b"// compiled workflow script\n"
+        target = Path(script)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        st = self.make_batch()
+        batch = st["batches"][0]
+        self.assertEqual(
+            batch["script_sha256"], hashlib.sha256(content).hexdigest())
+        self.assertEqual(
+            sorted(batch.keys()),
+            sorted(state._BATCH_KEYS + state._BATCH_OPTIONAL_KEYS))
+        # 脚本文件不存在：digest 记 None，批次照常登记（reserve 同样
+        # 不要求文件存在，本函数不触及 reserve）
+        st2 = self.make_batch(nodes=("b2",), number=2)
+        batch2 = st2["batches"][1]
+        self.assertIsNone(batch2["script_sha256"])
+        self.assertEqual(
+            sorted(batch2.keys()),
+            sorted(state._BATCH_KEYS + state._BATCH_OPTIONAL_KEYS))
+
+    def test_record_batch_digest_read_exactly_once(self):
+        """摘要恰好读盘一次：把 _script_digest 包上计数桩——
+        record_batch 对其恰调用一次，登记的摘要与盘上字节的 SHA-256
+        一致（读锁前预读，不因锁内重放而重复读盘）。"""
+        self.start()
+        script = self.script_for("t-main", 1)
+        content = b"// compiled workflow script\n"
+        Path(script).parent.mkdir(parents=True, exist_ok=True)
+        Path(script).write_bytes(content)
+        calls = []
+        real_digest = task._script_digest
+
+        def counting_digest(path):
+            calls.append(path)
+            return real_digest(path)
+
+        with mock.patch.object(task, "_script_digest",
+                               side_effect=counting_digest):
+            st = self.make_batch()
+        self.assertEqual(calls, [script])
+        self.assertEqual(
+            st["batches"][0]["script_sha256"],
+            hashlib.sha256(content).hexdigest())
+
+    def test_record_batch_callback_no_file_read(self):
+        """锁内回调零文件读取：包住 update_task_state 的 mutate——回调
+        期间任何 open 即 AssertionError。digest 已在锁外预读，回调零
+        open，record_batch 照常登记（digest 复用锁外内存值）。"""
+        self.start()
+        script = self.script_for("t-main", 1)
+        Path(script).parent.mkdir(parents=True, exist_ok=True)
+        Path(script).write_bytes(b"// compiled workflow script\n")
+        real_update = state.update_task_state
+
+        def guarded_update(repo_root, task_id, mutate, **kwargs):
+            def guarded_mutate(current):
+                with mock.patch("builtins.open", side_effect=AssertionError(
+                        "file read inside update_task_state callback")):
+                    return mutate(current)
+            return real_update(repo_root, task_id, guarded_mutate, **kwargs)
+
+        with mock.patch.object(state, "update_task_state",
+                               side_effect=guarded_update):
+            st = self.make_batch()
+        self.assertEqual(len(st["batches"]), 1)
+        self.assertIsNotNone(st["batches"][0]["script_sha256"])
+
 
 class TestReserve(GitTaskCase):
 
@@ -656,15 +762,26 @@ class TestReserve(GitTaskCase):
         writer_guard.release(self.canonical(), "t-other")
 
     def test_reserve_compensation_releases_guard(self):
-        """部分失败：锁内复核抛错（mock 包住 state.update_task_state）→
-        预约被补偿释放（writer_guard.inspect 为 None）。"""
+        """补偿（新规则）：主状态事务抛错（mock 只让第一次调用抛
+        ValueError，补偿自己的一次状态事务放行）→ reserve 原样上抛；
+        补偿在它自己的一次状态事务里锁内读已提交状态——本任务没有
+        reserved 批次 → 释放守卫（inspect 为 None；是否由本次调用新
+        建无关——新规则不再问这个问题）。"""
         self.start()
         self.make_batch()
+        real_update = state.update_task_state
+        calls = []
+
+        def raise_once(*args, **kwargs):
+            if not calls:
+                calls.append(1)
+                raise ValueError("boom")
+            return real_update(*args, **kwargs)
+
         with mock.patch.object(state, "update_task_state",
-                               side_effect=ValueError("boom")):
+                               side_effect=raise_once):
             with self.assertRaises(ValueError):
                 task.reserve(self.repo, "t-main", 1)
-        # 本次是新取得（prior 非本任务）→ 补偿释放
         self.assertIsNone(writer_guard.inspect(self.canonical()))
         st = state.load_state(self.repo, "t-main")
         self.assertEqual(st["batches"][0]["reservation"], "none")
@@ -1073,22 +1190,58 @@ class TestReserve(GitTaskCase):
                          guard_before)
 
     def test_reserve_compensation_catches_lock_busy(self):
-        """预约的补偿接住状态事务的任何异常：update_task_state 抛
-        LockBusyError（裸 Exception 子类）→ 本次新取得的守卫被释放、
-        异常上抛。"""
+        """补偿做不了决定时不盲放（新规则）：update_task_state 恒抛
+        LockBusyError（连补偿自己的一次状态事务也取不到锁）→ 补偿放
+        弃，守卫保持持有（宁留残留——下一次 reserve 可经持有者已结束
+        清理规则回收，绝不盲放），LockBusyError 原样上抛。"""
         self.start()
         self.make_batch()
         with mock.patch.object(state, "update_task_state",
                                side_effect=LockBusyError("busy")):
             with self.assertRaises(LockBusyError):
                 task.reserve(self.repo, "t-main", 1)
-        self.assertIsNone(writer_guard.inspect(self.canonical()))
+        # 锁内做不了「没有 reserved 批次」的判定 → 守卫不盲放
+        self.assertEqual(writer_guard.inspect(self.canonical())
+                         ["task_id"], "t-main")
         st = state.load_state(self.repo, "t-main")
         self.assertEqual(st["batches"][0]["reservation"], "none")
 
+    def test_reserve_compensation_lock_wait_is_bounded(self):
+        """补偿的锁等待有上界（fix round 2 note, taken）：reserve 自身
+        的状态事务不带 lock_timeout_seconds（默认等待），补偿的零变更
+        状态事务带 lock_timeout_seconds ==
+        _COMPENSATION_LOCK_WAIT_SECONDS（2.0 秒）——不在已经等满一个
+        默认锁等待之后再等一个。包住 state.update_task_state 记录关键
+        字参数：第 1 次调用（reserve 自身事务）抛 ValueError 触发补
+        偿，第 2 次调用（补偿）原样委托。"""
+        self.start()
+        self.make_batch()
+        real_update = state.update_task_state
+        kwargs_seen = []
+
+        def recording_update(*args, **kwargs):
+            kwargs_seen.append(dict(kwargs))
+            if len(kwargs_seen) == 1:
+                raise ValueError("boom")
+            return real_update(*args, **kwargs)
+
+        with mock.patch.object(state, "update_task_state",
+                               side_effect=recording_update):
+            with self.assertRaises(ValueError):
+                task.reserve(self.repo, "t-main", 1)
+        self.assertGreaterEqual(len(kwargs_seen), 2)
+        # reserve 自身事务：默认等待（不带 lock_timeout_seconds）
+        self.assertNotIn("lock_timeout_seconds", kwargs_seen[0])
+        # 补偿：至多等 2 秒
+        self.assertEqual(kwargs_seen[1].get("lock_timeout_seconds"), 2.0)
+        # 补偿锁内依已提交状态判定：无 reserved 批次 → 释放守卫（既有规则不变）
+        self.assertIsNone(writer_guard.inspect(self.canonical()))
+
     def test_reserve_compensation_keeps_preexisting_guard(self):
-        """守卫本来就由本任务持有（prior == 本任务，非新取得）→ 补偿
-        不动它，守卫仍由本任务持有。"""
+        """补偿做不了决定（update_task_state 恒抛 LockBusyError，锁内
+        判定不了「没有 reserved 批次」）→ 守卫保持持有（宁留残留不盲
+        放）；守卫本来就由本任务持有 → 断言它仍归本任务、批次保持
+        released（状态零变更）。"""
         self.start()
         self.make_batch()
         task.reserve(self.repo, "t-main", 1)
@@ -1123,6 +1276,137 @@ class TestReserve(GitTaskCase):
         task.set_status(self.repo, "t-main", "active")
         st = task.reserve(self.repo, "t-main", 1)
         self.assertEqual(st["batches"][0]["reservation"], "reserved")
+
+    def test_mark_submit_stale_prelock_rejected_in_lock(self):
+        """H1：mark_submit 的锁外预检读到陈旧快照（批次还是 reserved），
+        盘上批次已被并发释放 → 锁内复核拒绝（点名 mark_submit）；盘上
+        批次保持 released / not_submitted，绝不写出 released + unknown
+        的孤岛状态（state 的逐批不变量兜底同一断言）。"""
+        self.start()
+        self.make_batch()
+        task.reserve(self.repo, "t-main", 1)
+        stale = copy.deepcopy(state.load_state(self.repo, "t-main"))
+        task.release_reservation(self.repo, "t-main", 1)
+        on_disk = state.load_state(self.repo, "t-main")
+        self.assertEqual(on_disk["batches"][0]["reservation"], "released")
+        with mock.patch.object(task, "_load_task_state",
+                               return_value=stale):
+            with self.assertRaises(ValueError) as cm:
+                task.mark_submit(self.repo, "t-main", 1, "unknown")
+        self.assertIn("mark_submit", str(cm.exception))
+        after = state.load_state(self.repo, "t-main")
+        self.assertEqual(after["batches"][0]["reservation"], "released")
+        self.assertEqual(after["batches"][0]["submit"], "not_submitted")
+
+    def test_release_reserve_interleave_guard_reacquired_in_lock(self):
+        """H2 交错：A（release_reservation）的守卫释放在其状态事务的
+        after_commit 钩子里进行，B（reserve 批次 2）恰在 A 释放守卫之
+        前完成锁外预取——批次 2 记成 reserved 时守卫已被人清掉，旧代
+        码就落在这里；新代码在锁内确认守卫归属（_ensure_guard_held）
+        ：被并发的释放清掉就在锁内补取，reserved 落盘时守卫必归本任务。
+
+        确定性时序（threading.Event + 真实文件锁，零 sleep）：
+          1. A 进入钩子（已提交批次 1 为 released、仍持状态锁）→ 事件
+             a_enter；
+          2. 测试等 a_enter 后起 B：B 锁外预取守卫（守卫仍归 t-main，
+             重入幂等成功）→ 事件 b_acquired；
+          3. 测试等 b_acquired 后放行 A（事件 a_go）：release_at 真正
+             释放守卫 → 钩子返回 → A 释放状态锁；
+          4. B 取到状态锁：锁内确认发现守卫已不在 → 补取 → 批次 2 置
+             reserved。
+        """
+        self.start()
+        self.make_batch(nodes=("b1",))     # batch 1
+        self.make_batch(nodes=("b2",))     # batch 2
+        task.reserve(self.repo, "t-main", 1)
+
+        a_enter = threading.Event()
+        a_go = threading.Event()
+        b_acquired = threading.Event()
+        real_release_at = writer_guard.release_at
+        real_acquire_helper = task._acquire_writer_guard
+
+        def slow_release_at(root, tid):
+            a_enter.set()
+            self.assertTrue(
+                a_go.wait(EVENT_TIMEOUT),
+                "测试未在时限内放行 A（release_at 卡住）")
+            return real_release_at(root, tid)
+
+        def spy_acquire(root, tid, ledger_root):
+            outcome = real_acquire_helper(root, tid, ledger_root)
+            b_acquired.set()
+            return outcome
+
+        errors = []
+
+        def run_a():
+            try:
+                with mock.patch.object(writer_guard, "release_at",
+                                       slow_release_at):
+                    task.release_reservation(self.repo, "t-main", 1)
+            except Exception as exc:  # pragma: no cover - 失败上报用
+                errors.append(("a", exc))
+
+        def run_b():
+            try:
+                with mock.patch.object(task, "_acquire_writer_guard",
+                                       spy_acquire):
+                    task.reserve(self.repo, "t-main", 2)
+            except Exception as exc:  # pragma: no cover - 失败上报用
+                errors.append(("b", exc))
+
+        thread_a = threading.Thread(target=run_a)
+        thread_a.start()
+        self.assertTrue(a_enter.wait(EVENT_TIMEOUT),
+                        "A 未在时限内进入守卫释放钩子")
+        thread_b = threading.Thread(target=run_b)
+        thread_b.start()
+        self.assertTrue(b_acquired.wait(EVENT_TIMEOUT),
+                        "B 未在时限内完成锁外预取守卫")
+        # B 已完成锁外预取；此刻放 A：守卫被 A 清掉后 B 才进锁
+        a_go.set()
+        for thread in (thread_a, thread_b):
+            thread.join(THREAD_JOIN_TIMEOUT)
+            self.assertFalse(
+                thread.is_alive(),
+                "线程在 %.0f 秒内未结束（疑似状态锁死锁）"
+                % THREAD_JOIN_TIMEOUT)
+        self.assertEqual(errors, [])
+        st = state.load_state(self.repo, "t-main")
+        self.assertEqual(st["batches"][0]["reservation"], "released")
+        self.assertEqual(st["batches"][1]["reservation"], "reserved")
+        self.assertEqual(
+            writer_guard.inspect(self.canonical())["task_id"], "t-main")
+
+    def test_reserve_compensation_decided_from_committed_state(self):
+        """H3：守卫早被本任务持有（批次 1 reserved），reserve 另一批次
+        在锁内复核失败时，补偿不再问「守卫是否本次新建」——它在锁内读
+        已提交状态：批次 1 仍 reserved → 守卫不动。writer_guard.inspect
+        被打补丁返回 None（旧代码会据 prior=None 判定「本次新建」而把
+        本任务自己的守卫释放掉）也不再影响结果。预检喂陈旧快照（补丁
+        包住 _load_task_state），让活预约拒绝在锁内而非锁外浮出——补
+        偿路径才真正被执行。"""
+        self.start()
+        self.make_batch(nodes=("b1",))
+        self.make_batch(nodes=("b2",))
+        snapshot = copy.deepcopy(state.load_state(self.repo, "t-main"))
+        st = task.reserve(self.repo, "t-main", 1)
+        self.assertEqual(st["batches"][0]["reservation"], "reserved")
+        self.assertEqual(
+            writer_guard.inspect(self.canonical())["task_id"], "t-main")
+        with mock.patch.object(writer_guard, "inspect", return_value=None), \
+                mock.patch.object(task, "_load_task_state",
+                                  return_value=snapshot):
+            with self.assertRaises(ValueError) as cm:
+                task.reserve(self.repo, "t-main", 2)
+        self.assertIn("while batch 1 holds", str(cm.exception))
+        # 补偿依已提交状态判定：批次 1 仍 reserved → 守卫不动
+        self.assertEqual(
+            writer_guard.inspect(self.canonical())["task_id"], "t-main")
+        st = state.load_state(self.repo, "t-main")
+        self.assertEqual(st["batches"][0]["reservation"], "reserved")
+        self.assertEqual(st["batches"][1]["reservation"], "none")
 
 
 class TestBindRun(GitTaskCase):

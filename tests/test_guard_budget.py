@@ -33,7 +33,15 @@
       线面）：探针连自身超时加保留量放不进剩余预算时不发起（预算
       2.5s → 零调用、无误 block），放得进时恰发起一次（预算 8.0s）；
       钩子回合绝不在线解析额度窗口（resolve_window 必炸补丁下照常
-      返回 0、零异常）。
+      返回 0、零异常）；
+    - L7 / M11（本块新增）：求值地板（deadline − RESERVE_MS）自第二
+      个门控任务起生效——首个门控任务恒求值（预算 ≤1200 ms、地板落在
+      进程启动时刻也先求值首任务：首任务 block 则恰出其 block JSON 且
+      无预算报文；首任务 pass 则一条 ENFORCEMENT DEGRADED 报文点名剩
+      余任务整批放行）；时钟打桩越过地板 → 剩余任务一条报文整批放行；
+      守卫回合 state.load_state 零调用、discovery 盘读
+      （_read_state_raw）每任务目录恰一次；stdin 超过 1 MiB 截断容错
+      为 {}。
 
 全部离线：任务账本在 tempfile.TemporaryDirectory 内；假 git 用
 mock.patch("subprocess.run") 整替换（delivery / ownership / writer_
@@ -77,8 +85,14 @@ STOP_GATE = (Path(__file__).resolve().parents[1]
              / "plugins/glm-conductor/hooks/stop_gate.py")
 
 # 守卫预算收紧档：1200ms 总预算 − 600ms 安全余量 = 600ms git 观察窗口
-# （远小于默认 4.4s，让「慢 git 挂到超时」的用例在亚秒级完成）
+# （TestBudgetWindowConfig 用它钉窗口算术；慢 git / block / 探针场景
+# 用 GUARD_TURN_BUDGET_MS——L7 的求值地板 = 窗口 − RESERVE_MS，1200ms
+# 档地板落在进程启动时刻，故该档在那些场景没有可用的预算余量）
 TIGHT_BUDGET_MS = "1200"
+# 守卫回合场景档：3000ms 总预算 → 2.4s 观察窗口，求值地板 start+1.8s
+# ——一次慢 git 挂起（挂到窗口超时 2.4s）越过地板后逐任务降级照常发
+# 生，预算内正常回合（观察 < 0.5s）不受影响
+GUARD_TURN_BUDGET_MS = "3000"
 
 
 # —— 测试夹具 ——
@@ -119,8 +133,8 @@ class GuardBudgetCase(support.GitRepoCase):
             self.repo, task_id or self.tid, nodes=[self.node()],
             final_review=False)
 
-    def tighten_budget(self, value=TIGHT_BUDGET_MS, git_timeout="30"):
-        """注入守卫预算环境（预算收紧档 + env 单次超时调大到 30s）。"""
+    def tighten_budget(self, value=GUARD_TURN_BUDGET_MS, git_timeout="30"):
+        """注入守卫预算环境（守卫回合档 + env 单次超时调大到 30s）。"""
         values = {"ZCODE_PROJECT_DIR": self.repo,
                   stop_gate.GUARD_BUDGET_ENV_VAR: value}
         if git_timeout is not None:
@@ -344,8 +358,9 @@ class TestSlowGitDegradation(GuardBudgetCase):
                 self.assertLess(timeout, 30.0)
 
     def test_degradation_is_per_task_isolated(self):
-        """多任务回合：挂起 git 下逐任务隔离降级（各得一条报文），不因
-        首任务降级而中断其余任务的评估，也绝不 block。"""
+        """多任务回合：挂起 git 下首任务逐任务隔离降级（per-task 报文），
+        第二个任务的求值前查地板已越过 → 预算报文点名剩余任务整批放行
+        （L7 in-loop deadline），绝不 block。"""
         other = "budget-task-d4e5f"
         self.make_task()
         self.make_task(other)
@@ -359,8 +374,10 @@ class TestSlowGitDegradation(GuardBudgetCase):
         degraded = [line for line in self.stderr_lines
                     if "ENFORCEMENT DEGRADED" in line]
         self.assertEqual(len(degraded), 2)
-        self.assertIn(self.tid, degraded[0] + degraded[1])
-        self.assertIn(other, degraded[0] + degraded[1])
+        self.assertIn(self.tid, degraded[0])
+        self.assertIn(ALLOWING_TASK_PHRASE, degraded[0])
+        self.assertIn(other, degraded[1])
+        self.assertIn("hook budget exhausted", degraded[1])
         self.assertEqual(self.blocks, [])
         self.assertEqual(self.status_text(), "active")
         self.assertEqual(self.status_text(other), "active")
@@ -479,7 +496,8 @@ class TestNormalBlockPathUnaffected(GuardBudgetCase):
         support.validate(self.repo, self.tid, "failed")
         child_env = dict(os.environ,
                          ZCODE_PROJECT_DIR=self.repo,
-                         **{stop_gate.GUARD_BUDGET_ENV_VAR: TIGHT_BUDGET_MS})
+                         **{stop_gate.GUARD_BUDGET_ENV_VAR:
+                            GUARD_TURN_BUDGET_MS})
         proc = subprocess.run(
             [sys.executable, str(STOP_GATE)],
             input="{}", text=True, capture_output=True,
@@ -597,6 +615,153 @@ class TestContinuityProbeBudget(GuardBudgetCase):
             code = stop_gate.main()
         self.assertEqual(code, 0)
         self.assertEqual(self.blocks, [])
+
+
+# —— 8. L7：求值循环内的截止期与 stdin 上限（本块新增） ——
+
+class TestInLoopBudget(GuardBudgetCase):
+    """L7 / M11：求值地板 = main 截止期 − RESERVE_MS；首个门控任务恒
+    求值（预算 ≤1200 ms、地板落在进程启动时刻也不例外），从第二个门
+    控任务起越过地板 → 剩余任务一条报文点名、整批放行、exit 0、
+    stdout 零决策；守卫回合内 state.load_state 零调用（逐任务重读已
+    删——discovery 经 state._read_state_raw 每任务恰读一次盘）；stdin
+    超过 1 MiB 容错为空对象（M11 截断口径）。
+    """
+
+    def _run_small_budget_turn(self, records):
+        """预算钉在 1200 ms 档（观测窗口 0.6s → 求值地板恰落在进程启动
+        时刻：deadline − RESERVE_MS == main 起读的时钟值，单调时钟不减
+        即等值成立）+ 两个 active 任务，进程内驱动 main()；
+        evaluate_completion 按给定记录逐任务返回并记录任务序，记录耗尽
+        后的再调用以 IndexError 失败（恰一次求值的隐式锚）。返回
+        (evaluated, code)。"""
+        self.make_task()
+        self.make_task("budget-task-z9y8x")
+        evaluated = []
+        remaining = list(records)
+
+        def stub_evaluate(repo_root, task_id):
+            evaluated.append(task_id)
+            return remaining[len(evaluated) - 1]
+
+        with mock.patch.dict(
+                os.environ, {"ZCODE_PROJECT_DIR": self.repo}), \
+                mock.patch.object(stop_gate,
+                                  "_git_observation_budget_seconds",
+                                  return_value=0.6), \
+                mock.patch.object(stop_gate, "evaluate_completion",
+                                  side_effect=stub_evaluate):
+            code = stop_gate.main()
+        return evaluated, code
+
+    def test_deadline_passed_skips_remaining_tasks(self):
+        """时钟打桩越过地板 + 两个 active 任务 → 首任务恒求值（pass 放
+        行），从第二个任务起越过地板 → evaluate 恰 1 调用，一条
+        DEGRADED 报文点名剩余任务（不含已求值的首任务），exit 0，
+        stdout 零决策 JSON。"""
+        self.make_task()
+        self.make_task("budget-task-z9y8x")
+        calls = {"evaluate": 0}
+        evaluated = []
+
+        def counting(repo_root, task_id):
+            calls["evaluate"] += 1
+            evaluated.append(task_id)
+            return {"decision": "pass", "detail": None}
+
+        clock = iter([0.0] + [10.0] * 64)
+        with mock.patch.dict(
+                os.environ, {"ZCODE_PROJECT_DIR": self.repo}), \
+                mock.patch("time.monotonic",
+                           side_effect=lambda: next(clock)), \
+                mock.patch.object(stop_gate, "evaluate_completion",
+                                  side_effect=counting):
+            code = stop_gate.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(calls["evaluate"], 1)
+        self.assertEqual(evaluated, [self.tid])
+        self.assertEqual(self.blocks, [])
+        budget_lines = [line for line in self.stderr_lines
+                        if "hook budget exhausted" in line]
+        self.assertEqual(len(budget_lines), 1)
+        self.assertIn("budget-task-z9y8x", budget_lines[0])
+        self.assertNotIn(self.tid, budget_lines[0])
+
+    def test_small_budget_first_gated_task_still_blocks(self):
+        """预算 ≤1200 ms（地板落在进程启动时刻）+ 两个门控任务且首个必
+        须拦截：首任务恒求值 → 恰出首任务的 block JSON，其前无
+        "hook budget exhausted" 报文（地板只约束第二个门控任务起）。"""
+        evaluated, code = self._run_small_budget_turn([
+            {"decision": "block", "check": "validation",
+             "detail": {"no_run": True}, "reason": "first task must block"},
+        ])
+        self.assertEqual(code, 0)
+        self.assertEqual(evaluated, [self.tid])
+        self.assertEqual(self.blocks, ["first task must block"])
+        self.assertEqual(
+            [line for line in self.stderr_lines
+             if "hook budget exhausted" in line], [])
+
+    def test_small_budget_first_passing_task_names_the_second(self):
+        """预算 ≤1200 ms（地板落在进程启动时刻）+ 首任务 pass：第二任
+        务起越过地板 → 第二任务进 ENFORCEMENT DEGRADED 报文点名整批放
+        行（turn allowed，stdout 零决策 JSON）。"""
+        evaluated, code = self._run_small_budget_turn([
+            {"decision": "pass", "detail": None},
+        ])
+        self.assertEqual(code, 0)
+        self.assertEqual(evaluated, [self.tid])
+        self.assertEqual(self.blocks, [])
+        budget_lines = [line for line in self.stderr_lines
+                        if "hook budget exhausted" in line]
+        self.assertEqual(len(budget_lines), 1)
+        self.assertTrue(budget_lines[0].startswith(
+            "ENFORCEMENT DEGRADED: completion guard skipped tasks "))
+        self.assertIn("budget-task-z9y8x", budget_lines[0])
+        self.assertNotIn(self.tid, budget_lines[0])
+
+    def test_load_state_discovery_only(self):
+        """守卫回合内逐任务重读已删：state.load_state 零调用；discovery
+        的盘读（state._read_state_raw）每任务目录恰一次。
+
+        规格字面是「load_state is called once per task directory
+        (discovery only)」——仓库的 discover_tasks 实际经
+        _read_state_raw 读盘（load_state 在其上做归一），故本用例钉
+        的是该语义：每任务目录一次盘读、守卫循环零重读。"""
+        self.make_task()
+        self.make_task("budget-task-z9y8x")
+        from runtime import state as state_mod
+        calls = {"load_state": 0, "read_raw": 0}
+        real_load_state = state_mod.load_state
+        real_read_raw = state_mod._read_state_raw
+
+        def counting_load(root, task_id):
+            calls["load_state"] += 1
+            return real_load_state(root, task_id)
+
+        def counting_raw(root, task_id):
+            calls["read_raw"] += 1
+            return real_read_raw(root, task_id)
+
+        with mock.patch.dict(
+                os.environ, {"ZCODE_PROJECT_DIR": self.repo}), \
+                mock.patch.object(state_mod, "load_state",
+                                  side_effect=counting_load), \
+                mock.patch.object(state_mod, "_read_state_raw",
+                                  side_effect=counting_raw), \
+                mock.patch.object(stop_gate, "evaluate_completion",
+                                  side_effect=lambda repo, tid:
+                                  {"decision": "pass", "detail": None}):
+            code = stop_gate.main()
+        self.assertEqual(code, 0)
+        self.assertEqual(calls["load_state"], 0)
+        self.assertEqual(calls["read_raw"], 2)
+
+    def test_payload_over_one_mib_tolerated(self):
+        """stdin 载荷超过 1 MiB → 截断读容错为 {}，钩子不炸、不降级。"""
+        payload = "x" * (1024 * 1024 + 500)
+        with mock.patch.object(sys, "stdin", new=io.StringIO(payload)):
+            self.assertEqual(stop_gate.read_stop_event(), {})
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ task_owning_carrier 组经共享夹具（tests.support_v32）走 task 正门在
 """
 
 import os
+import pathlib
 import sys
 import tempfile
 import time
@@ -456,11 +457,12 @@ class PlanForTests(unittest.TestCase):
 
 
 class PreTaskPlanTests(unittest.TestCase):
-    """pre_task_plan：任务前计时器的规划面。"""
+    """pre_task_plan：任务前计时器的规划面（repo 夹具取平台中立的
+    绝对路径，唤醒消息里的 repo 经 repo_path_posix 归一正斜杠）。"""
 
     def setUp(self):
         self.cfg = dict(config.DEFAULTS)
-        self.repo = "C:/repo"
+        self.repo = pathlib.Path(os.path.abspath("repo")).as_posix()
 
     def test_background_message_and_command(self):
         plan = pre_task_plan(self.repo, self.cfg, RESET_AHEAD, now=NOW)
@@ -470,7 +472,7 @@ class PreTaskPlanTests(unittest.TestCase):
                 "[glm-conductor wake] pre-task timer: run python3"))
         self.assertIn(" --carrier %s " % plan["carrier_id"],
                       plan["message"])
-        self.assertIn(" --repo C:/repo", plan["message"])
+        self.assertIn(" --repo %s" % self.repo, plan["message"])
         # command 恰为 "sleep <delay>; echo '<message>'"（消息无单引号，
         # shell_single_quote 即前后加单引号）
         self.assertEqual(

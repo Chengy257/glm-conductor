@@ -8,6 +8,20 @@
 全部离线（零网络、零真实账本）：测试配置文件全部落在
 tempfile.TemporaryDirectory scratch 目录；GLM_CONDUCTOR_HOME 注入
 scratch，绝不读真实 ~/.glm-conductor/。
+
+覆盖（v3.2.0 补救 P0 块 p0-config-ceiling）：
+    - 授权六键天花板 / final_review 地板 / assure 只升不降的合并表、
+      capped 清单形状与升序、只收紧的项目文件照常生效
+      （AuthorizationCeilingTests）；
+    - 非布尔 / 非法档位的用户级取值原样写入并如实报错，不被布尔
+      合并或项目文件掩盖（AuthorizationCeilingTests）；
+    - auto_approve_workflow 显式 null → ConfigError
+      （ExplicitNullAutoApproveTests）；
+    - trusted_workspaces 条目必须为非空绝对路径
+      （TrustedWorkspacesAbsolutePathsTests）；
+    - merge_options 未知键拒绝、配置文件超 1 MiB / 重复 JSON 键拒绝、
+      max_parallel_workers ≤ 64 与 max_workflow_runs ≤ 1000
+      （ConfigFileSafetyTests）。
 """
 
 import json
@@ -662,12 +676,13 @@ class MergeSourceTests(unittest.TestCase):
     def test_trusted_workspaces_only_from_user_file(self):
         with tempfile.TemporaryDirectory() as home, \
                 tempfile.TemporaryDirectory() as repo:
+            elsewhere = os.path.abspath("repo")
             _write_json(Path(home) / "config.json",
-                        {"trusted_workspaces": ["C:/repo"]})
+                        {"trusted_workspaces": [elsewhere]})
             loaded = config.load_config_with_sources(
                 repo, environ={"GLM_CONDUCTOR_HOME": home})
             self.assertEqual(loaded["config"]["trusted_workspaces"],
-                             ["C:/repo"])
+                             [elsewhere])
             self.assertEqual(loaded["sources"]["trusted_workspaces"],
                              "user")
 
@@ -685,6 +700,451 @@ class MergeSourceTests(unittest.TestCase):
             self.assertIn("trusted_workspaces", message)
             self.assertIn(path_str, message)
             self.assertIn("user config file", message)
+
+
+class AuthorizationCeilingTests(unittest.TestCase):
+    """授权六键天花板 / final_review 地板 / assure 只升不降（评审项 H6）。
+
+    覆盖（规格 p0-config-ceiling 的 Verification 表）：
+    - 授权六键八行合并表（键=git_push / allow_downloads / git_commit
+      轮换）：基线 = 用户级显式值（未设置即 DEFAULTS 值），项目文件
+      只能把键关掉，项目级 true 抬不过 false 基线——被忽略并记入
+      capped，来源记基线层；
+    - final_review 八行表：项目文件只能把键打开，false 压不过 true
+      基线（缺省 true，用户级未设置时项目文件关不掉）；
+    - assure 八行表：项目只能抬到 strict，压不过 strict 基线（记
+      capped）；两层同值时项目值站住（来源 project）；
+    - capped 形状：结果恰为 {"config", "sources", "capped"}，capped
+      升序；只收紧的项目文件照常生效且 capped 为空；load_config 扁平
+      侧镜像天花板的生效值。
+    """
+
+    CEILING_TABLE = [
+        # (用户级, 项目级, 生效值, 来源, capped)
+        (None, True, False, "default", True),    # 规格第 1 行
+        (False, True, False, "user", True),      # 规格第 2 行
+        (None, False, False, "project", False),  # 规格第 3 行
+        (True, None, True, "user", False),       # 规格第 4 行
+        (False, None, False, "user", False),
+        (True, False, False, "project", False),  # 项目把键关掉生效
+        (True, True, True, "project", False),    # 同值：项目值站住
+        (False, False, False, "project", False),  # 同值：项目值站住
+    ]
+
+    FLOOR_TABLE = [
+        # (用户级, 项目级, 生效值, 来源, capped)
+        (None, False, True, "default", True),    # 缺省 true 关不掉
+        (False, True, True, "project", False),   # 项目把键打开生效
+        (False, None, False, "user", False),
+        (True, None, True, "user", False),
+        (True, False, True, "user", True),       # 项目 false 被忽略
+        (None, True, True, "project", False),    # 缺省 true 上再打开
+        (True, True, True, "project", False),    # 同值：项目值站住
+        (False, False, False, "project", False),  # 同值：项目值站住
+    ]
+
+    ASSURE_TABLE = [
+        # (用户级, 项目级, 生效值, 来源, capped)
+        ("standard", "strict", "strict", "project", False),
+        ("strict", "standard", "strict", "user", True),
+        (None, "strict", "strict", "project", False),
+        (None, "standard", "standard", "project", False),
+        ("strict", None, "strict", "user", False),
+        ("standard", None, "standard", "user", False),
+        ("strict", "strict", "strict", "project", False),
+        (None, None, "standard", "default", False),
+    ]
+
+    def _merge(self, user_payload, project_payload):
+        """两层 payload 注入临时目录 → load_config_with_sources 结果。
+
+        None = 该层不写文件（区分「文件存在但没写该键」）。"""
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            if user_payload is not None:
+                _write_json(Path(home) / "config.json", user_payload)
+            if project_payload is not None:
+                _write_json(
+                    Path(repo) / ".glm-conductor" / "config.json",
+                    project_payload)
+            return config.load_config_with_sources(
+                repo, environ={"GLM_CONDUCTOR_HOME": home})
+
+    def _payload_for(self, table_key, value):
+        """按表键构造文件 payload：{"<table_key>": value}。"""
+        if table_key == "assure":
+            return {"assure": value}
+        return {table_key: value}
+
+    def test_ceiling_merge_table(self):
+        # 缺省 false 的授权键（git_push / allow_downloads /
+        # allow_hpc_submit / git_merge）逐行核对八行表
+        for table_key in ("git_push", "allow_downloads",
+                          "allow_hpc_submit", "git_merge"):
+            for index, (user_value, project_value, effective, source,
+                        is_capped) in enumerate(self.CEILING_TABLE):
+                with self.subTest(key=table_key, row=index):
+                    user_payload = (self._payload_for(table_key, user_value)
+                                    if user_value is not None else None)
+                    project_payload = (
+                        self._payload_for(table_key, project_value)
+                        if project_value is not None else None)
+                    loaded = self._merge(user_payload, project_payload)
+                    self.assertEqual(loaded["config"][table_key],
+                                     effective)
+                    self.assertEqual(loaded["sources"][table_key], source)
+                    self.assertEqual(
+                        table_key in loaded["capped"], is_capped,
+                        loaded["capped"])
+
+    def test_ceiling_keys_are_the_six_authorization_keys(self):
+        self.assertEqual(
+            config.USER_CEILING_BOOL_KEYS,
+            ("allow_real_execution", "allow_downloads",
+             "allow_hpc_submit", "git_commit", "git_push", "git_merge"))
+        self.assertEqual(config.USER_FLOOR_BOOL_KEYS, ("final_review",))
+        # 缺省 false 的键：项目 true 抬不过基线（capped）、项目 false
+        # 关掉生效；缺省 true 的键：项目 true 站住（不 capped）、项目
+        # false 关掉生效 —— 天花板语义对六键一体适用
+        for key in ("git_push", "allow_downloads", "allow_hpc_submit",
+                    "git_merge"):
+            loaded = self._merge(None, {key: True})
+            self.assertIs(loaded["config"][key], False)
+            self.assertIn(key, loaded["capped"])
+            loaded = self._merge(None, {key: False})
+            self.assertIs(loaded["config"][key], False)
+            self.assertNotIn(key, loaded["capped"])
+        for key in ("allow_real_execution", "git_commit"):
+            loaded = self._merge(None, {key: True})
+            self.assertIs(loaded["config"][key], True)
+            self.assertNotIn(key, loaded["capped"])
+            loaded = self._merge(None, {key: False})
+            self.assertIs(loaded["config"][key], False)
+            self.assertEqual(loaded["sources"][key], "project")
+
+    def test_ceiling_default_true_keys_never_widen(self):
+        # 缺省 true 的天花板键（allow_real_execution / git_commit）：
+        # 项目 true 是空操作（来源 project——项目值站住）、不 capped
+        for key in ("allow_real_execution", "git_commit"):
+            loaded = self._merge(None, {key: True})
+            self.assertIs(loaded["config"][key], True)
+            self.assertNotIn(key, loaded["capped"])
+            self.assertEqual(loaded["sources"][key], "project")
+
+    # final_review 地板八行表
+    def test_floor_merge_table(self):
+        for index, (user_value, project_value, effective, source,
+                    is_capped) in enumerate(self.FLOOR_TABLE):
+            with self.subTest(row=index):
+                user_payload = ({"final_review": user_value}
+                                if user_value is not None else None)
+                project_payload = ({"final_review": project_value}
+                                   if project_value is not None else None)
+                loaded = self._merge(user_payload, project_payload)
+                self.assertEqual(loaded["config"]["final_review"], effective)
+                self.assertEqual(loaded["sources"]["final_review"], source)
+                self.assertEqual("final_review" in loaded["capped"],
+                                 is_capped, loaded["capped"])
+
+    def test_floor_default_true_cannot_be_switched_off(self):
+        # 用户级未设置（缺省 true）：项目文件把终审关不掉
+        loaded = self._merge(None, {"final_review": False})
+        self.assertIs(loaded["config"]["final_review"], True)
+        self.assertIn("final_review", loaded["capped"])
+
+    def test_assure_merge_table(self):
+        for index, (user_value, project_value, effective, source,
+                    is_capped) in enumerate(self.ASSURE_TABLE):
+            with self.subTest(row=index):
+                user_payload = ({"assure": user_value}
+                                if user_value is not None else None)
+                project_payload = ({"assure": project_value}
+                                   if project_value is not None else None)
+                loaded = self._merge(user_payload, project_payload)
+                self.assertEqual(loaded["config"]["assure"], effective)
+                self.assertEqual(loaded["sources"]["assure"], source)
+                self.assertEqual("assure" in loaded["capped"], is_capped,
+                                 loaded["capped"])
+
+    def test_assure_project_invalid_value_still_raises(self):
+        # 任一层写了非法 assure 档位 → 照写原始值、validate 如实报错
+        # （与旧口径一致：错误点名 assure）
+        with self.assertRaises(config.ConfigError) as ctx:
+            self._merge(None, {"assure": "loose"})
+        self.assertIn("assure", str(ctx.exception))
+        with self.assertRaises(config.ConfigError) as ctx:
+            self._merge({"assure": "loose"}, None)
+        self.assertIn("assure", str(ctx.exception))
+
+    def test_project_non_bool_authorization_value_still_raises(self):
+        # 项目文件写了非布尔取值 → 照写原始值、validate 如实报错
+        # （与旧口径一致，绝不静默吞掉非法形状）
+        with self.assertRaises(config.ConfigError) as ctx:
+            self._merge(None, {"git_push": 5})
+        self.assertIn("git_push must be a boolean", str(ctx.exception))
+        with self.assertRaises(config.ConfigError) as ctx:
+            self._merge(None, {"final_review": "yes"})
+        self.assertIn("final_review must be a boolean", str(ctx.exception))
+
+    def test_malformed_user_bool_value_raises_with_and_without_project(self):
+        # 用户级非布尔取值原样写入、validate 如实报错——项目文件的
+        # 取值不参与合并（p0-config-ceiling 的掩盖缺口：布尔运算不得
+        # 把 "no" / 1 / 0 / null / [] 与项目值合并成合法布尔）
+        malformed = ("no", 1, 0, None, [])
+        for key in (config.USER_CEILING_BOOL_KEYS
+                    + config.USER_FLOOR_BOOL_KEYS):
+            for user_value in malformed:
+                for project_payload in (None,
+                                        {key: True},
+                                        {key: False}):
+                    with self.subTest(key=key, user=user_value,
+                                      project=project_payload):
+                        with self.assertRaises(config.ConfigError) as ctx:
+                            self._merge({key: user_value}, project_payload)
+                        self.assertIn(key, str(ctx.exception))
+
+    def test_valid_user_false_and_project_true_still_capped(self):
+        # 布尔用户级取值照旧走天花板合并：false 基线 + 项目 true →
+        # 生效 false、capped == ["git_push"]（p0-config-ceiling 口径
+        # 不变，非布尔分支不改变布尔取值的结果）
+        loaded = self._merge({"git_push": False}, {"git_push": True})
+        self.assertIs(loaded["config"]["git_push"], False)
+        self.assertEqual(loaded["sources"]["git_push"], "user")
+        self.assertEqual(loaded["capped"], ["git_push"])
+
+    def test_invalid_user_assure_level_not_masked_by_project(self):
+        # 用户级非法 assure 档位：照写基线值、validate 如实报错——
+        # 项目 strict 不得把非法用户档位掩盖掉（今天项目值会顶替写
+        # 入、错误消失）
+        with self.assertRaises(config.ConfigError) as ctx:
+            self._merge({"assure": "tight"}, {"assure": "strict"})
+        self.assertIn("assure", str(ctx.exception))
+
+    def test_valid_strict_user_and_standard_project_still_capped(self):
+        # 合法用户级 strict + 项目 standard → strict 站住（来源 user）、
+        # 记 capped（p0-config-ceiling 口径不变）
+        loaded = self._merge({"assure": "strict"}, {"assure": "standard"})
+        self.assertEqual(loaded["config"]["assure"], "strict")
+        self.assertEqual(loaded["sources"]["assure"], "user")
+        self.assertEqual(loaded["capped"], ["assure"])
+
+    def test_result_has_capped_key_and_shape(self):
+        # 结果恰为 {"config", "sources", "capped"}；capped 常见情形为空
+        loaded = self._merge(None, None)
+        self.assertEqual(sorted(loaded), ["capped", "config", "sources"])
+        self.assertEqual(loaded["capped"], [])
+        # 多键 capped 升序
+        loaded = self._merge({"assure": "strict"},
+                             {"git_push": True, "git_merge": True,
+                              "final_review": False, "assure": "standard"})
+        self.assertEqual(
+            loaded["capped"],
+            ["assure", "final_review", "git_merge", "git_push"])
+
+    def test_tightening_project_file_still_honored_and_not_capped(self):
+        # 只收紧的项目文件照常生效（与旧口径一致）、capped 为空
+        loaded = self._merge(
+            {"git_commit": True, "final_review": False, "assure": "standard"},
+            {"git_commit": False, "final_review": True, "assure": "strict",
+             "allow_downloads": False})
+        self.assertIs(loaded["config"]["git_commit"], False)
+        self.assertIs(loaded["config"]["final_review"], True)
+        self.assertEqual(loaded["config"]["assure"], "strict")
+        self.assertIs(loaded["config"]["allow_downloads"], False)
+        self.assertEqual(loaded["capped"], [])
+        self.assertEqual(loaded["sources"]["git_commit"], "project")
+        self.assertEqual(loaded["sources"]["final_review"], "project")
+        self.assertEqual(loaded["sources"]["assure"], "project")
+
+    def test_load_config_flat_side_mirrors_ceiling(self):
+        # load_config 扁平侧镜像天花板：项目 true 抬不过 false 基线
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(repo) / ".glm-conductor" / "config.json",
+                        {"git_push": True})
+            loaded = config.load_config(
+                repo, environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertIs(loaded["git_push"], False)
+
+    def test_ordinary_keys_unaffected_by_ceiling_constants(self):
+        # 普通键不受天花板常量影响：两层覆盖照旧、来源取最后写入层
+        loaded = self._merge({"max_resumes": 4}, {"max_resumes": 2})
+        self.assertEqual(loaded["config"]["max_resumes"], 2)
+        self.assertEqual(loaded["sources"]["max_resumes"], "project")
+
+
+class ExplicitNullAutoApproveTests(unittest.TestCase):
+    """L1：auto_approve_workflow 的显式 null 一律 ConfigError（评审项
+    L1——今日 None 被当作「未设置」；conductor config set 从不写 null，
+    见 tests/test_cli.py 的 TestConfig）。"""
+
+    def test_null_in_user_file_raises(self):
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(home) / "config.json",
+                        {"auto_approve_workflow": None})
+            with self.assertRaises(config.ConfigError) as ctx:
+                config.load_config_with_sources(
+                    repo, environ={"GLM_CONDUCTOR_HOME": home})
+            message = str(ctx.exception)
+            self.assertIn("auto_approve_workflow", message)
+            self.assertIn(str(Path(home) / "config.json"), message)
+            self.assertIn("None", message)
+
+    def test_null_in_project_file_raises(self):
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(repo) / ".glm-conductor" / "config.json",
+                        {"auto_approve_workflow": None})
+            path_str = str(
+                Path(repo) / ".glm-conductor" / "config.json")
+            with self.assertRaises(config.ConfigError) as ctx:
+                config.load_config_with_sources(
+                    repo, environ={"GLM_CONDUCTOR_HOME": home})
+            message = str(ctx.exception)
+            self.assertIn("auto_approve_workflow", message)
+            self.assertIn(path_str, message)
+            self.assertIn("None", message)
+
+
+class TrustedWorkspacesAbsolutePathsTests(unittest.TestCase):
+    """L2：trusted_workspaces 条目必须是非空、无 NUL、非纯空白的绝对
+    路径（评审项 L2）；错误文本点名索引与「non-empty absolute path」。"""
+
+    def test_bad_items_rejected_with_absolute_path_error(self):
+        for bad in ("", "   ", "a\x00b", "relative/path"):
+            errors = config.validate_config(
+                dict(config.DEFAULTS, trusted_workspaces=[bad]))
+            self.assertTrue(
+                any(item.startswith("trusted_workspaces[0]")
+                    and "must be a non-empty absolute path" in item
+                    for item in errors),
+                (repr(bad), errors))
+
+    def test_good_items_absolute_only(self):
+        # 绝对路径的合法形态随平台："/repo" 在两边都是绝对路径；带盘符的
+        # "C:/repo" 只有 Windows 的 ntpath.isabs 认
+        native = os.path.abspath("repo")
+        good = ([], ["/repo"], [native], ["/repo", native])
+        if os.name == "nt":
+            good = good + (["C:/repo"], ["/repo", "C:/repo"])
+        for entries in good:
+            with self.subTest(trusted_workspaces=entries):
+                self.assertEqual(config.validate_config(
+                    dict(config.DEFAULTS, trusted_workspaces=entries)), [])
+
+    def test_load_level_relative_entry_raises(self):
+        # 载入层同样拒绝：用户级文件写了相对路径条目 → ConfigError
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_json(Path(home) / "config.json",
+                        {"trusted_workspaces": ["relative/path"]})
+            with self.assertRaises(config.ConfigError) as ctx:
+                config.load_config_with_sources(
+                    repo, environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertIn("trusted_workspaces", str(ctx.exception))
+
+
+class ConfigFileSafetyTests(unittest.TestCase):
+    """L2：merge_options 拒绝未知键；配置文件超 1 MiB 或含重复 JSON
+    键 → ConfigError；max_parallel_workers ≤ 64、max_workflow_runs
+    ≤ 1000。"""
+
+    def test_merge_options_unknown_key_rejected(self):
+        with self.assertRaises(config.ConfigError) as ctx:
+            config.merge_options(dict(config.DEFAULTS), {"nope": 1})
+        message = str(ctx.exception)
+        self.assertIn("unknown config key(s) in overrides: nope", message)
+        self.assertIn("worker_model", message)  # 合法键清单在列
+        # 值为 None 的未知键同样拒绝（键本身不合法，与取值无关）
+        with self.assertRaises(config.ConfigError):
+            config.merge_options(dict(config.DEFAULTS), {"nope": None})
+
+    def test_merge_options_all_known_keys_accepted(self):
+        # start 传的全部覆盖键都在 DEFAULTS 内（接口回归：不误伤；
+        # strict 与 final_review=False 的交叉约束不在此测）
+        merged = config.merge_options(
+            dict(config.DEFAULTS),
+            {"assure": "strict", "worker_model": "provider/model",
+             "max_resumes": 4, "auto_resume": False})
+        self.assertEqual(merged["assure"], "strict")
+        self.assertIs(merged["auto_resume"], False)
+        # final_review 覆盖单独核（与 assure 交叉约束解耦）
+        merged = config.merge_options(
+            dict(config.DEFAULTS), {"final_review": False})
+        self.assertIs(merged["final_review"], False)
+
+    def test_duplicate_key_raises_naming_key_and_file(self):
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            for path in (Path(home) / "config.json",
+                         Path(repo) / ".glm-conductor" / "config.json"):
+                _write_text(path,
+                            '{"max_resumes": 1, "max_resumes": 2}')
+                path_str = str(path)
+                with self.assertRaises(config.ConfigError) as ctx:
+                    config.load_config_with_sources(
+                        repo, environ={"GLM_CONDUCTOR_HOME": home})
+                message = str(ctx.exception)
+                self.assertIn("max_resumes", message)
+                self.assertIn(path_str, message)
+                self.assertIn("duplicate", message)
+                path.unlink()
+
+    def test_duplicate_key_in_nested_object_raises(self):
+        # 嵌套层（peak_windows 的窗口对象）重复键同样拒绝
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            _write_text(
+                Path(repo) / ".glm-conductor" / "config.json",
+                '{"peak_days": [1], "peak_windows":'
+                ' [{"00": "a", "00": "b", "11": "c"}]}')
+            with self.assertRaises(config.ConfigError) as ctx:
+                config.load_config_with_sources(
+                    repo, environ={"GLM_CONDUCTOR_HOME": home})
+            self.assertIn("duplicate", str(ctx.exception))
+
+    def test_oversize_file_raises_naming_size(self):
+        # > 1 MiB 的项目配置文件 → ConfigError（尺寸检查先于解析，
+        # 内容不必是合法 JSON）
+        with tempfile.TemporaryDirectory() as home, \
+                tempfile.TemporaryDirectory() as repo:
+            path = Path(repo) / ".glm-conductor" / "config.json"
+            _write_text(path,
+                        '{"max_resumes": 3, "pad": "' + "a" * (1024 * 1024)
+                        + '"}')
+            with self.assertRaises(config.ConfigError) as ctx:
+                config.load_config_with_sources(
+                    repo, environ={"GLM_CONDUCTOR_HOME": home})
+            message = str(ctx.exception)
+            self.assertIn(str(path), message)
+            self.assertIn("1048576", message)  # 1 MiB 限额在列
+
+    def test_budget_keys_upper_bounds(self):
+        # 64 / 1000 合法，65 / 1001 报上限错误（None / < 1 的旧口径不变）
+        self.assertEqual(config.validate_config(
+            dict(config.DEFAULTS, max_parallel_workers=64)), [])
+        self.assertEqual(config.validate_config(
+            dict(config.DEFAULTS, max_workflow_runs=1000)), [])
+        for key, cap in (("max_parallel_workers", 64),
+                         ("max_workflow_runs", 1000)):
+            errors = config.validate_config(
+                dict(config.DEFAULTS, **{key: cap + 1}))
+            self.assertEqual(errors,
+                             ["%s must be at most %d" % (key, cap)])
+
+    def test_budget_keys_upper_bounds_at_load_level(self):
+        # 载入层同样拒绝：项目文件写了 65 / 1001 → ConfigError
+        for key, cap in (("max_parallel_workers", 64),
+                         ("max_workflow_runs", 1000)):
+            with tempfile.TemporaryDirectory() as home, \
+                    tempfile.TemporaryDirectory() as repo:
+                _write_json(Path(repo) / ".glm-conductor" / "config.json",
+                            {key: cap + 1})
+                with self.assertRaises(config.ConfigError) as ctx:
+                    config.load_config_with_sources(
+                        repo, environ={"GLM_CONDUCTOR_HOME": home})
+                self.assertIn(key, str(ctx.exception))
 
 
 class SplitWorkerModelTests(unittest.TestCase):

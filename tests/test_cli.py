@@ -15,6 +15,15 @@ tests/support_v32.py 的共享装置（临时 git 仓库、能过 validate_state
 推迟后的后台睡眠另有三十小时绝对上限——跳峰用例据此构造。
 
 仅 Python 3.7 标准库。
+
+v3.2.0 补救（p0-config-ceiling）覆盖：doctor 对 capped 非空记 warn
+并点名被忽略的键（TestDoctor）；start 的显式参数仍是最后一层
+（test_start_overrides_beat_project_ceiling）；config set 拒绝
+auto_approve_workflow 的 null（TestConfig）。
+
+v3.2.0 补救（p0-hooks-hardening，M10）覆盖：doctor 在
+auto_approve_workflow 为 path / all（不查账本与信任清单的宽档）时
+记 warn 并点名档位，conductor / off 保持 ok（TestDoctor）。
 """
 
 import io
@@ -287,6 +296,16 @@ class TestStart(CliCase):
         loaded = state.load_state(self.repo, "t-1")
         self.assertEqual(loaded["policy"]["sources"]["assure"], "task")
 
+    def test_start_overrides_beat_project_ceiling(self):
+        # start 的显式参数是最后一层：不受项目文件天花板 / 地板限制
+        # ——项目文件把 final_review 抬到 true，--no-review 仍能关掉
+        self.write_json(Path(".glm-conductor") / "config.json",
+                        {"final_review": True})
+        result = config.load_config_with_sources(self.repo)
+        policy = cli.effective_policy(result, {"final_review": False})
+        self.assertIs(policy["final_review"], False)
+        self.assertEqual(policy["sources"]["final_review"], "task")
+
     def test_start_roles_model_override(self):
         # --model 只覆盖 worker（主会话提交工作流时显式传 subagent_model）；
         # scout 生效定义来自插件 frontmatter（conductor-scout.md 钉了
@@ -499,10 +518,14 @@ class TestStart(CliCase):
         self.assertIn("workspace trusted", p["task_card"])
 
     def test_start_high_risk_authorizations_listed(self):
-        # 高风险授权开启时逐项列出（git_push + allow_downloads）
+        # 高风险授权开启时逐项列出（git_push + allow_downloads）；
+        # v3.2.0 补救（p0-config-ceiling）后授权六键以用户级为天花板，
+        # 开启必须写在用户级文件——项目文件写 true 被忽略并记 capped
+        # （tests/test_config.py 的 AuthorizationCeilingTests）
         blocks = self.blocks_file()
-        self.write_json(Path(".glm-conductor") / "config.json",
-                        {"git_push": True, "allow_downloads": True})
+        with open(os.path.join(self.home, "config.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump({"git_push": True, "allow_downloads": True}, handle)
         code, p = self.run_cli(
             "start", "t-auth", "goal", "--blocks", blocks,
             "--repo", self.repo)
@@ -3368,6 +3391,16 @@ class TestConfig(CliCase):
         self.assertFalse(os.path.isfile(
             os.path.join(self.repo, ".glm-conductor", "config.json")))
 
+    def test_config_set_auto_approve_null_rejected(self):
+        # L1 前置核对：conductor config set 从不写 null —— null 经
+        # validate_config 被拒（退出码 2）、零写盘
+        code, p = self.run_cli("config", "set", "auto_approve_workflow",
+                               "null", "--repo", self.repo)
+        self.assertEqual(code, 2)
+        self.assertIn("auto_approve_workflow", p["error"])
+        self.assertFalse(os.path.isfile(
+            os.path.join(self.repo, ".glm-conductor", "config.json")))
+
     def test_config_set_file_format(self):
         code, _p = self.run_cli("config", "set", "max_resumes", "2",
                                 "--repo", self.repo)
@@ -3487,16 +3520,16 @@ class TestConfig(CliCase):
             self.assertEqual(code, 2, p)
             self.assertIn("trust", p["error"])
         # 清单已有别的条目 → on 保留既有条目；off 只删本工作区条目
+        elsewhere = os.path.abspath(os.path.join("elsewhere", "repo"))
         with open(os.path.join(home, "config.json"), "w",
                   encoding="utf-8") as handle:
-            json.dump({"trusted_workspaces": ["C:/elsewhere/repo"]},
-                      handle)
+            json.dump({"trusted_workspaces": [elsewhere]}, handle)
         code, p = self.run_cli("config", "trust", "on", "--repo",
                                self.repo)
         self.assertEqual(code, 0, p)
         self.assertIs(p["already"], False)
         self.assertEqual(p["trusted_workspaces"],
-                         ["C:/elsewhere/repo",
+                         [elsewhere,
                           config.canonical_workspace(self.repo)])
         # 项目级配置文件不被创建
         self.assertFalse(os.path.isfile(
@@ -3505,7 +3538,7 @@ class TestConfig(CliCase):
                                self.repo)
         self.assertEqual(code, 0, p)
         self.assertEqual(p["removed"], 1)
-        self.assertEqual(p["trusted_workspaces"], ["C:/elsewhere/repo"])
+        self.assertEqual(p["trusted_workspaces"], [elsewhere])
 
     def test_config_set_peak_keys(self):
         code, p = self.run_cli("config", "set", "skip_peak_hours",
@@ -3554,6 +3587,87 @@ class TestDoctor(CliCase):
             " 0 needs migration")
         self.assertEqual(p["quota"], FIXED_WINDOW)
         self.assertEqual(p["agent_overrides"], [])
+
+    def test_doctor_config_capped_warn_names_keys(self):
+        # 项目文件要求 git_push: true（用户级未设置）→ config 检查记
+        # warn 并点名 git_push；warn 不是 fail（顶层 ok 不变），
+        # auto_approve 检查不受影响
+        self.write_json(Path(".glm-conductor") / "config.json",
+                        {"git_push": True})
+        code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertTrue(p["ok"])
+        config_check = [c for c in p["checks"] if c["name"] == "config"][0]
+        self.assertEqual(config_check["status"], "warn")
+        self.assertIn("git_push", config_check["detail"])
+        self.assertIn("the user level is the ceiling",
+                      config_check["detail"])
+        auto_check = [c for c in p["checks"]
+                      if c["name"] == "auto_approve"][0]
+        self.assertEqual(auto_check["status"], "ok")
+        self.assertEqual(auto_check["detail"], "conductor")
+
+    def test_doctor_auto_approve_path_tier_warns(self):
+        # M10：用户级 auto_approve_workflow = "path"（不查账本与信任清
+        # 单的宽档）→ auto_approve 检查记 warn 并点名档位；warn 不是
+        # fail（顶层 ok 不变），检查清单（名称与顺序）一字不动
+        with open(os.path.join(self.home, "config.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump({"auto_approve_workflow": "path"}, handle)
+        code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertTrue(p["ok"])
+        auto_check = [c for c in p["checks"]
+                      if c["name"] == "auto_approve"][0]
+        self.assertEqual(auto_check["status"], "warn")
+        self.assertEqual(
+            auto_check["detail"],
+            "path approves any script file inside the repository"
+            " without consulting the ledger or the user's trust list")
+        names = [c["name"] for c in p["checks"]]
+        self.assertEqual(names, ["python", "plugin_root",
+                                 "hooks_manifest", "config", "auto_approve",
+                                 "ledger", "writer_guard", "quota",
+                                 "timer_probe", "agent_overrides", "roles"])
+
+    def test_doctor_auto_approve_all_tier_warns(self):
+        # M10：用户级 all → 同口径 warn，detail 点名档位
+        with open(os.path.join(self.home, "config.json"), "w",
+                  encoding="utf-8") as handle:
+            json.dump({"auto_approve_workflow": "all"}, handle)
+        code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        self.assertTrue(p["ok"])
+        auto_check = [c for c in p["checks"]
+                      if c["name"] == "auto_approve"][0]
+        self.assertEqual(auto_check["status"], "warn")
+        self.assertEqual(
+            auto_check["detail"],
+            "all approves every submission without consulting the"
+            " ledger or the user's trust list")
+
+    def test_doctor_auto_approve_conductor_and_off_still_ok(self):
+        # conductor / off 不是宽档 → auto_approve 检查保持今天的 ok
+        for mode in ("conductor", "off"):
+            with open(os.path.join(self.home, "config.json"), "w",
+                      encoding="utf-8") as handle:
+                json.dump({"auto_approve_workflow": mode}, handle)
+            code, p = self.run_cli("doctor", "--repo", self.repo)
+            self.assertEqual(code, 0)
+            self.assertTrue(p["ok"])
+            auto_check = [c for c in p["checks"]
+                          if c["name"] == "auto_approve"][0]
+            self.assertEqual(auto_check["status"], "ok")
+            self.assertEqual(auto_check["detail"], mode)
+
+    def test_doctor_config_ok_detail_without_project_file(self):
+        # 无项目文件（capped 为空）→ config 检查保持今天的 ok 与 detail
+        code, p = self.run_cli("doctor", "--repo", self.repo)
+        self.assertEqual(code, 0)
+        config_check = [c for c in p["checks"] if c["name"] == "config"][0]
+        self.assertEqual(config_check["status"], "ok")
+        self.assertEqual(config_check["detail"],
+                         "merged config loaded (user + project layers)")
 
     def test_doctor_ledger_migration_hint(self):
         # needs_migration 非 0 → ledger 检查 warn 并点名目录（≤5 个）

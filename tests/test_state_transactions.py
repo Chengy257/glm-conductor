@@ -17,6 +17,9 @@
       目录内容任务标识错位三种盘面 × save_state / update_task_state
       （含 allow_missing=True——缺失放行不等于损坏放行）全部 ValueError
       且 state.json 逐字节不被触碰；
+    - after_commit 提交后钩子：锁内运行（第二把锁忙等失败）且收到已
+      提交状态（盘上已是该状态）；钩子抛错原样上抛、已提交状态保留
+      、锁已释放；after_commit=None 与缺省行为不变；
     - 锁内盘上是旧账本（pre-3.2）：mutate 不被应用、写入口抛
       ValueError(TASK_NEEDS_MIGRATION)、文件字节不变；
     - 同态重放幂等：终态同态重放零重复落盘、active→active 重放、
@@ -39,6 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-co
 from runtime import messages, state  # noqa: E402
 from runtime.durable_io import (  # noqa: E402
     LOCK_SUFFIX,
+    LockBusyError,
     atomic_write_json,
     exclusive_lock,
 )
@@ -517,7 +521,91 @@ class TestLegacyLedgerInTransaction(TransactionCase):
         self.assertEqual(self.state_bytes(tid), before)
 
 
-# —— 5. 同态重放幂等 ——
+# —— 5. after_commit 提交后钩子 ——
+
+class TestAfterCommitHook(TransactionCase):
+
+    def test_hook_runs_under_lock_on_committed_state(self):
+        """after_commit 在锁内运行且收到已提交状态：钩子里重读盘上
+        state 已是 mutate 之后的形态；第二把 <state.json>.lock（极短
+        忙等）在钩子里取到即锁已不在手上——必须 LockBusyError；调用
+        返回后同一把锁可正常取得（锁已释放）。"""
+        tid = "txn-hook"
+        self.make_task(tid)
+        seen = {}
+
+        def _mutate(current):
+            current["fix_rounds"] = 2
+            return current
+
+        def hook(new_state):
+            seen["state"] = new_state
+            seen["fix_rounds"] = new_state.get("fix_rounds")
+            seen["disk"] = state.load_state(self.repo, tid).get(
+                "fix_rounds")
+            try:
+                with exclusive_lock(self.lock_path(tid),
+                                    timeout_seconds=0.05):
+                    seen["lock_free"] = True
+            except LockBusyError as exc:
+                seen["lock_busy"] = str(exc)
+
+        result = state.update_task_state(self.repo, tid, _mutate,
+                                         after_commit=hook)
+        self.assertIs(seen["state"], result)
+        self.assertEqual(seen["fix_rounds"], 2)
+        # 钩子运行时盘上已是已提交状态
+        self.assertEqual(seen["disk"], 2)
+        # 钩子运行时状态锁仍被持有（第二把锁忙等失败）
+        self.assertIn("lock_busy", seen)
+        self.assertNotIn("lock_free", seen)
+        # 调用返回后锁已释放（同一把锁可正常取得）
+        with exclusive_lock(self.lock_path(tid), timeout_seconds=0.05):
+            pass
+
+    def test_hook_exception_propagates_state_committed_lock_released(self):
+        """钩子抛错：异常原样上抛；已提交状态保留在盘上；锁已释放
+        （随后的 update_task_state 成功）。"""
+        tid = "txn-hook-error"
+        self.make_task(tid)
+
+        def _mutate(current):
+            current["fix_rounds"] = 3
+            return current
+
+        def hook(_new_state):
+            raise RuntimeError("hook exploded")
+
+        with self.assertRaises(RuntimeError):
+            state.update_task_state(self.repo, tid, _mutate,
+                                    after_commit=hook)
+        final = state.load_state(self.repo, tid)
+        self.assertEqual(final["fix_rounds"], 3)
+        # 锁已释放：随后的状态事务成功
+        state.update_task_state(self.repo, tid, lambda cur: cur)
+        self.assertEqual(
+            state.load_state(self.repo, tid)["fix_rounds"], 3)
+
+    def test_after_commit_none_and_omitted_unchanged(self):
+        """after_commit=None 与缺省：行为与旧版完全一致（提交成功、
+        返回新状态、无钩子调用）。"""
+        tid = "txn-hook-none"
+        self.make_task(tid)
+        calls = []
+
+        def hook(_new_state):
+            calls.append(1)
+
+        result = state.update_task_state(self.repo, tid,
+                                         lambda cur: cur)
+        self.assertEqual(result["task_id"], tid)
+        result = state.update_task_state(self.repo, tid, lambda cur: cur,
+                                         after_commit=None)
+        self.assertEqual(result["task_id"], tid)
+        self.assertEqual(calls, [])
+
+
+# —— 6. 同态重放幂等 ——
 
 class TestSameStateReplay(TransactionCase):
 

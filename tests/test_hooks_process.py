@@ -47,12 +47,18 @@ GLM_CONDUCTOR_HOME 指向临时 home，项目配置写入临时仓库的
     - off：path 型 → stdout 空（弃权 disabled）；
     - 缺省 conductor 档：未信任仓库 → workspace_untrusted；已信任 +
       正门预约批次的脚本绝对路径 → allow（message 与观测行点名 task 与
-      batch）；仅登记未预约 → script_not_reserved；相对路径 →
-      relative_path；
+      batch）；脚本在 compile 后被改一字节 → script_digest_mismatch 弃
+      权（H5：登记摘要 vs 盘上字节，同路径不同内容不放行）；仅登记未
+      预约 → script_not_reserved；相对路径 → relative_path；
     - 配置文件内容为 "{ not json" → stdout 空，stderr 提示配置无法读取
       （config_unreadable）；
     - 配置取值非法（"Off" 大小写不匹配 / true 布尔不是模式）→ stdout
       空，stderr 报 config_unreadable。
+
+session_start.py 覆盖（M14 fail-open 外壳，真实进程）：runtime 导入
+期崩溃（非 ASCII 异常消息，含 cp936 编不出的片假名）+
+PYTHONIOENCODING=cp936 → exit 0、stdout 空、stderr 一行
+ENFORCEMENT DEGRADED 且消息按 UTF-8 原样可读（无 \\u 转义）。
 
 所有情形退出码都是 0。全部离线：git fixture 在 tempfile 内（仅
 git init，unborn 基线，绝不提交、绝不触碰仓库内真实账本），零网络
@@ -83,6 +89,7 @@ sys.path.insert(0, str(PLUGIN_ROOT / "hooks"))
 
 # 被测钩子脚本（真实进程入口，绝不在进程内 import 调用）
 STOP_GATE = PLUGIN_ROOT / "hooks" / "stop_gate.py"
+SESSION_START = PLUGIN_ROOT / "hooks" / "session_start.py"
 PERMISSION_HOOK = PLUGIN_ROOT / "hooks" / "permission_request_workflow.py"
 
 from runtime import (  # noqa: E402
@@ -717,7 +724,8 @@ class PermissionHookProcessCase(support.GitRepoCase):
     def test_conductor_reserved_script_allows(self):
         """已信任 + 正门预约批次的脚本绝对路径 → allow；stdout decision-
         only、message 含 task 与 batch，观测行附 task=/batch=；账本事实
-        为正门登记的 reservation == "reserved" 批次。"""
+        为正门登记的 reservation == "reserved" 批次（H5：compile 落盘的
+        占位脚本字节哈希已随批次登记，文件未被触碰 → 同路径同内容命中）。"""
         self.trust_repo()
         number, script = self.reserve_batch()
         proc = self.run_hook(self.event_path(script))
@@ -727,6 +735,18 @@ class PermissionHookProcessCase(support.GitRepoCase):
         self.assertIn(" task=%s batch=%s" % (self.tid, number), proc.stderr)
         st = self.load(self.tid)
         self.assertEqual(st["batches"][-1]["reservation"], "reserved")
+
+    def test_conductor_script_modified_abstains_script_digest_mismatch(self):
+        """已信任 + 正门预约批次的脚本在 compile 之后被追加一个字节 →
+        弃权 script_digest_mismatch（H5：登记 script_sha256 vs 盘上字节
+        SHA-256 逐字节对账；被改写的脚本不再自动放行，宿主确认卡照常弹
+        出）。"""
+        self.trust_repo()
+        number, script = self.reserve_batch()
+        with open(script, "ab") as fh:
+            fh.write(b";")
+        proc = self.run_hook(self.event_path(script))
+        self.assert_abstain(proc, "script_digest_mismatch")
 
     def test_conductor_registered_without_reservation_abstains(self):
         """已信任但批次仅登记未预约（reservation == "none"）→ 弃权
@@ -745,6 +765,54 @@ class PermissionHookProcessCase(support.GitRepoCase):
         proc = self.run_hook(self.event_path(
             os.path.join("gen", "compiled.mjs")))
         self.assert_abstain(proc, "relative_path")
+
+
+class SessionStartFailOpenCase(unittest.TestCase):
+    """session_start.py 的 fail-open 外壳（M14，真实进程）。
+
+    __main__ 的兜底经 warn_stderr 写 UTF-8 字节（sys.stderr.buffer）：
+    cp936 区域编码的文本流下，非 ASCII（cp936 编不出的片假名）异常消
+    息不再被编码成 \\uXXXX 转义或把外壳本身打破——exit 0、stdout 空、
+    stderr 一行 ENFORCEMENT DEGRADED 且消息原样可读。
+    """
+
+    def test_non_ascii_crash_reports_utf8_degraded_line(self):
+        # 最小插件树：hooks/session_start.py 原样复制，runtime/__init__.py
+        # 导入期 raise RuntimeError（非 ASCII 消息，含 cp936 编不出的
+        # 片假名）；PYTHONIOENCODING=cp936 + 剔除 PYTHONUTF8 复现区域
+        # 编码环境
+        tree = tempfile.mkdtemp(prefix="glm-ss-failopen-tree-")
+        self.addCleanup(shutil.rmtree, tree, True)
+        hooks_dir = os.path.join(tree, "hooks")
+        os.makedirs(hooks_dir)
+        shutil.copyfile(str(SESSION_START),
+                        os.path.join(hooks_dir, "session_start.py"))
+        runtime_dir = os.path.join(tree, "runtime")
+        os.makedirs(runtime_dir)
+        with open(os.path.join(runtime_dir, "__init__.py"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("raise RuntimeError("
+                     "'恢复面不可用：プロジェクト路径')")
+        ledger = tempfile.mkdtemp(prefix="glm-ss-failopen-repo-")
+        self.addCleanup(shutil.rmtree, ledger, True)
+        env = {key: value for key, value in os.environ.items()
+               if key not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+        env["PYTHONIOENCODING"] = "cp936"
+        env["ZCODE_PROJECT_DIR"] = ledger
+        env["GLM_CONDUCTOR_HOME"] = tempfile.mkdtemp(
+            prefix="glm-ss-failopen-home-")
+        self.addCleanup(shutil.rmtree, env["GLM_CONDUCTOR_HOME"], True)
+        proc = subprocess.run(
+            [sys.executable, os.path.join(hooks_dir, "session_start.py")],
+            input=b"", capture_output=True, timeout=10, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, b"")
+        stderr_text = proc.stderr.decode("utf-8", "replace")
+        self.assertTrue(stderr_text.startswith(
+            "ENFORCEMENT DEGRADED: session_start failed:"), stderr_text)
+        self.assertIn("恢复面不可用", stderr_text)
+        self.assertIn("プロジェクト路径", stderr_text)
+        self.assertNotIn("\\u", stderr_text)
 
 
 if __name__ == "__main__":

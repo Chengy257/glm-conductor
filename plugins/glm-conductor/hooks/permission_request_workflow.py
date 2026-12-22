@@ -40,34 +40,47 @@
          不解析 junction / 目录符号链接，盲区）→ path_unresolved_link
          （多弹卡，不放行）；否则放行；
      10. mode == "conductor"：
+           - 相对路径 → relative_path（本档只认绝对路径；canonical 归一
+             不为它计算——L6：先过门、后归一）；
+           - real = realpath 归一后的提交路径；
            - config.is_trusted(cfg, root) 为假 → workspace_untrusted
              （宿主确认卡照常弹出）；
-           - 相对路径 → relative_path（本档只认绝对路径）；
-           - real = realpath 归一后的提交路径；
            - 函数内 from runtime import state，state.discover_tasks(root)
              后逐个读取 active 桶任务（status 为 active / waiting_user；
              status == waiting_user 的任务整个跳过——暂停或停泊的任务不
-             派发，残留预约脚本同样不放行）：任一批次 reservation ==
-             "reserved"、run 不在途（没有 run，或 run.state 已终结——
+             派发，残留预约脚本同样不放行）；每个任务 load_state 重读后
+             再核 status 仍为 active，否则整个跳过（M9：发现快照与扫描
+             读之间任务可能已暂停 / 收尾；读不到（None）或不是对象的
+             任务同样整个跳过）；
+             任一批次 reservation == "reserved"、run 不在途（没有 run，或 run.state 已终结——
              run 绑定后预约不释放，在途批次的脚本再提交会被自动放行，
-             宿主上会两份 Worker 并发写同一批文件）且 realpath(script)
-             与 real 相同 → 命中；多个命中取批次号最小的（并列取任务
-             目录名字典序）；
+             宿主上会两份 Worker 并发写同一批文件）、realpath(script)
+             与 real 相同且脚本字节 SHA-256 等于批次登记的 script_sha256
+             （同真实路径且同内容——H5：compile 与提交之间被改写的脚
+             本不再放行）→ 命中；多个命中取批次号最小的（并列取任务
+             目录名字典序）；每个任务的 load_state 与每份脚本摘要计算
+             前都查共享单调截止期，耗尽即停止扫描（M11，见「钩子预算」）；
            - 命中即放行（确凿证据——即使别的任务文件损坏也放行）；
-           - 无命中且 corrupt 桶非空或读取 active 任务状态时出任何异常 →
-             ledger_unreadable（不能排除，不猜）；
+             扫描中止且无命中 → budget_exhausted；
+           - 无命中且 corrupt 桶非空或读取任务状态时出任何异常 →
+             ledger_unreadable（不能排除，不猜；corrupt 桶的任务目录名
+             以 repr() 进 detail——换行等控制字符不破坏单行观测面）；
+           - 无命中且干净账本但有路径匹配批次因摘要问题被跳过 → 弃权
+             script_digest_missing（登记摘要不可用或脚本读不到）/ 
+             script_digest_mismatch（盘上字节哈希对不上登记摘要）；
            - 否则 → script_not_reserved。
      第 10 步不经过写者守卫：预约的事实是「任务账本里有一条
-     reservation == "reserved" 的批次且脚本路径一致」，账本在会话工作区
-     （ZCODE_PROJECT_DIR）的 .glm-conductor/tasks/ 下，任务的预约落在独
-     立 worktree 上时判定照样成立。discovery 的 terminal / needs_migration
-     / orphaned 桶不参与匹配（已收尾任务、pre-3.2 旧账本、无 state.json
-     的目录都不可能持有活的 v3.2 预约）。
+     reservation == "reserved" 的批次、脚本真实路径一致且脚本内容一致」，
+     账本在会话工作区（ZCODE_PROJECT_DIR）的 .glm-conductor/tasks/ 下，
+     任务的预约落在独立 worktree 上时判定照样成立。discovery 的
+     terminal / needs_migration / orphaned 桶不参与匹配（已收尾任务、
+     pre-3.2 旧账本、无 state.json 的目录都不可能持有活的 v3.2 预约）。
 
 路径口径：
     全部比较用 realpath 归一 + Windows normcase（盘符与大小写）。
     「严格位于……之内」= normcase(realpath(path)) 以 normcase(realpath(root))
-    + os.sep 开头。归一的实际能力随解释器不同：
+    + os.sep 开头（root 归一结果自身以分隔符收尾时前缀取其原样；path
+    归一结果等于 root 归一结果时不算之内——L6 的根目录口径）。归一的实际能力随解释器不同：
     末段符号链接在所有解释器上经 os.readlink 显式解引用；其余链接
     （目录符号链接与 junction）在 POSIX 与 Windows 的 Python 3.8+ 上由
     realpath 解析；Windows 的 Python 3.7 上 realpath 不解析其它任何链
@@ -82,16 +95,27 @@ stderr 观测面：
     stderr 写出经 warn_stderr 走 sys.stderr.buffer 的 UTF-8 字节（失败
     不抛）——非 ASCII 的仓库根 / 弃权 detail 路径在 Windows 区域编码
     （如 cp936）的文本流上可能编码失败，而那时 stdout 的放行决策可能
-    已经写出。原因码恰十四值：bad_payload / bad_event /
+    已经写出。原因码恰十八值：bad_payload / payload_too_large /
+    bad_event /
     bad_tool / bad_tool_input / runtime_unavailable / config_unreadable /
     disabled / non_path_submission / path_outside / path_unresolved_link /
     workspace_untrusted / relative_path / script_not_reserved /
-    ledger_unreadable。放行一行 `PERMISSION_HOOK allow: mode=<mode>
+    script_digest_missing / script_digest_mismatch /
+    ledger_unreadable / budget_exhausted。放行一行 `PERMISSION_HOOK allow: mode=<mode>
     kind=<kind> repo_root=<root> repo_root_source=<源>`，conductor 档
     末尾追加 ` task=<task_id> batch=<k>`。观测面独立于 stdout 决策契约。
 
 纯本地红线：
     零写盘、零联网、零 git 子进程，timeoutMs 5000 内完成——纯只读。
+
+钩子预算（M11）：
+    main() 启动即取共享单调截止期 = time.monotonic() + (5000 − 600) ms
+    （hooks.json timeoutMs=5000 的进程内镜像减 600 ms 安全余量；HOOK_
+    TIMEOUT_MS / RESERVE_MS 常量镜像，不读 hooks.json）。stdin 只读
+    MAX_STDIN_BYTES（1 MiB）——再多只读 1 字节用于判超（超出即弃权
+    payload_too_large）。账本扫描（_reserved_hit）在每个任务的
+    load_state 与每份脚本摘要计算前查该截止期，耗尽即停止扫描并以
+    budget_exhausted 弃权（此前的命中照常成立——命中优先于预算旗标）。
 
 fail-open 契约：
     全路径只放行或弃权，绝不输出拒绝决策、绝不阻断权限请求；钩子自身崩
@@ -104,14 +128,22 @@ import json
 import os
 import stat
 import sys
+import time
 
 # 接线插件根以复用 runtime（钩子脚本与 runtime/ 同插件）；与 stop_gate.py
 # 同款——顶层只接线 sys.path，不 import runtime：runtime 一律在 main()
 # 内函数导入，导入失效落进 main 的 runtime_unavailable 分支或 __main__ 的
 # fail-open 外壳（ENFORCEMENT DEGRADED + exit 0），进程不以 traceback 退出
-PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PLUGIN_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if PLUGIN_ROOT not in sys.path:
     sys.path.insert(0, PLUGIN_ROOT)
+
+# —— 钩子预算（hooks.json PermissionRequest timeoutMs=5000 的进程内镜像，
+#    不读文件；与 stop_gate.py 的守卫总预算同口径） ——
+HOOK_TIMEOUT_MS = 5000.0
+RESERVE_MS = 600.0
+# stdin 字节上限（M11）：宿主推送的载荷再大也只读这么多，超出即弃权
+MAX_STDIN_BYTES = 1024 * 1024
 
 # —— 外壳报文模板（集中定义：英文值，逐字稳定） ——
 
@@ -234,8 +266,18 @@ def _canonical(path):
 
 
 def _strictly_under(path, root):
-    """path 归一后是否严格位于 root 目录之下（等于 root 本身不算）。"""
-    return _canonical(path).startswith(_canonical(root) + os.sep)
+    """path 归一后是否严格位于 root 目录之下（等于 root 本身不算）。
+
+    root 归一后自身以分隔符收尾（POSIX 的 "/"、Windows 的盘符根
+    "C:\\"）时前缀取 root 归一结果原样——不再二次拼接 os.sep 把
+    "//"、"C:\\\\" 这类畸形前缀比出来；path 归一结果等于 root 归一
+    结果时同样 False（等于 root 本身不算「之内」）。"""
+    path_real = _canonical(path)
+    root_real = _canonical(root)
+    if path_real == root_real:
+        return False
+    prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
+    return path_real.startswith(prefix)
 
 
 def _unresolved_link_component(path, root):
@@ -273,6 +315,11 @@ def _classify(tool_input):
 
 # —— conductor 档的账本扫描（只读） ——
 
+# 批次登记脚本摘要的合法形态（64 位小写十六进制）；re 不进顶层 import
+# （纯度锚：顶层 import 恰 json / os / stat / sys），_reserved_hit 内
+# 编译使用
+_SCRIPT_SHA256_PATTERN = r"^[0-9a-f]{64}$"
+
 def _hit_sort_key(hit):
     """命中排序键：批次号最小者优先（非整数批号排最后），并列取任务
     目录名字典序（discover_tasks 的 active 桶已按目录名排序）。"""
@@ -282,36 +329,66 @@ def _hit_sort_key(hit):
     return (1, 0, hit["order"])
 
 
-def _reserved_hit(root, real):
+def _reserved_hit(root, real, deadline):
     """扫描任务账本找「活预约批次登记的脚本」命中（conductor 档第 10 步）。
 
-    只读（零写盘、零联网、零 git 子进程）。返回三元组
-    (hit, error, corrupt_ids)：
-      hit          = (task_id, batch_number) 或 None——active 桶任务中
-                     status 为 waiting_user 的整个跳过（暂停或停泊的任
-                     务不派发，残留预约同样不放行）；任一批次
-                     reservation == "reserved"、submit != "unknown"
-                     （提交结果未知 → 按可能正在执行对待，不放行）且
-                     run 不在途（没有 run 或 run.state 已终结）且
-                     realpath(script) 归一后与 real 相同即命中；多个
-                     命中取批次号最小的；
-      error        = 读取 active 任务状态时捕获的异常或 None；
-      corrupt_ids  = discovery["corrupt"] 桶中的损坏任务 id 列表。
+    只读（零写盘、零联网、零 git 子进程）。返回五元组
+    (hit, error, corrupt_ids, digest_problem, budget_gone)：
+      hit           = (task_id, batch_number) 或 None——active 桶任务中
+                      status 为 waiting_user 的整个跳过（暂停或停泊的任
+                      务不派发，残留预约同样不放行）；任一批次
+                      reservation == "reserved"、submit != "unknown"
+                      （提交结果未知 → 按可能正在执行对待，不放行）且
+                      run 不在途（没有 run 或 run.state 已终结）且
+                      realpath(script) 归一后与 real 相同且脚本字节的
+                      SHA-256 等于批次登记的 script_sha256（同真实路径
+                      且同内容）→ 命中；多个命中取批次号最小的；
+      error         = 每次任务重读时捕获的异常或 None（重读后 status
+                      不是 active 的任务整个跳过——发现时 active 不代表
+                      扫描时仍 active，M9 的读后再核；读不到（None）或
+                      不是对象的任务同样整个跳过）；
+      corrupt_ids   = discovery["corrupt"] 桶中的损坏任务 id 列表；
+      digest_problem= 最后一个因摘要问题被跳过的路径匹配批次的代码
+                      （script_digest_missing：登记摘要不是 64 位小写
+                      十六进制或脚本文件读不到；script_digest_mismatch：
+                      盘上字节哈希对不上登记摘要），无则 None；
+      budget_gone   = True 表示扫描中途预算耗尽（每个任务的 load_state
+                      与每份脚本摘要计算前都查共享单调截止期，耗尽即停
+                      止扫描；此前的命中照常成立——命中优先于预算旗标）。
     """
+    import hashlib
+    import re
     from runtime import state
+    digest_pattern = re.compile(_SCRIPT_SHA256_PATTERN)
     discovery = state.discover_tasks(root)
     corrupt_ids = [name for name, _reason in discovery["corrupt"]]
     hits = []
     error = None
+    digest_problem = None
+    budget_gone = False
     for order, (task_id, status) in enumerate(discovery["active"]):
         if status == "waiting_user":
             # 暂停 / 停泊任务整个跳过：暂停阻止新派发（规格 3.7），
             # 残留预约脚本同样不为它自动放行
             continue
+        if time.monotonic() >= deadline:
+            # M11：预算耗尽即停止扫描（本任务及后续任务不再读取）；
+            # 此前已收集的命中仍成立
+            budget_gone = True
+            break
         try:
             loaded = state.load_state(root, task_id)
         except Exception as exc:  # 读取异常 → 不能排除，记录后继续扫
             error = exc
+            continue
+        if not isinstance(loaded, dict):
+            # 任务目录在发现与重读之间消失（load_state → None）或读到的不是
+            # 对象：整个跳过，不让 AttributeError 逃到进程外壳
+            continue
+        if loaded.get("status") != "active":
+            # M9：load_state 重读后再核任务状态——discovery 的 active
+            # 桶只是发现时刻的快照，扫描时已暂停（waiting_user）或
+            # 已收尾（completed 等终态）的任务整个跳过
             continue
         for batch in (loaded.get("batches") or []):
             if not isinstance(batch, dict):
@@ -333,15 +410,38 @@ def _reserved_hit(root, real):
             script = batch.get("script")
             if not isinstance(script, str) or not script:
                 continue
-            if _canonical(script) == real:
-                hits.append({"batch": batch.get("batch"),
-                             "task": task_id,
-                             "order": order})
+            if _canonical(script) != real:
+                continue
+            expected = batch.get("script_sha256")
+            if not isinstance(expected, str) \
+                    or not digest_pattern.match(expected):
+                digest_problem = "script_digest_missing"
+                continue
+            if time.monotonic() >= deadline:
+                # M11：摘要计算前再查预算——读取脚本字节也可能是大文件
+                # I/O，耗尽即停（本批次摘要不再计算）
+                budget_gone = True
+                break
+            try:
+                with open(script, "rb") as handle:
+                    actual = hashlib.sha256(handle.read()).hexdigest()
+            except OSError:
+                digest_problem = "script_digest_missing"
+                continue
+            if actual != expected:
+                digest_problem = "script_digest_mismatch"
+                continue
+            hits.append({"batch": batch.get("batch"),
+                         "task": task_id,
+                         "order": order})
+        if budget_gone:
+            # 预算耗尽：外层任务循环同样停止（本任务剩余批次不再看）
+            break
     hit = None
     if hits:
         best = min(hits, key=_hit_sort_key)
         hit = (best["task"], best["batch"])
-    return hit, error, corrupt_ids
+    return hit, error, corrupt_ids, digest_problem, budget_gone
 
 
 # —— 放行输出 ——
@@ -391,6 +491,11 @@ def main():
     """主流程：判定链十步，顺序固定，任一不过即弃权（stdout 空 +
     stderr 一行原因码）；全过才放行（stdout 决策 JSON + stderr 摘要）。
     runtime 只在此函数内导入（模块顶层零 runtime import）。"""
+    # 共享单调截止期先行（M11）：5000 ms 宿主预算 − 600 ms 安全余量。
+    # 判定链任何耗时环节都以它为界；账本扫描在预算耗尽时弃权
+    # budget_exhausted（确认卡照常弹出）
+    deadline = time.monotonic() + (HOOK_TIMEOUT_MS - RESERVE_MS) / 1000.0
+
     # (1) stdin 解析失败 / 非 JSON / 非 dict → 弃权（读不出事件就放不了行）。
     #     按 UTF-8 字节读入再解码：宿主写 UTF-8；Windows 上 Python 3.7 的
     #     文本流默认区域编码（本机 cp936）会把非 ASCII 路径解坏（JSONDecodeError
@@ -398,9 +503,21 @@ def main():
     try:
         stream = getattr(sys.stdin, "buffer", None)
         if stream is not None:
-            payload = json.loads(stream.read().decode("utf-8"))
+            raw = stream.read(MAX_STDIN_BYTES + 1)
         else:  # 防御：无 buffer（如被重载的文本流）时退回文本读
-            payload = json.loads(sys.stdin.read())
+            raw = sys.stdin.read(MAX_STDIN_BYTES + 1)
+    except Exception as exc:
+        return _abstain("bad_payload", "stdin is not valid JSON: %r" % (exc,))
+    if len(raw) > MAX_STDIN_BYTES:
+        # M11：字节上限——宿主推送再大的载荷也只读这么多，超出即弃权
+        # （stdin 截断读不会把进程拖过宿主 5 秒硬杀）
+        return _abstain("payload_too_large",
+                        "stdin exceeded %d bytes" % (MAX_STDIN_BYTES,))
+    try:
+        if isinstance(raw, bytes):
+            payload = json.loads(raw.decode("utf-8"))
+        else:  # 防御：无 buffer（如被重载的文本流）时退回文本读
+            payload = json.loads(raw)
     except Exception as exc:
         return _abstain("bad_payload", "stdin is not valid JSON: %r" % (exc,))
     if not isinstance(payload, dict):
@@ -491,37 +608,52 @@ def main():
                 % (path, _canonical(candidate), root, link))
         return _allow(root_source, mode, kind, root)
 
-    # (10) conductor 档：信任门 → 绝对路径门 → 账本预约匹配。
-    #      real 先算（workspace_untrusted / script_not_reserved 的 detail
-    #      都要点名 path_raw / path_real / repo_root）
+    # (10) conductor 档：绝对路径门 → 信任门 → 账本预约匹配。
+    #      绝对路径门在前（L6：归一路径 real 只在过门之后才算——相对
+    #      路径不触碰 _canonical）；过门后 real 先算
+    #      （workspace_untrusted / script_not_reserved 的 detail 都要点
+    #      名 path_raw / path_real / repo_root）
+    if not os.path.isabs(path):
+        return _abstain(
+            "relative_path",
+            "path_raw=%r repo_root=%r repo_root_source=%s"
+            % (path, root, root_source))
     real = _canonical(path)
     if not config.is_trusted(cfg, root):
         return _abstain(
             "workspace_untrusted",
             "path_raw=%r path_real=%r repo_root=%r repo_root_source=%s"
             % (path, real, root, root_source))
-    if not os.path.isabs(path):
-        return _abstain(
-            "relative_path",
-            "path_raw=%r repo_root=%r repo_root_source=%s"
-            % (path, root, root_source))
-    hit, error, corrupt_ids = _reserved_hit(root, real)
+    hit, error, corrupt_ids, digest_problem, budget_gone = _reserved_hit(
+        root, real, deadline)
     if hit is not None:
         # 命中即确凿证据：即使别的任务文件损坏也放行
         return _allow(root_source, mode, kind, root,
                       task_id=hit[0], batch=hit[1])
+    if budget_gone:
+        # 预算耗尽（M11）：扫描中止且无命中 → 弃权（宿主确认卡照常弹出）
+        return _abstain(
+            "budget_exhausted",
+            "path_raw=%r path_real=%r repo_root=%r repo_root_source=%s"
+            % (path, real, root, root_source))
     if error is not None or corrupt_ids:
         # 无命中且不能排除（损坏文件 / 读取异常）→ 不猜，弃权
         parts = []
         if corrupt_ids:
-            parts.append("corrupt tasks: %s" % ", ".join(corrupt_ids))
+            parts.append("corrupt tasks: %s" % ", ".join(
+                repr(name) for name in corrupt_ids))
         if error is not None:
             parts.append("read error: %r" % (error,))
         return _abstain("ledger_unreadable", "; ".join(parts))
-    return _abstain(
-        "script_not_reserved",
-        "path_raw=%r path_real=%r repo_root=%r repo_root_source=%s"
-        % (path, real, root, root_source))
+    detail = ("path_raw=%r path_real=%r repo_root=%r repo_root_source=%s"
+              % (path, real, root, root_source))
+    if digest_problem is not None:
+        # 无命中且干净账本但有路径匹配批次因摘要问题被跳过 → 弃权并点
+        # 名原因码（script_digest_missing / script_digest_mismatch），
+        # detail 与 script_not_reserved 同形（观测面同形，宿主确认卡照
+        # 常弹出）
+        return _abstain(digest_problem, detail)
+    return _abstain("script_not_reserved", detail)
 
 
 if __name__ == "__main__":

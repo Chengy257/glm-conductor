@@ -619,14 +619,13 @@ class TestSummaryShape(TempRepoCase):
         # 该任务不中断整体发现（宁可少报也不炸恢复路径）
         self.start("rec-skip-8h")
         real_load = state.load_state
-        calls = {"count": 0}
 
         def flaky_load(repo_root, name):
-            # discover_tasks 首读成功入 active 桶，重读抛 OSError
+            # discover_tasks 经 _read_state_raw 读文件，不再经 load_state
+            # （schema 先于标识，评审项 L12），故 recovery 内的 load_state
+            # 调用是首次调用，此处让它失败
             if name == "rec-skip-8h":
-                calls["count"] += 1
-                if calls["count"] >= 2:
-                    raise OSError("unreadable mid-scan")
+                raise OSError("unreadable mid-scan")
             return real_load(repo_root, name)
         with mock.patch.object(state, "load_state", flaky_load):
             summary = recovery.build_recovery_summary(self.repo)

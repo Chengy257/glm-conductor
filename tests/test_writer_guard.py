@@ -15,11 +15,23 @@
     - NonOwnerReleaseTest     非 owner 释放被拒且报当前持有者，零改动
     - InspectStatesTest       inspect 空态 None / 占用态恰三键 / 释放后
                               None / 返回副本
+    - AtEntryPointsTest       已规范根入口 acquire_at / release_at 与
+                              acquire / release 同结果同记录；held_by
+                              空态 / 他人持有 / 自己持有 / 释放后 /
+                              损坏记录全 False；三个 *_at 在
+                              subprocess.run 被换成必炸桩后照常工作
+                              （绝不跑子进程）
     - ResidualRecordTest      崩溃残留（陈旧 / 不可解析 created_at、
                               字段残缺）仍冲突，绝不自动过期
     - LegacyRecordTest        旧版四键记录（带多余 workflow_run_id 键）
                               照样可读、可冲突、可释放，无需迁移代码
-    - CorruptRecordTest       记录损坏 → fail-open 视同无预约
+    - CorruptRecordTest       记录损坏 → fail-open 视同无预约；acquire /
+                              release / inspect 三入口对损坏记录均瞬时返回
+                              （各 < 0.05 s——读侧对非 JSON 内容立即
+                              default，不再按读重试对休眠）
+    - ReadIoErrorFailClosedTest M7 fail-closed：读侧持续 PermissionError
+                              下 acquire / release 上抛且记录零改动；
+                              inspect 保持 fail-open 返回 None
     - CanonicalRootTest       规范根别名共用一条预约：子目录 / 大小写
                               变体（仅 Windows）/ 链接路径（无法创建时
                               skipTest）
@@ -34,6 +46,7 @@
 真实子进程；时间仅以字符串写入残留记录（守卫判定本就不读时间）。
 """
 
+import builtins
 import json
 import os
 import shutil
@@ -42,9 +55,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "plugins" / "glm-conductor"))
 from runtime import durable_io, writer_guard
@@ -252,6 +267,93 @@ class InspectStatesTest(WriterGuardFixture):
             writer_guard.inspect(self.repo_root)["task_id"], "task-a")
 
 
+class AtEntryPointsTest(WriterGuardFixture):
+    """已规范根入口：acquire_at / release_at / held_by 与 acquire /
+    release 同结果同记录；held_by 判归属；三个 *_at 绝不跑子进程。"""
+
+    def test_at_entries_same_results_and_records_as_plain(self):
+        """acquire_at / release_at 的结果与持久记录和 acquire /
+        release 完全同形；两个公共入口可互操作（一边 acquire 一边
+        release_at）。"""
+        # 空态：acquire_at 成功，记录恰三键、repo_identity 记规范根
+        self.assertEqual(
+            writer_guard.acquire_at(self.identity, "task-a"),
+            {"ok": True, "conflict": None})
+        record = writer_guard.inspect(self.repo_root)
+        self.assertEqual(
+            sorted(record.keys()), sorted(writer_guard.RECORD_FIELDS))
+        self.assertEqual(record["repo_identity"], self.identity)
+        self.assertEqual(record["task_id"], "task-a")
+        self.assertTrue(record["created_at"].endswith("Z"))
+        # 同 task 重入幂等成功（created_at 保持首次时刻，与 acquire 同语义）
+        created_at = record["created_at"]
+        self.assertEqual(
+            writer_guard.acquire_at(self.identity, "task-a"),
+            {"ok": True, "conflict": None})
+        self.assertEqual(
+            writer_guard.inspect(self.repo_root)["created_at"], created_at)
+        # 异 task acquire_at 冲突视图与 acquire 同形（恰两键）
+        self.assertEqual(
+            writer_guard.acquire_at(self.identity, "task-b"),
+            {"ok": False,
+             "conflict": {"task_id": "task-a", "created_at": created_at}})
+        # 异 task release_at 拒绝，视图与 release 同形；记录零改动
+        before = read_raw(self.record_path)
+        self.assertEqual(
+            writer_guard.release_at(self.identity, "task-b"),
+            {"ok": False, "released": False,
+             "conflict": {"task_id": "task-a", "created_at": created_at}})
+        self.assertEqual(read_raw(self.record_path), before)
+        # owner release_at 释放；释放后（无预约）release_at 幂等 ok 且
+        # released=False；acquire（公共入口）再取得——互操作
+        self.assertEqual(
+            writer_guard.release_at(self.identity, "task-a"),
+            {"ok": True, "released": True, "conflict": None})
+        self.assertEqual(
+            writer_guard.release_at(self.identity, "task-a"),
+            {"ok": True, "released": False, "conflict": None})
+        self.assertIsNone(writer_guard.inspect(self.repo_root))
+        self.assertEqual(
+            writer_guard.acquire(self.repo_root, "task-c"),
+            {"ok": True, "conflict": None})
+
+    def test_held_by_states(self):
+        """held_by 只读判归属：空态 False；他人持有 False；自己持有
+        True；release_at 后 False；损坏记录（不可解析）→ 无预约 →
+        False（与 inspect 同 fail-open 口径）。"""
+        identity = self.identity
+        self.assertFalse(writer_guard.held_by(identity, "task-a"))
+        writer_guard.acquire_at(identity, "task-a")
+        self.assertFalse(writer_guard.held_by(identity, "task-b"))
+        self.assertTrue(writer_guard.held_by(identity, "task-a"))
+        writer_guard.release_at(identity, "task-a")
+        self.assertFalse(writer_guard.held_by(identity, "task-a"))
+        # 损坏记录 → 无预约 → False
+        os.makedirs(os.path.dirname(self.record_path), exist_ok=True)
+        Path(self.record_path).write_bytes(b"this is not json")
+        self.assertFalse(writer_guard.held_by(identity, "task-a"))
+
+    def test_at_entries_never_spawn_subprocess(self):
+        """subprocess.run 被换成必炸桩后三个 *_at 照常工作——*_at 入
+        口绝不跑子进程（规范根在打补丁前先解析好，这一步内部会跑
+        git）。"""
+        identity = writer_guard.canonical_root(self.repo_root)
+        with mock.patch("subprocess.run",
+                        side_effect=AssertionError(
+                            "*_at entries must not spawn a subprocess")):
+            self.assertEqual(
+                writer_guard.acquire_at(identity, "task-a"),
+                {"ok": True, "conflict": None})
+            self.assertTrue(writer_guard.held_by(identity, "task-a"))
+            self.assertFalse(writer_guard.held_by(identity, "task-b"))
+            self.assertEqual(
+                writer_guard.release_at(identity, "task-a"),
+                {"ok": True, "released": True, "conflict": None})
+            self.assertFalse(writer_guard.held_by(identity, "task-a"))
+        # 补丁外 inspect 确认记录归零
+        self.assertIsNone(writer_guard.inspect(self.repo_root))
+
+
 class ResidualRecordTest(WriterGuardFixture):
     """模拟崩溃残留：手工写记录文件后再 acquire 仍冲突、绝不自动过期。"""
 
@@ -360,6 +462,94 @@ class CorruptRecordTest(WriterGuardFixture):
         self.assertEqual(result, {"ok": True, "conflict": None})
         self.assertEqual(
             writer_guard.inspect(self.repo_root)["task_id"], "task-c")
+
+    def test_corrupt_record_paths_finish_fast(self):
+        """损坏记录三入口全部快速返回：读侧对非 JSON 内容立即 default，
+        不再按读重试对休眠——acquire / release / inspect 各自真实耗时
+        < 0.05 秒（宽裕界；这三个入口没有 sleep 注入可用）。每次调用前
+        重新植入损坏内容，保证三入口各自读到的都是损坏记录。"""
+        os.makedirs(os.path.dirname(self.record_path), exist_ok=True)
+
+        def plant_corrupt():
+            Path(self.record_path).write_bytes(b"this is not json")
+
+        plant_corrupt()
+        started = time.monotonic()
+        self.assertIsNone(writer_guard.inspect(self.repo_root))
+        inspect_elapsed = time.monotonic() - started
+
+        plant_corrupt()
+        started = time.monotonic()
+        release_result = writer_guard.release(self.repo_root, "task-c")
+        release_elapsed = time.monotonic() - started
+
+        plant_corrupt()
+        started = time.monotonic()
+        acquire_result = writer_guard.acquire(self.repo_root, "task-c")
+        acquire_elapsed = time.monotonic() - started
+
+        self.assertEqual(release_result,
+                         {"ok": True, "released": False, "conflict": None})
+        self.assertEqual(acquire_result, {"ok": True, "conflict": None})
+        self.assertEqual(
+            writer_guard.inspect(self.repo_root)["task_id"], "task-c")
+        for label, elapsed in (("inspect", inspect_elapsed),
+                               ("release", release_elapsed),
+                               ("acquire", acquire_elapsed)):
+            self.assertLess(elapsed, 0.05,
+                            "%s on a corrupt record took %.3f s"
+                            % (label, elapsed))
+
+
+# —— M7：预约 RMW 读侧 fail-closed（持续 I/O 错误上抛、记录零改动） ——
+
+class ReadIoErrorFailClosedTest(WriterGuardFixture):
+    """预约记录读侧 fail-closed（M7）：读侧持续 PermissionError 下
+    acquire / release 上抛且记录字节原样；inspect 保持 fail-open。"""
+
+    def deny_open(self):
+        """builtins.open 替身工厂：仅对预约记录路径抛 PermissionError
+        （锁路径 <记录>.lock 与其余 I/O 一律透传真实 open）。"""
+        real_open = builtins.open
+        denied = os.path.abspath(self.record_path)
+
+        def denying_open(path, *args, **kwargs):
+            if os.path.abspath(os.fspath(path)) == denied:
+                raise PermissionError("[injected] transient read deny")
+            return real_open(path, *args, **kwargs)
+
+        return denying_open
+
+    def test_acquire_fail_closed_on_persistent_read_io_error(self):
+        """有效预约在盘 + 读侧持续 PermissionError：acquire（异 task）
+        上抛该 PermissionError、记录字节原样——绝不把「读不到」当
+        「无预约」覆盖他人落盘预约。"""
+        writer_guard.acquire(self.repo_root, "task-a")
+        before = read_raw(self.record_path)
+        with mock.patch("builtins.open", side_effect=self.deny_open()):
+            with self.assertRaises(PermissionError):
+                writer_guard.acquire(self.repo_root, "task-b")
+        self.assertEqual(read_raw(self.record_path), before)
+        self.assertEqual(
+            writer_guard.inspect(self.repo_root)["task_id"], "task-a")
+
+    def test_release_fail_closed_on_persistent_read_io_error(self):
+        """release 同口径：持续 PermissionError 上抛、记录字节原样。"""
+        writer_guard.acquire(self.repo_root, "task-a")
+        before = read_raw(self.record_path)
+        with mock.patch("builtins.open", side_effect=self.deny_open()):
+            with self.assertRaises(PermissionError):
+                writer_guard.release(self.repo_root, "task-a")
+        self.assertEqual(read_raw(self.record_path), before)
+        self.assertEqual(
+            writer_guard.inspect(self.repo_root)["task_id"], "task-a")
+
+    def test_inspect_stays_fail_open(self):
+        """inspect 保持 fail-open：同一补丁下返回 None（不可读容错口径
+        不变）。"""
+        writer_guard.acquire(self.repo_root, "task-a")
+        with mock.patch("builtins.open", side_effect=self.deny_open()):
+            self.assertIsNone(writer_guard.inspect(self.repo_root))
 
 
 @unittest.skipUnless(shutil.which("git"), "no git executable; skip")

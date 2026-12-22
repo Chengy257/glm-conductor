@@ -22,6 +22,7 @@
 
 import os
 import pathlib
+import re
 
 from runtime import delivery, messages, writer_guard
 
@@ -31,12 +32,27 @@ BRANCH_PREFIX = "conductor/"
 
 WORKTREE_KEYS = ("path", "branch")
 
+# 后缀词汇（task_id / name）：字母数字开头，仅含字母数字、点、下划线
+# 与连字符，且不得含 ".."——后缀直接进 worktree 路径与分支名，拒绝
+# 任何能越出主检出父目录的形态（检查在任何 git 调用之前）
+_SUFFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _valid_suffix(value) -> bool:
+    """后缀词汇校验：非空 str、匹配 _SUFFIX_RE 且不含 ".."。"""
+    return (isinstance(value, str) and value != ""
+            and _SUFFIX_RE.match(value) is not None
+            and ".." not in value)
+
 
 def create(repo_root, task_id, *, name=None) -> dict:
     """为任务建立独立工作区，返回 {"path", "branch"}（恰两键）。
 
-    - task_id / name：非空 str；name 给出时作为路径后缀与分支名尾段
-      覆盖 task_id（缺省用 task_id）；非法 → ValueError；
+    - task_id / name：非空 str，字母数字开头、仅含字母数字、点、下划
+      线与连字符，且不得含 ".."（后缀直接进 worktree 路径与分支名，
+      拒绝任何能越出主检出父目录的形态；检查在任何 git 调用之前）；
+      name 给出时作为路径后缀与分支名尾段覆盖 task_id（缺省用
+      task_id）；非法 → ValueError（消息点名参数）；
     - 主检出根取 writer_guard.canonical_root（git 顶层优先），路径 =
       <父目录>/<目录名>-conductor-<后缀>，绝对路径正斜杠形式；
     - 预检：路径已存在（lexists，含悬空链接）→ ValueError；分支已存
@@ -46,9 +62,9 @@ def create(repo_root, task_id, *, name=None) -> dict:
       码与 stderr 摘要）；git 缺失 / 超时 / 观测预算耗尽时
       delivery.DeliveryError 原样上抛。
     """
-    if not isinstance(task_id, str) or task_id == "":
+    if not _valid_suffix(task_id):
         raise ValueError(messages.WORKTREE_TASK_ID_INVALID % (task_id,))
-    if name is not None and (not isinstance(name, str) or name == ""):
+    if name is not None and not _valid_suffix(name):
         raise ValueError(messages.WORKTREE_NAME_INVALID % (name,))
     main_root = writer_guard.canonical_root(repo_root)
     suffix = name if name is not None else task_id

@@ -137,6 +137,8 @@ GLM Conductor 是一个 ZCode 插件：主会话（强模型）只做分析、�
 | `git_merge` | `false` | 不允许合并 |
 | `spec_required` | `false` | 为 `true` 时，启动任务必须带规格文件 |
 
+对于 `allow_real_execution`、`allow_downloads`、`allow_hpc_submit`、`git_commit`、`git_push` 与 `git_merge`，你的用户级配置是上限——仓库文件只能把它们关掉；对 `final_review` 来说用户级是下限——仓库文件只能把它打开；仓库文件可以把 `assure` 提到 `strict`，但永远不能把它调低。仓库文件想要更宽的取值会被忽略，`conductor doctor` 会点名这些键。
+
 ### 模型
 
 worker 的模型来自 `worker_model`（或启动任务时一次性的 `--model`）；主会话在提交工作流时把它显式传给宿主。侦察员和终审者没有逐次派发的模型参数。实际生效的判定顺序：ZCode 的 agent 设置里的模型覆盖，然后是你仓库里的 `.zcode/agents/<agent>.md`，然后是插件自带 agent 文件的 `model`，最后是会话模型。当宿主覆盖与仓库副本同时存在时，谁优先没有经过验证；任务卡按仓库副本上报，并注明这一点。未钉 scout / reviewer 模型时，任务卡与交接显示 `继承会话模型（未钉）`（界面原文为 `inherits the session model (not pinned)`）。任务卡与 `conductor status` 显示每个角色的 requested → effective 模型及其来源。
@@ -171,7 +173,7 @@ worker 的模型来自 `worker_model`（或启动任务时一次性的 `--model`
 
 ### 首次提交确认一次
 
-一个仓库的首次工作流提交会看到确认卡。确认之后，你打开的工作区目录（通常即仓库根）会记入你的用户级 `trusted_workspaces`。请把仓库根作为工作区打开——信任与账本都以你打开的工作区目录为锚点。默认 `conductor` 档只在「脚本是本仓库账本里某个未结束任务的已预约批次——该批次不在途、提交结果并非未知、其任务也不在等待用户——所登记的那份脚本」时无需确认卡放行。要撤销对一个仓库的信任，让主会话执行 `conductor config trust off`——或自己运行它。`auto_approve_workflow` 的四个档位：`off` 永远询问；`conductor` 即上述默认；`path` 放行仓库内的任何脚本文件；`all` 放行所有提交。你的用户级设置是上限——仓库文件只能收紧，而用户级的 `off` 无论仓库文件怎么写都永远询问。
+一个仓库的首次工作流提交会看到确认卡。确认之后，你打开的工作区目录（通常即仓库根）会记入你的用户级 `trusted_workspaces`。请把仓库根作为工作区打开——信任与账本都以你打开的工作区目录为锚点。默认 `conductor` 档只在「脚本是本仓库账本里某个未结束任务的已预约批次——该批次不在途、提交结果并非未知、其任务也不在等待用户——所登记的那份脚本」时无需确认卡放行。要撤销对一个仓库的信任，让主会话执行 `conductor config trust off`——或自己运行它。`auto_approve_workflow` 的四个档位：`off` 永远询问；`conductor` 即上述默认；`path` 放行仓库内的任何脚本文件；`all` 放行所有提交。`path` 与 `all` 两档既不查账本也不查信任清单；启用其中一档时 `conductor doctor` 会给出警告。你的用户级设置是上限——仓库文件只能收紧，而用户级的 `off` 无论仓库文件怎么写都永远询问。
 
 ### `path` 档的一个已知限制
 

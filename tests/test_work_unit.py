@@ -13,7 +13,11 @@
       node.<字段名> 且聚合不短路；
     - validate_node 的 id 格式闸：id 必须匹配
       ^[A-Za-z0-9][A-Za-z0-9-]*$（与 runtime.state 的 task_id 同一
-      格式、同一写法的错误消息），编译器据其派生无歧义变量名。
+      格式、同一写法的错误消息），编译器据其派生无歧义变量名；
+    - validate_node 的 ownership scope 仓库相对规则：parent-directory
+      路径段（路径段恰为 ".."，反斜杠写法归一为 "/" 后同判）与
+      NUL 字节报错、各有专属消息；a/..b/c.py 等非 ".." 段不受影响，
+      绝对路径 / 空数组 / 空串照旧报错。
 
 基础形状（必填四元组 + 可选数组）的既有覆盖在 tests/test_static_node.py，
 本文件不重复。运行：
@@ -251,6 +255,62 @@ class ValidateMaxAttemptsTest(unittest.TestCase):
             work_unit.validate_node(node))
 
 
+# —— validate_node：ownership scope 仓库相对规则 ——
+
+class ValidateOwnershipScopeTest(unittest.TestCase):
+    """ownership scope 的仓库相对规则（评审 H7）：parent-directory 路径段
+    与 NUL 字节报错、各有专属消息，聚合不短路；非 ".." 段不受影响。"""
+
+    def ownership_node(self, *scopes):
+        """给定 scope 的最小节点 dict（直接打 validate_node）。"""
+        return {"id": "n1", "objective": "目标", "depends_on": [],
+                "ownership": list(scopes)}
+
+    def test_parent_directory_segments_rejected(self):
+        """parent-directory 路径段拒绝：../outside.py（前导段）、
+        a/../../outside.py（中间段 + 尾段）、"..\\outside.py"（反斜杠
+        形式归一后同判）。"""
+        for scope in ("../outside.py", "a/../../outside.py",
+                      "..\\outside.py"):
+            with self.subTest(scope=scope):
+                errors = work_unit.validate_node(self.ownership_node(scope))
+                self.assertIn(
+                    "node.ownership[0] must be a repo-relative path, got a "
+                    "parent-directory segment in %r" % scope, errors)
+
+    def test_dot_dot_lookalikes_pass(self):
+        """路径段不恰为 ".." 不受影响：a/..b/c.py、a/b..py、docs/./x.md
+        零错误；既有 scope（src/**）照旧合法。"""
+        for scope in ("a/..b/c.py", "a/b..py", "docs/./x.md", "src/**"):
+            with self.subTest(scope=scope):
+                self.assertEqual(
+                    work_unit.validate_node(self.ownership_node(scope)), [])
+
+    def test_nul_byte_rejected_with_own_message(self):
+        """NUL 字节以专属消息拒绝（不并入绝对路径 / parent-directory）。"""
+        errors = work_unit.validate_node(
+            self.ownership_node("src/\x00evil.py"))
+        self.assertEqual(errors,
+                         ["node.ownership[0] must not contain a NUL byte"])
+
+    def test_new_scope_errors_aggregate(self):
+        """NUL 字节 + parent-directory + 空串聚合一报（空串属字符串数组
+        规则，不因新规则漏报）。"""
+        errors = work_unit.validate_node(
+            self.ownership_node("src/\x00a.py", "../b.py", ""))
+        self.assertIn("node.ownership[0] must not contain a NUL byte", errors)
+        self.assertTrue(
+            any("got a parent-directory segment" in e for e in errors))
+        self.assertIn("node.ownership[2] must be a non-empty string", errors)
+
+    def test_absolute_path_still_rejected(self):
+        """绝对路径报错不变（首字符 / 盘符两种形式）。"""
+        for scope in ("/etc/passwd", "C:/Windows", "C:\\Windows"):
+            with self.subTest(scope=scope):
+                errors = work_unit.validate_node(self.ownership_node(scope))
+                self.assertTrue(any("got absolute path" in e for e in errors))
+
+
 class ValidateAggregationTest(unittest.TestCase):
     """多字段同时非法：聚合全部错误，不短路。"""
 
@@ -291,6 +351,16 @@ class CompileIntegrationTest(unittest.TestCase):
         self.assertIn('world.run("npm", ["test"], '
                       '{ output: { tail: 16384 } });', source)
         self.assertIn("attempt_impl_2dx <= 3", source)
+
+    def test_parent_directory_scope_rejected_at_compile(self):
+        """scope 含 parent-directory 路径段 → WorkflowCompileError（聚合
+        消息含专属消息，编译期拦截）。"""
+        node = {"id": "impl-x", "objective": "目标", "depends_on": [],
+                "ownership": ["../outside.py"], "gate": ["npm", "test"]}
+        with self.assertRaises(compiler.WorkflowCompileError) as caught:
+            compiler.compile_workflow([node], TASK_CONTEXT)
+        self.assertIn("got a parent-directory segment",
+                      str(caught.exception))
 
     def test_invalid_gate_rejected_at_compile(self):
         """非法 gate 形状 → WorkflowCompileError（聚合消息）。"""

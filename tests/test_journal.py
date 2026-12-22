@@ -4,6 +4,14 @@
 
 运行：
     python3 -m unittest tests.test_journal -v
+
+覆盖：
+    - journal_path 布局；
+    - append_event：词汇封闭 / ts 管理 / UTF-8 单行格式 / 追加不覆盖；
+      task_id 必须是字母数字开头、仅含字母数字与连字符（p0-oid-paths
+      M8：路径分隔符 / ".." / 空串等在任何 I/O 之前 JournalError，盘面
+      零创建）；读者（journal_path / read_events / tail_events）保持
+      宽容不校验。
 """
 
 import sys, unittest
@@ -165,9 +173,11 @@ class TestAppendEvent(JournalTestCase):
         self.assertEqual(events[0]["carrier_id"], "carrier-bg-1")
 
     def test_append_creates_missing_dirs(self):
-        path = journal.journal_path(self.root, "deep/nested-task-9f8e7d")
+        # M8 之后 append_event 拒绝含路径分隔符的 task_id（见
+        # TestAppendEventTaskIdGuard）；「目录自动创建」正例改用合法 id
+        path = journal.journal_path(self.root, "fresh-task-9f8e7d")
         self.assertFalse(path.exists())
-        journal.append_event(self.root, "deep/nested-task-9f8e7d",
+        journal.append_event(self.root, "fresh-task-9f8e7d",
                              {"event": "task_started"})
         self.assertTrue(path.is_file())
 
@@ -312,6 +322,49 @@ class TestReadEvents(JournalTestCase):
         # strict=True：撕裂字符所在行解析失败，按坏行报 JournalError
         with self.assertRaises(journal.JournalError):
             journal.read_events(self.root, TASK_ID, strict=True)
+
+
+class TestAppendEventTaskIdGuard(JournalTestCase):
+    """append_event 的 task_id 词汇（M8）：非法 id 在任何 I/O 之前
+    JournalError；盘面零创建；合法 id 与读者不受影响。"""
+
+    def test_bad_task_ids_rejected_before_io_nothing_created(self):
+        tasks_root = Path(self.root) / ".glm-conductor" / "tasks"
+        for bad in ("../x", "a/b", "a\\b", "..", "", "a b", "-x", None, 7):
+            with self.subTest(task_id=bad):
+                with self.assertRaises(journal.JournalError) as cm:
+                    journal.append_event(self.root, bad,
+                                         {"event": "task_started"})
+                self.assertIn("must start with a letter or digit",
+                              str(cm.exception))
+        # 零创建：tasks 根目录没有为任何坏 id 建过目录，也没有任何
+        # 测试未自建的文件
+        self.assertFalse(tasks_root.exists())
+        self.assertEqual(
+            [str(p.relative_to(self.root))
+             for p in Path(self.root).rglob("*")], [])
+
+    def test_bad_task_ids_rejected_even_with_invalid_event(self):
+        # task_id 检查在事件检查之后：事件非法时先报事件错（口径不变）
+        with self.assertRaises(journal.JournalError) as cm:
+            journal.append_event(self.root, "a/b", {"event": "route_x"})
+        self.assertIn("allowed task events", str(cm.exception))
+
+    def test_good_task_id_still_appends(self):
+        written = journal.append_event(
+            self.root, "task-test-7f3a2c", {"event": "task_started"})
+        self.assertEqual(written["event"], "task_started")
+        self.assertTrue(
+            journal.journal_path(self.root, "task-test-7f3a2c").is_file())
+
+    def test_readers_accept_any_string(self):
+        # 读者保持宽容：journal_path / read_events / tail_events 不校验
+        for task_id in ("../x", "a/b", "", "a b"):
+            with self.subTest(task_id=task_id):
+                path = journal.journal_path(self.root, task_id)
+                self.assertIsInstance(path, Path)
+                self.assertEqual(journal.read_events(self.root, task_id), [])
+                self.assertEqual(journal.tail_events(self.root, task_id), [])
 
 
 class TestTailEvents(JournalTestCase):

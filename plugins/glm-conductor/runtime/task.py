@@ -21,6 +21,7 @@
 """
 
 import copy
+import hashlib
 import os
 from datetime import datetime, timezone
 
@@ -502,6 +503,16 @@ def assert_script_unused(st, script) -> None:
                 % (script, existing_batch.get("batch")))
 
 
+def _script_digest(script) -> "str | None":
+    """编译产物脚本的 SHA-256（64 位小写十六进制）；文件读不到 → None
+    （钩子见到 None 不放行，照常弹确认卡）。"""
+    try:
+        with open(script, "rb") as handle:
+            return hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        return None
+
+
 def record_batch(repo_root, task_id, blocks, script, kind="implement",
                  depends_on_batches=()) -> dict:
     """登记一个新批次，返回更新后的状态 dict。
@@ -515,8 +526,11 @@ def record_batch(repo_root, task_id, blocks, script, kind="implement",
       （已提交或仍有效的批次源码不被覆盖）；
     - depends_on_batches 只做形状校验（都是小于本批号的正 int）；成
       功依赖的语义检查归 dependency.graph_errors（start / compile 共用闸）；
-    - 追加批次记录（reservation none / submit not_submitted / run
-      None）→ journal batch_compiled（payload：batch / blocks / kind）。
+    - 追加批次记录（十键：九个必填键 + script_sha256 = 编译产物脚本
+      的 SHA-256，文件读不到为 None；reservation none / submit
+      not_submitted / run None）→ journal batch_compiled（payload：
+      batch / blocks / kind）。摘要在进入 update_task_state 的锁外
+      预读：每次调用恰好读一次脚本文件，锁内回调只复用内存值。
     """
     if kind not in state.BATCH_KINDS:
         raise ValueError(
@@ -534,6 +548,7 @@ def record_batch(repo_root, task_id, blocks, script, kind="implement",
     st = _load_task_state(repo_root, task_id)
     _ensure_not_terminal(st, "record_batch")
     compiled_at = _utc_now()
+    script_digest = _script_digest(script)
     batch_holder = {"number": None, "ids": None}
 
     def _mutate(current):
@@ -576,6 +591,7 @@ def record_batch(repo_root, task_id, blocks, script, kind="implement",
             "reservation": "none",
             "submit": "not_submitted",
             "run": None,
+            "script_sha256": script_digest,
         }
         candidate["batches"] = list(batches) + [record]
         errors = state.validate_state(candidate)
@@ -694,10 +710,17 @@ def _ensure_release_precondition(record, task_id, number, op) -> None:
                "bound" if run is not None else "None"))
 
 
-def _release_guard_if_unreserved(new_state, repo_root, task_id) -> None:
-    """本任务再无 reserved 批次时释放写者守卫（慢 I/O，恒在锁外）。
+def _release_guard_if_unreserved(new_state, guard_root, task_id) -> None:
+    """（after_commit 钩子，锁内运行）本任务再无 reserved 批次时释放写
+    者守卫：释放与否只依锁内已提交状态判定——任一批次仍 reserved 则
+    不动；否则以锁外解析好的规范根 release_at 释放。writer_guard.
+    release_at 幂等；守卫属其它任务时拒绝且不误删。
 
-    writer_guard.release 幂等；守卫属其它任务时拒绝且不误删。
+    本函数只在 state.update_task_state 的 after_commit 钩子里运行
+    （锁内）：锁内除写者守卫记录（writer_guard.release_at，规范根由
+    调用方在取锁前解析好）外零 I/O——绝不 git / 子进程 /
+    canonical_root，也绝不读任务状态文件（判定只看钩子收到的已提交
+    状态）。
     """
     batches = new_state.get("batches")
     reserved = [
@@ -706,8 +729,7 @@ def _release_guard_if_unreserved(new_state, repo_root, task_id) -> None:
         and batch.get("reservation") == "reserved"]
     if reserved:
         return
-    root = state.resolve_repository_root(new_state, repo_root)
-    writer_guard.release(root, task_id)
+    writer_guard.release_at(guard_root, task_id)
 
 
 def _holder_finished(ledger_root, root, holder) -> bool:
@@ -751,18 +773,68 @@ def _holder_finished(ledger_root, root, holder) -> bool:
 
 
 def _acquire_writer_guard(root, task_id, ledger_root) -> dict:
-    """为 task_id 取得仓库根 root 的写者守卫（reserve 正常路径与幂等
-    路径共用）：acquire 冲突且持有者已结束（_holder_finished 的两账
-    本根清理条件）→ 清掉残留记录后再 acquire 一次；仍冲突原样返回，
-    调用方报 TASK_RESERVE_GUARD_CONFLICT。"""
-    outcome = writer_guard.acquire(root, task_id)
+    """为 task_id 取得已规范仓库根 root 的写者守卫（reserve 正常路径
+    与幂等路径共用）：acquire_at 冲突且持有者已结束（_holder_finished
+    的两账本根清理条件）→ 清掉残留记录（release_at）后再 acquire_at
+    一次；仍冲突原样返回，调用方报 TASK_RESERVE_GUARD_CONFLICT。root
+    必须已是 canonical_root() 的产物——本函数绝不 canonical_root、绝
+    不在状态锁内被调用（调用方锁外预取时用）。"""
+    outcome = writer_guard.acquire_at(root, task_id)
     if outcome.get("ok"):
         return outcome
     holder = (outcome.get("conflict") or {}).get("task_id")
     if _holder_finished(ledger_root, root, holder):
-        writer_guard.release(root, holder)
-        outcome = writer_guard.acquire(root, task_id)
+        writer_guard.release_at(root, holder)
+        outcome = writer_guard.acquire_at(root, task_id)
     return outcome
+
+
+def _ensure_guard_held(guard_root, task_id, number):
+    """锁内：守卫仍归本任务才算数——被并发的释放清掉就在这里补取（补
+    取冲突按第 5 步同一口径拒绝）。
+
+    root 必须已是 canonical_root() 的产物（锁内绝不 canonical_root
+    、绝不跑子进程；只允许触碰写者守卫记录：writer_guard.held_by /
+    acquire_at）。held_by 只读不写：守卫还在本任务名下时本函数零写
+    入，不触碰 created_at。
+    """
+    if writer_guard.held_by(guard_root, task_id):
+        return
+    outcome = writer_guard.acquire_at(guard_root, task_id)
+    if not outcome.get("ok"):
+        conflict = outcome.get("conflict") or {}
+        raise ValueError(messages.TASK_RESERVE_GUARD_CONFLICT
+                         % (conflict.get("task_id"), task_id, number))
+
+
+# reserve 失败补偿等待任务状态锁的上界（秒）：补偿是尽力而为的清理，
+# 不在已经等满一个默认锁等待之后，再等一个
+_COMPENSATION_LOCK_WAIT_SECONDS = 2.0
+
+
+def _compensate_guard(repo_root, task_id, guard_root):
+    """补偿：锁内读已提交状态，本任务没有 reserved 批次才释放守卫（是
+    否由本次调用新建无关）。补偿自身的异常不遮蔽原异常。
+
+    一次零变更状态事务（独占锁下锁内新鲜重读盘面；异常时原调用者
+    的状态锁已释放，绝不嵌套取锁）+ after_commit 钩子里依已提交状态
+    判定释放；补偿对任务状态锁的等待有上界——至多
+    _COMPENSATION_LOCK_WAIT_SECONDS（2 秒，经
+    update_task_state(lock_timeout_seconds=...) 传入）：补偿是尽力
+    而为的清理，不在已经等满一个默认锁等待之后再等一个。连补偿自己
+    的状态锁都取不到（LockBusyError 等）→ 放弃补偿：宁留残留（下一
+    次 reserve 可经持有者已结束清理规则回收），绝不盲放。
+    """
+    def _mutate(current):
+        return current
+    try:
+        state.update_task_state(
+            repo_root, task_id, _mutate,
+            after_commit=lambda fresh: _release_guard_if_unreserved(
+                fresh, guard_root, task_id),
+            lock_timeout_seconds=_COMPENSATION_LOCK_WAIT_SECONDS)
+    except Exception:
+        pass
 
 
 def reserve(repo_root, task_id, batch, continuity=None) -> dict:
@@ -788,18 +860,24 @@ def reserve(repo_root, task_id, batch, continuity=None) -> dict:
       4. run 预算：冻结策略 policy.max_workflow_runs 非 None 且任务
          里 run 非 None 的批次数已达上限 → 不取预约，先把任务停泊进
          waiting_user（一次状态事务），再拒绝；
-      5. 锁外：prior = writer_guard.inspect(root)；acquire 冲突时，
-         持有者已终态、且没有在途批次、没有提交结果未知的批次 → 清
-         掉残留记录后再 acquire 一次；仍冲突 → 拒绝（点名持有者
-         task_id）——第 2 步与第 5 步共用 _acquire_writer_guard；
+      5. 锁外预取守卫（guard_root 在此之前已规范解析；此步不取状态
+         锁）：_acquire_writer_guard——acquire 冲突时，持有者已终态
+         、且没有在途批次、没有提交结果未知的批次 → 清掉残留记录后
+         再 acquire 一次；仍冲突 → 拒绝（点名持有者 task_id）——第
+         2 步与第 5 步共用 _acquire_writer_guard；
       6. 锁内复核第 3 步的不变量与延续性闸（新鲜盘面上计时器仍武装
-         好才写预约），通过后置 reservation = "reserved"
+         好才写预约），再锁内确认守卫仍归本任务（_ensure_guard_held
+         ：被并发的释放清掉就在这里补取，补取冲突按第 5 步同一口径
+         拒绝），通过后置 reservation = "reserved"
          并把 submit 重置回 not_submitted（submit 恒描述「当前这次预
          约」的提交结果；该路径上的批次一定没有 run，不触碰「有 run
          必须 accepted」的状态校验）；
-      7. 补偿：第 6 步因复核失败或任何异常抛出，且本次是新取得守卫
-         （prior 不是本任务），先 writer_guard.release 再上抛——不留
-         错误预约；
+      7. 补偿：第 6 步因复核失败或任何异常抛出 → _compensate_guard
+         在它自己的一次状态事务里锁内读已提交状态——本任务没有
+         reserved 批次才释放守卫（是否由本次调用新建无关），补偿自
+         身的异常不遮蔽原异常——不留错误预约（补偿对状态锁的等待至
+         多 2 秒，见 _COMPENSATION_LOCK_WAIT_SECONDS；reserve 自身的
+         事务保持默认等待）；
       8. journal batch_reserved（payload：batch）。
     """
     st = _load_task_state(repo_root, task_id)
@@ -809,6 +887,9 @@ def reserve(repo_root, task_id, batch, continuity=None) -> dict:
     number = _batch_arg_number(batch)
     record = _require_batch(st, task_id, number)
     root = state.resolve_repository_root(st, repo_root)
+    # 守卫规范根在锁外解析（canonical_root 会跑 git）——锁内只允许
+    # 触碰守卫记录（writer_guard.held_by / acquire_at / release_at）
+    guard_root = writer_guard.canonical_root(root)
     if record.get("reservation") == "reserved":
         # 幂等路径（先于「已绑定 run」拒绝）：批次已 reserved → 状态
         # 零变更；写者守卫由本任务取得——缺记录补回（acquire 同任务
@@ -817,7 +898,7 @@ def reserve(repo_root, task_id, batch, continuity=None) -> dict:
         # 守卫记录丢失时这正是唯一补救（完成守卫的指引「重跑 reserve
         # 补回」），不改任何状态。延续性闸已在第 1 步把关（幂等路径
         # 也在闸后——计时不好的自动续跑任务连守卫补回也不做）
-        outcome = _acquire_writer_guard(root, task_id, repo_root)
+        outcome = _acquire_writer_guard(guard_root, task_id, repo_root)
         if not outcome.get("ok"):
             conflict = outcome.get("conflict") or {}
             raise ValueError(
@@ -839,10 +920,7 @@ def reserve(repo_root, task_id, batch, continuity=None) -> dict:
             raise ValueError(
                 messages.TASK_RESERVE_RUN_BUDGET_EXHAUSTED
                 % (task_id, used, limit, number))
-    prior = writer_guard.inspect(root)
-    newly_acquired = not (
-        isinstance(prior, dict) and prior.get("task_id") == task_id)
-    outcome = _acquire_writer_guard(root, task_id, repo_root)
+    outcome = _acquire_writer_guard(guard_root, task_id, repo_root)
     if not outcome.get("ok"):
         conflict = outcome.get("conflict") or {}
         raise ValueError(
@@ -859,6 +937,9 @@ def reserve(repo_root, task_id, batch, continuity=None) -> dict:
             if fresh.get("reservation") == "reserved":
                 # 预检与锁之间已被本任务置为 reserved → 零变更放行
                 return current
+            # 守卫确认（锁内）：预取后守卫可能已被并发释放清掉——被清
+            # 掉就在这里补取；补取冲突按第 5 步同一口径拒绝
+            _ensure_guard_held(guard_root, task_id, number)
             fresh["reservation"] = "reserved"
             fresh["submit"] = "not_submitted"
             return current
@@ -866,9 +947,9 @@ def reserve(repo_root, task_id, batch, continuity=None) -> dict:
         new_state = state.update_task_state(repo_root, task_id, _mutate)
     except Exception:
         # 补偿接住状态事务的任何异常（LockBusyError / OSError 等），
-        # 不只 ValueError：本次新取得的守卫先释放再上抛
-        if newly_acquired:
-            writer_guard.release(root, task_id)
+        # 不只 ValueError：锁内读已提交状态、没有 reserved 批次才释放
+        # 守卫（是否由本次调用新建无关）；补偿自身的异常不遮蔽原异常
+        _compensate_guard(repo_root, task_id, guard_root)
         raise
     # journal 事件仅在事务提交成功（且未走补偿路径）后追加
     journal.append_event(
@@ -882,9 +963,10 @@ def release_reservation(repo_root, task_id, batch) -> dict:
     - 批次须 reserved 且无 run（已绑定的预约不能这样释放）→ 置
       released 并把 submit 重置回 not_submitted（submit 恒描述「当前
       这次预约」的提交结果——释放即回到「未提交」初值，不把上一次
-      mark_submit 的 unknown / rejected 残留给下一次预约）；本任务再
-      无 reserved 批次时释放写者守卫；journal batch_reserved（payload：
-      batch、released: true）；
+      mark_submit 的 unknown / rejected 残留给下一次预约）；守卫释放
+      在同一事务的 after_commit 钩子里锁内判定：本任务再无 reserved
+      批次才释放（守卫规范根在取锁前解析）；journal batch_reserved
+      （payload：batch、released: true）；
     - 任务保持可重试（同一批次可再次 reserve）。
     """
     st = _load_task_state(repo_root, task_id)
@@ -893,6 +975,10 @@ def release_reservation(repo_root, task_id, batch) -> dict:
     record = _require_batch(st, task_id, number)
     _ensure_release_precondition(record, task_id, number,
                                  "release_reservation")
+    # 守卫规范根在锁外解析（canonical_root 会跑 git）——锁内只允许
+    # 触碰守卫记录（writer_guard.release_at）
+    guard_root = writer_guard.canonical_root(
+        state.resolve_repository_root(st, repo_root))
 
     def _mutate(current):
         _ensure_not_terminal(current, "release_reservation")
@@ -903,8 +989,10 @@ def release_reservation(repo_root, task_id, batch) -> dict:
         fresh["submit"] = "not_submitted"
         return current
 
-    new_state = state.update_task_state(repo_root, task_id, _mutate)
-    _release_guard_if_unreserved(new_state, repo_root, task_id)
+    new_state = state.update_task_state(
+        repo_root, task_id, _mutate,
+        after_commit=lambda fresh: _release_guard_if_unreserved(
+            fresh, guard_root, task_id))
     journal.append_event(
         repo_root, task_id,
         {"event": "batch_reserved", "batch": number, "released": True})
@@ -917,7 +1005,12 @@ def mark_submit(repo_root, task_id, batch, submit) -> dict:
     - unknown：保留预约，只把批次 submit 置为 unknown（提交结果未知
       ，待核实，不重派、不释放）；
     - rejected：置 rejected 并按 release_reservation 的释放逻辑释放
-      预约（本任务再无 reserved 批次时释放写者守卫）；
+      预约；守卫释放与 release_reservation 同一机制：同一事务的
+      after_commit 钩子里锁内判定（本任务再无 reserved 批次才释放，
+      守卫规范根在取锁前解析）；
+    - 锁内复核释放前置（与锁外预检同一谓词）：锁外预检与锁之间批次
+      已被并发释放 → 拒绝，绝不写出 released + unknown 的孤岛状态
+      （state._validate_batches 的逐批不变量兜底同一断言）；
     - journal batch_reserved（payload：batch、submit）。
     """
     if submit not in _SUBMIT_MARKS:
@@ -927,17 +1020,29 @@ def mark_submit(repo_root, task_id, batch, submit) -> dict:
     number = _batch_arg_number(batch)
     record = _require_batch(st, task_id, number)
     _ensure_release_precondition(record, task_id, number, "mark_submit")
+    guard_root = None
+    if submit == "rejected":
+        # 守卫规范根在锁外解析（canonical_root 会跑 git）
+        guard_root = writer_guard.canonical_root(
+            state.resolve_repository_root(st, repo_root))
 
     def _mutate(current):
         _ensure_not_terminal(current, "mark_submit")
         fresh = _require_batch(current, task_id, number)
+        # H1 收口：锁内复核释放前置——锁外预检与锁之间批次已被并发
+        # 释放 → 在锁内拒绝，绝不写出 released + unknown 的孤岛状态
+        _ensure_release_precondition(fresh, task_id, number, "mark_submit")
         fresh["submit"] = submit
         if submit == "rejected":
             fresh["reservation"] = "released"
         return current
 
-    new_state = state.update_task_state(repo_root, task_id, _mutate)
-    _release_guard_if_unreserved(new_state, repo_root, task_id)
+    after_commit = None
+    if guard_root is not None:
+        after_commit = lambda fresh: _release_guard_if_unreserved(
+            fresh, guard_root, task_id)
+    new_state = state.update_task_state(
+        repo_root, task_id, _mutate, after_commit=after_commit)
     journal.append_event(
         repo_root, task_id,
         {"event": "batch_reserved", "batch": number, "submit": submit})
