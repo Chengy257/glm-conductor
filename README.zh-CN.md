@@ -200,8 +200,6 @@ ruff check .
 python3 scripts/smoke_plugin_load.py
 ```
 
-仓库不设托管 CI——推送前请自己在本地跑上面三条命令。它们不覆盖真实 ZCode 宿主内的验收。
-
 ## 许可证
 
 MIT
