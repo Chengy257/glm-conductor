@@ -40,6 +40,9 @@
       有值；complete 不加在途闸（判定归 completion.evaluate）；
     - 派生助手（live_reservation_batches / in_flight_batches /
       ownership_scopes / merge_blocks）。
+    - v3.3.0 清理：TestStartTaskWorktree 自建的两个 worktree 由用例收尾
+      删除（drop_worktree），套件跑完不在系统临时目录留下
+      <夹具仓库名>-conductor-<task id> 目录。
 
 全部离线：验收的 git 场景用真实临时仓库（git init + config + 初始
 提交，写法参照 tests/test_delivery.py 的 fixture），绝不触碰仓库内
@@ -432,7 +435,16 @@ class TestStartTaskWorktree(GitTaskCase):
             Path(self.repo).name + "-conductor-%s" % task_id)
         run_git(self.repo, "worktree", "add", str(path), "-b",
                 "conductor/%s" % task_id)
+        self.addCleanup(self.drop_worktree, path)
         return path
+
+    def drop_worktree(self, path):
+        # 用例收尾：删掉夹具自建的 worktree（失败不追问）——worktree 建在
+        # 夹具仓库旁边，夹具自己的收尾删不到
+        try:
+            run_git(self.repo, "worktree", "remove", "--force", str(path))
+        except AssertionError:
+            pass
 
     def test_start_task_with_worktree(self):
         path = self.make_worktree("t-wt")

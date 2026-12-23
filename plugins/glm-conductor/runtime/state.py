@@ -166,8 +166,9 @@ TASK_TRANSITIONS = {
 # 任务标识键：v3 只认 task_id
 TASK_ID_KEYS = ("task_id",)
 
-# task_id 合法格式：字母数字开头，仅含字母数字与连字符
-_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
+# task_id 合法格式：字母数字开头，仅含字母数字与连字符（锚点 \Z：
+# `$` 也匹配尾换行之前——`"t1\n"` 不得再过入口闸）
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*\Z")
 
 # git 对象号合法格式：完整 40 位（sha1）或 64 位（sha256）十六进制
 # （大小写均可）。start_head 直接进入 delivery 的 git 修订参数位，

@@ -330,7 +330,7 @@ class TestAppendEventTaskIdGuard(JournalTestCase):
 
     def test_bad_task_ids_rejected_before_io_nothing_created(self):
         tasks_root = Path(self.root) / ".glm-conductor" / "tasks"
-        for bad in ("../x", "a/b", "a\\b", "..", "", "a b", "-x", None, 7):
+        for bad in ("../x", "a/b", "a\\b", "..", "", "a b", "a\n", "-x", None, 7):
             with self.subTest(task_id=bad):
                 with self.assertRaises(journal.JournalError) as cm:
                     journal.append_event(self.root, bad,

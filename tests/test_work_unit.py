@@ -12,7 +12,7 @@
       非空字符串、max_attempts 整数（bool 不算）1..5；错误前缀
       node.<字段名> 且聚合不短路；
     - validate_node 的 id 格式闸：id 必须匹配
-      ^[A-Za-z0-9][A-Za-z0-9-]*$（与 runtime.state 的 task_id 同一
+      ^[A-Za-z0-9][A-Za-z0-9-]*\\Z（与 runtime.state 的 task_id 同一
       格式、同一写法的错误消息），编译器据其派生无歧义变量名；
     - validate_node 的 ownership scope 仓库相对规则：parent-directory
       路径段（路径段恰为 ".."，反斜杠写法归一为 "/" 后同判）与
@@ -113,7 +113,7 @@ class NewNodeBlockFieldsTest(unittest.TestCase):
 # —— validate_node：id 格式闸 ——
 
 class ValidateNodeIdFormatTest(unittest.TestCase):
-    """id 必须匹配 ^[A-Za-z0-9][A-Za-z0-9-]*$（与 task_id 同一格式规则、
+    """id 必须匹配 ^[A-Za-z0-9][A-Za-z0-9-]*\\Z（与 task_id 同一格式规则、
     同一写法的错误消息）。"""
 
     def raw_node(self, node_id):
@@ -136,8 +136,8 @@ class ValidateNodeIdFormatTest(unittest.TestCase):
             [work_unit.NODE_ID_FORMAT_MESSAGE_TEMPLATE % "a_b"])
 
     def test_leading_hyphen_and_symbol_ids_rejected(self):
-        """连字符开头 / 含点 / 含空格 / 含斜杠 → 格式错误。"""
-        for node_id in ("-a", "a.b", "a b", "a/b", "a.b-c", "节点"):
+        """连字符开头 / 含点 / 含空格 / 含斜杠 / 尾随换行 → 格式错误。"""
+        for node_id in ("-a", "a.b", "a b", "a/b", "a.b-c", "节点", "a\n"):
             with self.subTest(node_id=node_id):
                 errors = work_unit.validate_node(self.raw_node(node_id))
                 self.assertIn(

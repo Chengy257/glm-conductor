@@ -28,7 +28,7 @@
     的 dict 里根本没有这些键，也不接受向其回填。
 
 节点 id 格式（validate_node 强制）：
-    id 必须匹配 ^[A-Za-z0-9][A-Za-z0-9-]*$（与 runtime.state 的
+    id 必须匹配 ^[A-Za-z0-9][A-Za-z0-9-]*\\Z（与 runtime.state 的
     task_id 同一格式：字母或数字开头，只含字母、数字与 "-"）——
     编译器把它无歧义编码为生成源变量名（compiler._ts_ident），格式
     面在此处统一把关。
@@ -53,12 +53,13 @@ NODE_OPTIONAL_KEYS = ("interfaces", "constraints", "local_check",
 NODE_STRING_ARRAY_KEYS = ("interfaces", "constraints", "local_check")
 
 # 节点 id 格式（与 runtime.state 的 task_id 同一正则与格式规则：
-# 字母或数字开头，只含字母、数字与 "-"）
-_NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
+# 字母或数字开头，只含字母、数字与 "-"；锚点 \Z 与之同步：`$` 也匹配
+# 尾换行之前）
+_NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*\Z")
 
 # validate_node 的 id 格式错误消息（与 task_id 的格式规则同一写法）
 NODE_ID_FORMAT_MESSAGE_TEMPLATE = (
-    "node.id %r does not match format ^[A-Za-z0-9][A-Za-z0-9-]*$"
+    "node.id %r does not match format ^[A-Za-z0-9][A-Za-z0-9-]*\\Z"
     " (must start with an alphanumeric and contain only "
     "alphanumerics and hyphens)")
 
@@ -154,7 +155,7 @@ def new_node(node_id, objective, *, depends_on=(), ownership=(),
 
     形状校验（非法抛 ValueError / TypeError，英文消息）：
       - node_id：必须是非空 str（非 str → TypeError，空串 →
-        ValueError）；格式（^[A-Za-z0-9][A-Za-z0-9-]*$）由
+        ValueError）；格式（^[A-Za-z0-9][A-Za-z0-9-]*\\Z）由
         validate_node 落地，id 在单个 DAG 内的唯一性由图校验
         （runtime.dependency.graph_errors）负责，构造不查全图；
       - objective：允许暂缺或后补（构造从宽），非空约束由
@@ -230,7 +231,7 @@ def validate_node(node) -> "list[str]":
     object"]。规则（聚合全部错误，不短路）：
       - 必填键齐全（NODE_REQUIRED_KEYS），缺一报 "node is missing
         required key %s"；
-      - id：非空字符串，且必须匹配 ^[A-Za-z0-9][A-Za-z0-9-]*$（与
+      - id：非空字符串，且必须匹配 ^[A-Za-z0-9][A-Za-z0-9-]*\\Z（与
         runtime.state 的 task_id 同一格式；否则报 node.id 格式错误，
         写法同一）；
       - objective：非空字符串；

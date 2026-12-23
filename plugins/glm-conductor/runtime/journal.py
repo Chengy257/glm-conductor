@@ -40,8 +40,9 @@ JOURNAL_FILENAME = "events.jsonl"
 # 任务标识词汇（唯一写入口 append_event 强制）：字母数字开头，仅含字
 # 母数字与连字符。task_id 直接进 journal 路径的目录段——拒绝路径分
 # 隔符（"../x"、"a/b"、"a\\b"）等任何能越出任务目录的形态；读者
-# （journal_path / read_events / tail_events）保持宽容不校验
-_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
+# （journal_path / read_events / tail_events）保持宽容不校验（锚点 \Z：
+# `$` 也匹配尾换行之前——"a\n" 不得过闸）
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*\Z")
 
 # 任务级事件封闭词汇表（恰十三名；v3.2 为十二名，wake_patrol 为其后新
 # 增）：append_event 在任何 I/O 之前强制成员资格——词汇外事件名抛

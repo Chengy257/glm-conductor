@@ -72,7 +72,7 @@ class TestCreateSuffixVocabulary(TempDirCase):
 
     def test_bad_names_refused_before_any_git_call(self):
         for bad in ("../x", "a/b", "a\\b", "..", "a..b", "", "-x", "a b",
-                    7):
+                    "a\n", 7):
             with self.subTest(name=bad):
                 with mock.patch.object(delivery, "spawn_git",
                                        side_effect=AssertionError(
@@ -82,7 +82,7 @@ class TestCreateSuffixVocabulary(TempDirCase):
                 self.assertIn("name", str(cm.exception))
 
     def test_bad_task_ids_refused_before_any_git_call(self):
-        for bad in ("../x", ""):
+        for bad in ("../x", "", "a\n"):
             with self.subTest(task_id=bad):
                 with mock.patch.object(delivery, "spawn_git",
                                        side_effect=AssertionError(

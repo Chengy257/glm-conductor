@@ -9,7 +9,7 @@
   1. 双清单一致：marketplace.json 可解析，plugins 里恰有一个
      glm-conductor，其 version 与 .zcode-plugin/plugin.json 的
      version 相同，且双清单、CHANGELOG 首标题、README 徽章四处
-     版本同为 EXPECTED_VERSION（现锚 3.2.0）；plugin.json 的
+     版本同为 EXPECTED_VERSION（现锚 3.3.0）；plugin.json 的
      name 为 glm-conductor；发布面 description（市场顶层自述 +
      marketplace 条目 + plugin.json，共三处）不含退役词汇；
   2. hooks.json 结构契约：恰三个事件（SessionStart / Stop /
@@ -109,8 +109,8 @@ REVIEWER_NO_MODEL = "glm-reviewer"
 # 版本号口径：X.Y.Z（CHANGELOG 标题与 README 徽章同款）
 VERSION_NUMBER_RE = re.compile(r"\d+\.\d+\.\d+")
 
-# v3.2.0 发布面版本锚：双清单、CHANGELOG 首标题、README 徽章四处同值
-EXPECTED_VERSION = "3.2.0"
+# v3.3.0 发布面版本锚：双清单、CHANGELOG 首标题、README 徽章四处同值
+EXPECTED_VERSION = "3.3.0"
 
 # 退役词汇黑名单（口径同 tests/test_prompt_surface.py 的
 # FORBIDDEN_PHRASES，另含 solo/delegate 路由词汇；发布面 description
@@ -189,8 +189,8 @@ class ManifestContractTest(unittest.TestCase):
             entry["version"], self._readme_version_badge(),
             "清单版本应与 README.md 第一个版本徽章 version-<X.Y.Z> 一致")
 
-    def test_version_surfaces_are_320(self):
-        """双清单、CHANGELOG 首标题、README 徽章四处版本同为 3.2.0。"""
+    def test_version_surfaces_are_330(self):
+        """双清单、CHANGELOG 首标题、README 徽章四处版本同为 3.3.0。"""
         self.assertEqual(self.marketplace["plugins"][0]["version"],
                          EXPECTED_VERSION)
         self.assertEqual(self.plugin["version"], EXPECTED_VERSION)

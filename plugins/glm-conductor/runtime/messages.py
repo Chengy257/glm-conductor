@@ -780,7 +780,7 @@ STATE_NOT_OBJECT = "state must be a JSON object"
 STATE_MISSING_REQUIRED_KEY = "Missing required top-level key %s"
 STATE_TASK_ID_EMPTY = "task_id must be a non-empty string"
 STATE_TASK_ID_FORMAT = (
-    "task_id %r does not match format ^[A-Za-z0-9][A-Za-z0-9-]*$"
+    "task_id %r does not match format ^[A-Za-z0-9][A-Za-z0-9-]*\\Z"
     " (must start with an alphanumeric and contain only "
     "alphanumerics and hyphens)")
 STATE_GOAL_EMPTY = "goal must be a non-empty string"

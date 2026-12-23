@@ -92,9 +92,11 @@ class _UsageError(ValueError):
     """用法 / 命令 / 参数取值错误——请求拒绝类，退出码 2。"""
 
 
-# 带位置任务 id 的命令 → 用法文本（_require_task_id 拒绝坏任务 id 时
-# 拼在错误消息后；compile 的任务 id 走 --task 旗标，不在位置参数名单，
-# 在 _cmd_compile 入口用 _require_task_id 闸）
+# 接受任务 id 的命令 → 该命令的用法文本（_require_task_id 拒绝坏任
+# 务 id 时把用法文本拼在错误消息后）。十一个键：十个命令（finish /
+# handoff / launch / reserve / result / review / start / status /
+# validate / wake）以位置参数带任务 id；compile 的任务 id 走 --task
+# 旗标，也在 _cmd_compile 入口用 _require_task_id 闸
 _TASK_ID_COMMAND_USAGE = {
     "compile": messages.CLI_USAGE_COMPILE,
     "finish": messages.CLI_USAGE_FINISH,
@@ -413,13 +415,13 @@ def _plugin_agents_dir():
     return str(PLUGIN_ROOT / "agents")
 
 
-def _role_conflict_paths(effective_root):
+def _role_conflict_paths(observation_root):
     """role_conflicts 的三个观察路径——start / status / doctor / handoff
     共用同一套（插件 agents 目录、宿主 agent 状态文件、工作区级 agent
     目录）；M15：四处传参不一是缺陷，观察路径必须一致。"""
     return {"agents_dir": _plugin_agents_dir(),
             "host_state_path": _agents_state_path(),
-            "workspace_agents_dir": _workspace_agents_dir(effective_root)}
+            "workspace_agents_dir": _workspace_agents_dir(observation_root)}
 
 
 def _role_observation_root(repo):
@@ -2757,23 +2759,25 @@ def _cmd_doctor(args):
     # roles：对每个有冻结角色的未完成任务列一条冲突 / 未知（detail 英文；
     # 有条目 → warn，没有 → ok；顶层 ok 只看 fail，不受 warn 影响）
     from runtime import roles as roles_mod
-    # M15：角色观察穿过 start 观察的同一根——账本仓库的规范根（绑定
-    # worktree 的任务其 repository.root 是 worktree，而 start 是从账本
-    # 仓库的 .zcode/agents 观察的）；根与任务无关，循环外解析一次
-    role_root = _role_observation_root(repo)
     role_notes = []
-    for name, _status in discovery["active"]:
-        try:
-            task_state = state.load_state(repo, name)
-        except (ValueError, OSError):
-            continue
-        roles_block = task_state.get("roles") \
-            if isinstance(task_state, dict) else None
-        if not isinstance(roles_block, dict):
-            continue
-        for note in roles_mod.role_conflicts(
-                roles_block, **_role_conflict_paths(role_root)):
-            role_notes.append("task %s: %s" % (name, note))
+    if discovery["active"]:
+        # M15：角色观察穿过 start 观察的同一根——账本仓库的规范根（绑定
+        # worktree 的任务其 repository.root 是 worktree，而 start 是从账本
+        # 仓库的 .zcode/agents 观察的）；根与任务无关，循环外解析一次；
+        # 无活动任务时不再解析（省一次 git rev-parse）
+        role_root = _role_observation_root(repo)
+        for name, _status in discovery["active"]:
+            try:
+                task_state = state.load_state(repo, name)
+            except (ValueError, OSError):
+                continue
+            roles_block = task_state.get("roles") \
+                if isinstance(task_state, dict) else None
+            if not isinstance(roles_block, dict):
+                continue
+            for note in roles_mod.role_conflicts(
+                    roles_block, **_role_conflict_paths(role_root)):
+                role_notes.append("task %s: %s" % (name, note))
     if role_notes:
         _check("roles", "warn", "; ".join(role_notes))
     else:

@@ -2,6 +2,37 @@
 
 All notable changes to GLM Conductor are documented here. The 2.x history is preserved on the `archive/v2-docs` branch. In the entries below, `conductor` stands for the plugin's CLI, `python3 <plugin>/runtime/cli.py`.
 
+## 3.3.0 - 2026-12-23
+
+### Added
+
+- A resume timer by default, enforced. `conductor wake --pre-task` plans a timer before a task exists and registers it, and `conductor start` takes a live one over as the new task's carrier. While an automatic-resume task has work outstanding and no armed timer, `conductor reserve` is refused and the completion guard holds the turn; both hand over the timer to start. When nothing can be armed - the budget is spent, the quota reset cannot be read, or the next reset is too far off - both let the task through and say why.
+- The timer's process is looked up in the host's process table when the timer is registered, at `conductor reserve` and in the completion guard. `verify_carrier` turns the lookup off on a host whose table shows no command lines; `conductor doctor` reports what the host shows.
+- A host that keeps its workflow tools on demand is handled. The skill looks for `CreateWorkflow` before it analyzes and again before it dispatches. A session without the tools parks an active task, hands the user one line to send (`/workflow /glm-conductor <request>`), and dispatches nothing.
+
+### Changed
+
+- A resume counts only when it hands the main session work: the wake line of the task's own timer, or `conductor wake <task> --resume` without `--carrier` on an active task. A wake that finds a run or the final review in flight is a patrol and costs nothing, and a continue that brings a task back from `waiting_user` never counts.
+- An interrupted final review goes back in flight when its dispatch is recorded again (`conductor review <task> glm-reviewer pending --dispatch <agent id>`), instead of holding every turn until the user steps in.
+- The six authorization keys of the configuration are ceilings and `final_review` is a floor, both set at the user level; a project file can only raise `assure`. A user-level value of the wrong type is an error. `trusted_workspaces` entries must be absolute paths; unknown keys, a file over 1 MiB and a duplicate key are refused; `max_parallel_workers` is at most 64 and `max_workflow_runs` at most 1000. `conductor doctor` names the keys a project file could not widen.
+- Every batch record carries the SHA-256 of its script. The permission hook approves a script whose path matches a reserved batch only when the file on disk has that hash.
+- Every command that takes a task id refuses one that is not letters, digits and hyphens before it reads or writes the ledger, and `conductor compile` refuses a `--kind` it does not know before it writes anything. `conductor compile --out` and `conductor handoff --out` create the parent directory of the output path.
+- `conductor status`, `conductor doctor` and `conductor handoff` read the role definitions through the same paths as the task card, including for a task that has a worktree.
+- The top-level usage text names every command form, among them `conductor reserve --rejected`, `conductor config trust` and the pre-task form of `conductor wake`. The Markdown handoff prints each policy value once and names, for each key, the layer that decided it.
+- Block scopes match file names case-insensitively on Windows; the reported paths keep the case git gave them.
+- A standalone `--` ends the options of a command line, and the exit code in `conductor validate --commands` may be negative.
+
+### Fixed
+
+- The write reservation is decided inside the state lock. `conductor reserve` confirms, right before it records the reservation, that the task still holds the write reservation, and takes it again when it does not; every release is decided from the committed state; the compensation after a failed `conductor reserve` waits at most two seconds for the lock and leaves the reservation in place when it cannot decide.
+- A task ledger that exists and is not a JSON object is reported as corrupt instead of as missing, and a read of a JSON file that is not JSON returns at once instead of retrying. Claim markers left by a crashed process are cleaned up.
+- Paths and object ids are checked before any git call or file access: `start_head` is a full object id, the journal refuses a task id that would leave the tasks directory and the worktree a task id or name that would leave the directory that holds the main checkout, and a block scope with a `..` segment is rejected. The compile-time gate check names six more interpreters, and the workflow's gate loop keeps a node's result when the retry itself fails.
+- Each hook reads at most 1 MiB of input and works against a deadline. The permission hook skips a task whose state is not an object, and the completion guard always evaluates the first gated task.
+- `conductor wake <task> --resume` refuses a resume block whose budget fields are not integers before any write: exit 2, the damaged keys named, nothing written. With a cancel requested, the next step of `running`, `unknown`, `verify_submit` and `await_submit` carries the hint of a cancel, which is what the completion guard blocks on.
+- `conductor wake <task> --wait` no longer crashes on a resume block that is not an object, and a failed reload of the ledger no longer replaces the refusal of `conductor review`.
+- Quota: a credential from the host's provider store is offered to `bigmodel` only; a quota cache whose fetch time is in the future counts as fresh only within 60 seconds; a remaining quota of zero reads as exhausted.
+- A frontmatter block written by a human - with a UTF-8 byte order mark, leading blank lines or an inline comment - still parses.
+
 ## 3.2.0 - 2026-12-19
 
 ### Added

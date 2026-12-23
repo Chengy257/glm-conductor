@@ -47,6 +47,14 @@ status / doctor / handoff 经 _role_observation_root 穿过 start 观察角色
 worktree、主检出删副本）四处同样一致（TestCliRobustness）。cli.py 的三
 处观察来源枚举改为代码实际顺序（工作区级 agent 文件 / 宿主覆盖 /
 插件 frontmatter，M16 的代码半边）。
+
+v3.3.0 清理（release-330-cleanup）覆盖：四个 --worktree 用例统一用
+CliCase.drop_worktree 收尾（git worktree remove --force，失败吞掉），
+套件跑完不再在系统临时目录留下 <repo 名>-conductor-t-<task id> 目录
+（TestStart / TestCliRobustness）；新用例从 git 根的子目录启动任务：
+账本在 --repo 给的目录下，任务卡与 status / doctor / handoff 经
+_role_observation_root 的规范根观察同一份工作区级 agent 文件，四处
+一致（TestCliRobustness）。
 """
 
 import io
@@ -264,6 +272,15 @@ class CliCase(support.GitRepoCase):
                                "--summary", "ok", "--repo", self.repo)
         assert code == 0, p
         return batch, run_id
+
+    def drop_worktree(self, path):
+        # 装置收尾：删掉本用例建的 worktree（run_git 失败不追问）——
+        # worktree 建在夹具仓库旁边、夹具清不到，用例必须自清
+        try:
+            support.run_git(self.repo, "worktree", "remove",
+                            "--force", str(path))
+        except AssertionError:
+            pass
 
 
 class TestStart(CliCase):
@@ -699,6 +716,7 @@ class TestStart(CliCase):
         expected_path = (Path(self.repo).parent / expected_dir)
         self.assertTrue(expected_path.is_dir())
         st = state.load_state(self.repo, "t-wt")
+        self.addCleanup(self.drop_worktree, st["repository"]["root"])
         self.assertEqual(st["repository"]["root"], str(expected_path))
         self.assertEqual(st["repository"]["worktree"]["branch"],
                          "conductor/t-wt")
@@ -726,6 +744,7 @@ class TestStart(CliCase):
         self.assertEqual(code, 0, p)
         source = Path(p["out"]).read_text(encoding="utf-8")
         st = state.load_state(self.repo, "t-wtc")
+        self.addCleanup(self.drop_worktree, st["repository"]["root"])
         self.assertIn("// repository: %s" % st["repository"]["root"],
                       source)
 
@@ -755,8 +774,9 @@ class TestStart(CliCase):
         self.assertIn("conflict: role scout: requested model"
                       " account:team-x/model-x", card)
         self.assertIn("spec: spec.md", card)
-        wt_path = state.load_state(self.repo, "t-card2")[
-            "repository"]["worktree"]["path"]
+        st = state.load_state(self.repo, "t-card2")
+        self.addCleanup(self.drop_worktree, st["repository"]["root"])
+        wt_path = st["repository"]["worktree"]["path"]
         self.assertIn("worktree: %s (conductor/t-card2)" % wt_path, card)
 
     def test_start_worktree_leak_reported_not_deleted(self):
@@ -4042,7 +4062,8 @@ class TestCliRobustness(CliCase):
 
     # 入口闸的坏任务 id 词汇（M8 的 CLI 半边）：穿越、路径拆裂、含
     # 空白、空串、隐藏文件样、下划线开头 / 内部下划线
-    BAD_TASK_IDS = ("../x", "a/b", "a b", "", ".hidden", "_x", "a_b")
+    # （v3.3.0 清理：尾随换行 - 模式锚点 $ 曾匹配尾换行之前）
+    BAD_TASK_IDS = ("../x", "a/b", "a b", "", ".hidden", "_x", "a_b", "a\n")
 
     def corrupt_resume(self, task_id, value):
         """把账本的 resume 块改写成任意 JSON 值（损坏形状夹具）。"""
@@ -4226,22 +4247,13 @@ class TestCliRobustness(CliCase):
                         " fixture\nmodel: \"account:team-x/model-x\"\n"
                         "---\n\nbody\n")
         blocks = self.blocks_file()
-
-        def drop_worktree(path):
-            # 装置收尾：删掉本用例建的 worktree（run_git 失败不追问）
-            try:
-                support.run_git(self.repo, "worktree", "remove",
-                                "--force", str(path))
-            except AssertionError:
-                pass
-
         code, p = self.run_cli("start", "t-wtr", "goal", "--blocks", blocks,
                                "--worktree", "--no-resume",
                                "--repo", self.repo)
         self.assertEqual(code, 0, p)
         st = state.load_state(self.repo, "t-wtr")
         wt_root = st["repository"]["root"]
-        self.addCleanup(drop_worktree, wt_root)
+        self.addCleanup(self.drop_worktree, wt_root)
         note = "without a reasoning level"
         # 前提：卡带说明；冻结来源是工作区级文件；绑定根是 worktree
         # （与命令拿到的仓库不同）且其中没有该未跟踪文件的副本
@@ -4286,7 +4298,7 @@ class TestCliRobustness(CliCase):
         self.assertEqual(code, 0, p)
         wt_root2 = state.load_state(
             self.repo, "t-wtr2")["repository"]["root"]
-        self.addCleanup(drop_worktree, wt_root2)
+        self.addCleanup(self.drop_worktree, wt_root2)
         self.assertNotIn(note, p["task_card"])
         code, p = self.run_cli("status", "t-wtr2", "--repo", self.repo)
         self.assertEqual(code, 0, p)
@@ -4303,6 +4315,54 @@ class TestCliRobustness(CliCase):
         self.assertEqual(
             [item for item in p["handoff"]["conflicts"] if note in item],
             [])
+
+    # —— release-330 清理：从 git 根的子目录启动，四处观察同一规范根 ——
+    def test_task_started_from_subdirectory_of_git_root(self):
+        # 角色观察的规范根是 git 根，不是 --repo 给的目录：账本落在
+        # <git根>/work/.glm-conductor（命令拿到的目录），工作区级
+        # reviewer 定义钉在 <git根>/.zcode/agents——start 的卡与
+        # status / doctor / handoff 重观察都要看见同一份定义（若
+        # _role_observation_root 返回给定目录本身而不是 git 根，
+        # status / doctor / handoff 就错过该文件，四处不再一致）
+        env_patch = mock.patch.dict(os.environ,
+                                    {cli.WORKSPACE_AGENTS_ENV: ""})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        self.write_text(Path(".zcode") / "agents" / "glm-reviewer.md",
+                        "---\nmodel: \"account:team-x/model-x\"\n---\n\n"
+                        "body\n")
+        work_dir = os.path.join(self.repo, "work")
+        os.makedirs(work_dir)
+        blocks = self.blocks_file()
+        code, p = self.run_cli("start", "t-sub", "goal", "--blocks", blocks,
+                               "--no-resume", "--repo", work_dir)
+        self.assertEqual(code, 0, p)
+        note = "without a reasoning level"
+        st = state.load_state(work_dir, "t-sub")
+        self.assertIn(note, p["task_card"], p["task_card"])
+        self.assertEqual(st["roles"]["sources"]["reviewer"],
+                         "workspace_agent")
+        # 账本在命令拿到的目录下，不在 git 根
+        self.assertTrue(state.state_path(work_dir, "t-sub").is_file())
+        self.assertFalse(state.state_path(self.repo, "t-sub").is_file())
+        # 三命令经规范根重观察：说明处处都在
+        code, p = self.run_cli("status", "t-sub", "--repo", work_dir)
+        self.assertEqual(code, 0, p)
+        self.assertTrue(
+            any(note in item for item in p["roles_conflicts"]),
+            p["roles_conflicts"])
+        code, p = self.run_cli("doctor", "--repo", work_dir)
+        self.assertEqual(code, 0, p)
+        roles_check = [c for c in p["checks"]
+                       if c["name"] == "roles"][0]
+        self.assertEqual(roles_check["status"], "warn")
+        self.assertIn(note, roles_check["detail"], roles_check["detail"])
+        code, p = self.run_cli("handoff", "t-sub", "--json",
+                               "--repo", work_dir)
+        self.assertEqual(code, 0, p)
+        self.assertTrue(
+            any(note in item for item in p["handoff"]["conflicts"]),
+            p["handoff"]["conflicts"])
 
     # —— M15 修复面：handoff 不再丢弃 agents_dir ——
     def test_handoff_role_paths_keep_the_plugin_agents_dir(self):

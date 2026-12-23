@@ -34,8 +34,9 @@ WORKTREE_KEYS = ("path", "branch")
 
 # 后缀词汇（task_id / name）：字母数字开头，仅含字母数字、点、下划线
 # 与连字符，且不得含 ".."——后缀直接进 worktree 路径与分支名，拒绝
-# 任何能越出主检出父目录的形态（检查在任何 git 调用之前）
-_SUFFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# 任何能越出主检出父目录的形态（检查在任何 git 调用之前；锚点 \Z：
+# `$` 也匹配尾换行之前）
+_SUFFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 
 
 def _valid_suffix(value) -> bool:

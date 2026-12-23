@@ -4,7 +4,7 @@
   "plugins": [
     {
       "name": "glm-conductor",
-      "version": "3.2.0",
+      "version": "3.3.0",
       "source": "./plugins/glm-conductor",
       "description": "Bounded orchestration for coding agents on ZCode Native Workflows. One entry, /glm-conductor: the main session analyzes, decides and accepts, a compiled GLM-5.3-Flash workflow implements each batch, and completion is decided from recorded facts — the write reservation, submission evidence, the Git delivery identity, acceptance coverage and the final review. The first workflow submission in a new repository asks once; after you confirm it the repository is trusted, and only the scripts this task reserved run without asking.",
       "displayName": "GLM Conductor",

@@ -34,8 +34,10 @@
       %s）；
     - is_valid_task_id 直测（M8 的 CLI 入口闸）：字母数字开头、仅含
       字母数字与连字符的 str 为真；空串、连字符开头、下划线、斜杠、
-      空格、点开头与反斜杠为假；None / 整数 / 浮点 / bool / bytes /
-      list / dict 等非 str 取值为假且不抛异常。
+      空格、点开头与反斜杠为假；尾随换行（"a\n" / "a\r\n"）与内嵌
+      换行（"a\nb"）也为假——模式锚点改 \Z，`$` 曾匹配尾换行之前
+      （v3.3.0 清理）；None / 整数 / 浮点 / bool / bytes / list /
+      dict 等非 str 取值为假且不抛异常。
 
 仅 Python 3 标准库（unittest + tempfile），零第三方依赖。
 """
@@ -1663,8 +1665,10 @@ class TestIsValidTaskId(unittest.TestCase):
             self.assertTrue(state.is_valid_task_id(ok), repr(ok))
 
     def test_invalid_task_ids_rejected(self):
+        # 尾随换行与内嵌换行也在内：模式锚点改 \Z（$ 曾匹配尾换行
+        # 之前，"a\n" 这样的值曾过入口闸）
         for bad in ("", "-", "a_b", "a/b", "../x", "a b", ".hidden",
-                    "a\\b"):
+                    "a\\b", "a\n", "a\r\n", "a\nb"):
             self.assertFalse(state.is_valid_task_id(bad), repr(bad))
 
     def test_non_string_values_rejected_without_exception(self):

@@ -66,7 +66,7 @@ v3.2 编排约束：
       无歧义编码——字母与数字原样保留，其它每个字符替换为 "_" 加两位
       十六进制（ord 值），例如 a-b → worker_a_2db（a-b 与 a_b 派生的
       变量名必不相同；节点 id 格式本身由 work_unit.validate_node 限定
-      为 ^[A-Za-z0-9][A-Za-z0-9-]*$）；
+      为 ^[A-Za-z0-9][A-Za-z0-9-]*\\Z）；
     - WorkerResult（恰六字段）与 NodeResult（恰八字段）是两个普通
       interface（NODE_RESULT_FIELDS / STATUS_UNION / GATE_UNION /
       WORKER_STATUS_UNION 常量是生成源文本的单一出处）；gate 的判定
