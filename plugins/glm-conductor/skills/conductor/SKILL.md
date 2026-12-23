@@ -1,6 +1,6 @@
 ---
 name: conductor
-description: GLM Conductor v3.2. /glm-conductor is the only entry - hand it a goal or a spec path, or ask for status, continue, pause, cancel, handoff, config or help; a request sent after the host's /workflow is the same entry. The main session analyzes, decides, records facts and accepts; Flash workflows implement.
+description: GLM Conductor v3.3. /glm-conductor is the only entry - hand it a goal or a spec path, or ask for status, continue, pause, cancel, handoff, config or help; a request sent after the host's /workflow is the same entry. The main session analyzes, decides, records facts and accepts; Flash workflows implement.
 ---
 
 # GLM Conductor
