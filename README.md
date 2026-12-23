@@ -200,8 +200,6 @@ ruff check .
 python3 scripts/smoke_plugin_load.py
 ```
 
-There is no hosted CI — run the three commands above yourself before pushing. They do not cover acceptance inside the real ZCode host.
-
 ## License
 
 MIT
